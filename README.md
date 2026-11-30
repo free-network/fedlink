@@ -1,0 +1,99 @@
+# fedlink
+
+Bridges Freenet sites to the fediverse. A site's posts go out over ActivityPub
+as `@name@your-bridge`. Replies, likes, boosts and follows come back into a
+Freenet contract that the site can show.
+
+```
+ Freenet                                         clearnet
+ website (feed.xml) ─────────┐                ┌──────────────────────┐
+ owner outbox shard ─────────┼── polled ────▶ │ fedlink-bridge       │ ── ActivityPub ──▶ fediverse
+   (posts, follows, deletes) │                │  admin UI (loopback) │ ◀── inbox ──────
+ inbox shard per account ◀───┴── written ──── │  SQLite / Postgres   │
+   (signed by the bridge)                     └──────────────────────┘
+```
+
+The site and the bridge never talk directly. Everything goes through
+[signed-shard-contract](https://github.com/free-network/freenet-shared)
+instances, each with a single writer:
+
+| shard | written by | holds |
+|---|---|---|
+| `fedlink/outbox` | site owner | `post`, `follow`, `unfollow`, `delete` commands |
+| `fedlink/inbox/<account>` | bridge | `note` (replies, mentions, posts from followed accounts), `like`, `boost`, `followed` |
+
+A shard's contract key follows from its writer's public key and its name, so
+an owner key plus a bridge key is all the configuration either side needs.
+
+## Integration levels
+
+1. **No site changes.** Give the bridge the website's contract id and the path
+   of its RSS/Atom/JSON feed. New feed entries are published and changed ones
+   updated. Follows and deletes go through the `fedlink` CLI.
+2. **Replies on the site.** Copy the `fedlink-site` build into the site as
+   `fedlink/` and add:
+   ```html
+   <div class="fedlink" data-bridge="BRIDGE_KEY" data-account="blog" data-post="FEED_ENTRY_ID"></div>
+   <script type="module">import init from "./fedlink/fedlink_site.js"; init();</script>
+   ```
+   Leave out `data-post` to show everything sent to the account. The admin UI
+   shows this snippet for each source.
+3. **Publish from the site.** Add `<div class="fedlink-compose"></div>`. On the
+   owner's node, `fedlink-delegate` keeps the owner key (imported once, stored
+   per website) and signs outbox updates. Rust/Dioxus sites can depend on
+   `fedlink-site` with `default-features = false` and use `fedlink_site::Site`
+   directly.
+
+## Running the bridge
+
+```sh
+nix build .#fedlink-bridge .#fedlink-admin   # or: cargo build -p fedlink-bridge
+fedlink-bridge -c fedlink.toml
+```
+
+```toml
+# fedlink.toml
+domain = "bridge.example.org"     # accounts are @name@bridge.example.org; serve it over HTTPS
+bind = "127.0.0.1:8080"           # put a TLS reverse proxy in front
+admin_bind = "127.0.0.1:8081"     # loopback only: the admin API has no authentication
+admin_ui = "/path/to/fedlink-admin"   # output of `nix build .#fedlink-admin`
+database = "sqlite://fedlink.sqlite?mode=rwc"   # or postgres://user@host/db
+node = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native"
+poll_secs = 60
+```
+
+Add sources in the admin UI (`http://127.0.0.1:8081`; use an SSH tunnel when
+the bridge runs remotely). Each source is one account and needs a website plus
+feed path, an owner key, or both.
+
+## Owner CLI
+
+```sh
+fedlink keygen owner.key                       # prints the public key for the admin UI
+fedlink follow --key owner.key alice@example.social
+fedlink unfollow --key owner.key alice@example.social
+fedlink delete --key owner.key FEED_ENTRY_ID
+fedlink post --key owner.key "<p>Hello fediverse</p>"
+fedlink inbox --bridge BRIDGE_KEY --account blog
+```
+
+## Things to know
+
+- **Anonymity.** The bridge links a public domain to the Freenet site, and
+  post timing can be correlated. If the owner needs to stay anonymous, run the
+  bridge somewhere that doesn't identify them.
+- **Deletes are best effort** on the fediverse, and Freenet keeps old versions
+  too.
+- **Inbound policy is fixed.** The bridge accepts follows of its accounts,
+  replies and mentions, likes and boosts of its posts, and posts by accounts a
+  source follows. Note HTML is sanitized before it is signed into the inbox.
+  Remote Deletes and Undos remove entries again.
+- **Feed links** are rewritten to `http://127.0.0.1:7509/v1/contract/web/…`,
+  which opens for readers who run a node.
+- **Limits:** a shard holds at most 4 MiB, and the outbox and inbox are single
+  shards for now. Sources are polled every `poll_secs`.
+
+## Licenses
+
+`fedlink-bridge` is AGPL-3.0-only, because it builds on `activitypub_federation`.
+Everything else (core, CLI, site, delegate, admin UI) is MIT OR Apache-2.0.

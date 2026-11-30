@@ -1,0 +1,27 @@
+# fedlink: notes for agents
+
+Design and usage are in README.md. Crates:
+
+- `fedlink-core`: shard names, log types (`Command`, `Inbound`), admin API and
+  delegate message types; `node` feature = native node client.
+- `fedlink-bridge` (AGPL): `ap.rs` fediverse side, `sync.rs` polling and
+  inbox publishing, `db.rs` storage, `admin.rs` admin API, `site.rs` website feeds.
+- `fedlink-cli` (`fedlink`), `fedlink-admin` (Dioxus), `fedlink-site` (browser
+  widget and API), `fedlink-delegate` (owner key on the node).
+
+Rules:
+
+- **Schema changes go through migrations:** add a file under
+  `crates/fedlink-bridge/migrations/` and never edit one that has been released.
+  Migrations and queries must run on both SQLite and Postgres: TEXT/BIGINT
+  only, `$N` placeholders. Check with
+  `FEDLINK_TEST_DATABASE=postgres://… cargo test -p fedlink-bridge db::`.
+- `SHARD_CODE_HASH` in core pins freenet-shared's committed shard wasm. A test
+  checks it. Changing it moves every shard key.
+- Keep the browser crates' `dioxus` / `wasm-bindgen` versions in step with
+  `dioxus-cli` and `wasm-bindgen-cli_0_2_118` in `flake.nix`.
+- Build `fedlink-delegate` in its own cargo invocation. Building it together
+  with `fedlink-site` unifies features and pulls wasm-bindgen into it, and a
+  node cannot load that delegate.
+- Test against a throwaway node rather than the real network:
+  `freenet local --ws-api-port 7611 --config-dir … --data-dir …`.
