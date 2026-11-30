@@ -186,6 +186,9 @@ mod publisher {
 #[cfg(feature = "publisher")]
 pub use publisher::*;
 
+#[cfg(feature = "node")]
+pub mod node;
+
 #[cfg(test)]
 mod tests {
     use super::*;

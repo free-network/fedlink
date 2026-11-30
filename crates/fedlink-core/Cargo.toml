@@ -13,10 +13,16 @@ serde.workspace = true
 serde_json.workspace = true
 bs58.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+getrandom = { version = "0.3", optional = true }
+hex = { workspace = true, optional = true }
 
 [features]
 # Signing logs and deriving contract keys (embeds the shard contract wasm).
 publisher = ["signed-shard-contract/publisher"]
+# Native client for a Freenet node's WebSocket API, and appending to a log.
+node = ["publisher", "freenet-stdlib/net", "dep:tokio", "dep:tokio-tungstenite", "dep:getrandom", "dep:hex"]
 
 [dev-dependencies]
 signed-shard-contract = { workspace = true, features = ["publisher"] }

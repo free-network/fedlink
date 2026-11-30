@@ -1,0 +1,17 @@
+[package]
+name = "fedlink-cli"
+description = "fedlink's owner tool: keys, follows, deletes and posts through the outbox; reading the inbox"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "fedlink"
+path = "src/main.rs"
+
+[dependencies]
+fedlink-core = { workspace = true, features = ["node"] }
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
