@@ -1,0 +1,134 @@
+//! Admin API (see `fedlink_core::admin`) and the admin UI's static files.
+//!
+//! Unauthenticated, so it listens on loopback only (checked at startup), and
+//! answers only requests addressed to a loopback host: a web page cannot reach
+//! it through DNS rebinding.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use activitypub_federation::http_signatures::generate_actor_keypair;
+use axum::extract::{Path, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use fedlink_core::admin::{SourceConfig, SourceStatus, Status};
+use fedlink_core::{contract_key, inbox_name, key_to_string};
+use tower_http::services::{ServeDir, ServeFile};
+
+use crate::App;
+
+type AppState = State<Arc<App>>;
+
+pub fn router(app: Arc<App>, ui: Option<PathBuf>) -> Router {
+    let api = Router::new()
+        .route("/api/status", get(status))
+        .route("/api/sources", post(create))
+        .route("/api/sources/:name", put(update).delete(remove))
+        .route("/api/sync", post(sync))
+        .with_state(app);
+    let api = match ui {
+        Some(dir) => api.fallback_service(ServeDir::new(&dir).fallback(ServeFile::new(dir.join("index.html")))),
+        None => api,
+    };
+    api.layer(middleware::from_fn(loopback_host_only))
+}
+
+async fn loopback_host_only(req: Request, next: Next) -> Response {
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+    let hostname = match host.rsplit_once(':') {
+        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host,
+    };
+    if matches!(hostname, "localhost" | "127.0.0.1" | "[::1]") {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, "the admin interface answers only to localhost").into_response()
+    }
+}
+
+struct ApiError(StatusCode, String);
+
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(e: E) -> Self {
+        let e = e.into();
+        tracing::warn!("admin request failed: {e:#}");
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, self.1).into_response()
+    }
+}
+
+async fn status(State(app): AppState) -> Result<Json<Status>, ApiError> {
+    let bridge = app.inbox_key.verifying_key();
+    let mut sources = Vec::new();
+    for s in app.db.sources().await? {
+        let (followers, following, posts, inbox) = app.db.counts(&s.config.name).await?;
+        sources.push(SourceStatus {
+            handle: format!("@{}@{}", s.config.name, app.domain),
+            inbox_id: contract_key(&bridge, &inbox_name(&s.config.name)).id().to_string(),
+            last_sync: s.last_sync,
+            last_error: s.last_error,
+            followers,
+            following,
+            posts,
+            inbox,
+            config: s.config,
+        });
+    }
+    Ok(Json(Status { domain: app.domain.clone(), bridge_key: key_to_string(&bridge), sources }))
+}
+
+fn check(config: &SourceConfig) -> Result<(), ApiError> {
+    match config.problem() {
+        Some(p) => Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, p)),
+        None => Ok(()),
+    }
+}
+
+async fn create(State(app): AppState, Json(config): Json<SourceConfig>) -> Result<StatusCode, ApiError> {
+    check(&config)?;
+    if app.db.source(&config.name).await?.is_some() {
+        return Err(ApiError(StatusCode::CONFLICT, format!("{} exists already", config.name)));
+    }
+    let keys = generate_actor_keypair()?;
+    app.db.create_source(&config, &keys.private_key, &keys.public_key).await?;
+    app.sync_now.notify_one();
+    Ok(StatusCode::CREATED)
+}
+
+async fn update(
+    State(app): AppState,
+    Path(name): Path<String>,
+    Json(config): Json<SourceConfig>,
+) -> Result<StatusCode, ApiError> {
+    if config.name != name {
+        return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "an account cannot be renamed".into()));
+    }
+    check(&config)?;
+    if !app.db.update_source(&config).await? {
+        return Err(ApiError(StatusCode::NOT_FOUND, format!("no source {name}")));
+    }
+    app.sync_now.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// ponytail: followers are not told (no Delete of the actor); they see it vanish.
+async fn remove(State(app): AppState, Path(name): Path<String>) -> Result<StatusCode, ApiError> {
+    if app.db.delete_source(&name).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError(StatusCode::NOT_FOUND, format!("no source {name}")))
+    }
+}
+
+async fn sync(State(app): AppState) -> StatusCode {
+    app.sync_now.notify_one();
+    StatusCode::ACCEPTED
+}

@@ -158,15 +158,12 @@ impl Node {
     ///
     /// ponytail: read-modify-write; two writers with the same key at the same
     /// moment both write `version + 1` and one append is lost. Fine for one owner.
-    pub async fn append<T: Serialize + DeserializeOwned>(
+    pub async fn append<T: Serialize + DeserializeOwned + Clone>(
         &self,
         key: &SigningKey,
         name: &str,
         items: Vec<T>,
-    ) -> Result<Vec<Entry<T>>, NodeError>
-    where
-        T: Clone,
-    {
+    ) -> Result<Vec<Entry<T>>, NodeError> {
         let (version, mut log) = self.read_log::<T>(&key.verifying_key(), name).await?;
         let at = now();
         let new: Vec<Entry<T>> = items

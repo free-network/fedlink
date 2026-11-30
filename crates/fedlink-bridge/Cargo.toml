@@ -1,0 +1,36 @@
+[package]
+name = "fedlink-bridge"
+description = "Bridges Freenet sites to ActivityPub: publishes their posts, collects replies into an inbox shard"
+# activitypub_federation is AGPL-3.0.
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fedlink-core = { workspace = true, features = ["node"] }
+freenet-stdlib.workspace = true
+activitypub_federation = { version = "0.6.6", default-features = false, features = ["axum"] }
+# The axum activitypub_federation 0.6 is built against.
+axum = { version = "0.7", features = ["json", "query", "tokio", "http1"] }
+tower-http = { version = "0.6", features = ["fs"] }
+sqlx = { version = "0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls", "any", "sqlite", "postgres", "migrate", "macros"] }
+feed-rs = "2"
+ammonia = "4"
+tar = "0.4"
+xz2 = "0.1"
+blake3 = "1"
+hex.workspace = true
+async-trait = "0.1"
+enum_delegate = "0.2"
+url = { version = "2", features = ["serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.8"
+anyhow.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true

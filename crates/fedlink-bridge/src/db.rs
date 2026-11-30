@@ -1,0 +1,528 @@
+//! Storage: SQLite or Postgres through sqlx's `Any` driver.
+//!
+//! Queries use `$N` placeholders, which both backends bind; migrations in
+//! `migrations/` are written to run unchanged on both.
+
+use anyhow::{Context, Result};
+use ed25519_dalek::SigningKey;
+use fedlink_core::admin::SourceConfig;
+use sqlx::any::AnyPoolOptions;
+use sqlx::{AnyPool, Row};
+
+pub struct Db {
+    pool: AnyPool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Source {
+    pub config: SourceConfig,
+    pub private_key: String,
+    pub public_key: String,
+    pub last_sync: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Post {
+    pub post: String,
+    pub ap_id: String,
+    pub content: String,
+    pub url: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub published: i64,
+    pub deleted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteActor {
+    pub id: String,
+    pub handle: String,
+    pub name: Option<String>,
+    pub inbox: String,
+    pub shared_inbox: Option<String>,
+    pub public_key: String,
+    pub fetched_at: i64,
+}
+
+const SOURCE_COLUMNS: &str =
+    "name, display_name, summary, site, feed_path, owner_key, enabled, private_key, public_key, last_sync, last_error";
+
+fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
+    Ok(Source {
+        config: SourceConfig {
+            name: r.try_get("name")?,
+            display_name: r.try_get("display_name")?,
+            summary: r.try_get("summary")?,
+            site: r.try_get("site")?,
+            feed_path: r.try_get("feed_path")?,
+            owner_key: r.try_get("owner_key")?,
+            enabled: r.try_get::<i64, _>("enabled")? != 0,
+        },
+        private_key: r.try_get("private_key")?,
+        public_key: r.try_get("public_key")?,
+        last_sync: r.try_get("last_sync")?,
+        last_error: r.try_get("last_error")?,
+    })
+}
+
+fn post_from_row(r: &sqlx::any::AnyRow) -> Result<Post, sqlx::Error> {
+    Ok(Post {
+        post: r.try_get("post")?,
+        ap_id: r.try_get("ap_id")?,
+        content: r.try_get("content")?,
+        url: r.try_get("url")?,
+        in_reply_to: r.try_get("in_reply_to")?,
+        published: r.try_get("published")?,
+        deleted: r.try_get::<i64, _>("deleted")? != 0,
+    })
+}
+
+impl Db {
+    pub async fn connect(url: &str) -> Result<Self> {
+        sqlx::any::install_default_drivers();
+        // ponytail: one SQLite connection serializes writes (no "database is locked");
+        // use Postgres when that becomes the bottleneck.
+        let max = if url.starts_with("sqlite:") { 1 } else { 8 };
+        let pool = AnyPoolOptions::new()
+            .max_connections(max)
+            .connect(url)
+            .await
+            .with_context(|| format!("opening database {}", url.split('?').next().unwrap_or(url)))?;
+        sqlx::migrate!("./migrations").run(&pool).await.context("running migrations")?;
+        Ok(Self { pool })
+    }
+
+    /// The bridge's inbox signing key, created on first start.
+    pub async fn inbox_key(&self) -> Result<SigningKey> {
+        if let Some(row) = sqlx::query("SELECT v FROM meta WHERE k = 'inbox_key'")
+            .fetch_optional(&self.pool)
+            .await?
+        {
+            let hex: String = row.try_get("v")?;
+            let bytes: [u8; 32] = hex::decode(&hex)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .context("meta.inbox_key is not 32 hex bytes")?;
+            return Ok(SigningKey::from_bytes(&bytes));
+        }
+        let key = fedlink_core::node::generate_key();
+        sqlx::query("INSERT INTO meta (k, v) VALUES ('inbox_key', $1)")
+            .bind(hex::encode(key.to_bytes()))
+            .execute(&self.pool)
+            .await?;
+        Ok(key)
+    }
+
+    pub async fn sources(&self) -> Result<Vec<Source>> {
+        let rows = sqlx::query(&format!("SELECT {SOURCE_COLUMNS} FROM sources ORDER BY name"))
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(source_from_row).collect::<Result<_, _>>()?)
+    }
+
+    pub async fn source(&self, name: &str) -> Result<Option<Source>> {
+        let row = sqlx::query(&format!("SELECT {SOURCE_COLUMNS} FROM sources WHERE name = $1"))
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(source_from_row).transpose()?)
+    }
+
+    /// Fails if the name is taken.
+    pub async fn create_source(&self, c: &SourceConfig, private_key: &str, public_key: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO sources (name, display_name, summary, site, feed_path, owner_key, enabled, private_key, public_key)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&c.name)
+        .bind(&c.display_name)
+        .bind(&c.summary)
+        .bind(&c.site)
+        .bind(&c.feed_path)
+        .bind(&c.owner_key)
+        .bind(c.enabled as i64)
+        .bind(private_key)
+        .bind(public_key)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Returns whether the source exists.
+    pub async fn update_source(&self, c: &SourceConfig) -> Result<bool> {
+        let done = sqlx::query(
+            "UPDATE sources SET display_name = $2, summary = $3, site = $4, feed_path = $5, owner_key = $6, enabled = $7
+             WHERE name = $1",
+        )
+        .bind(&c.name)
+        .bind(&c.display_name)
+        .bind(&c.summary)
+        .bind(&c.site)
+        .bind(&c.feed_path)
+        .bind(&c.owner_key)
+        .bind(c.enabled as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Removes the source and everything recorded for it. Returns whether it existed.
+    pub async fn delete_source(&self, name: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        for table in ["followers", "following", "posts", "commands_done", "inbox"] {
+            sqlx::query(&format!("DELETE FROM {table} WHERE source = $1"))
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let done = sqlx::query("DELETE FROM sources WHERE name = $1").bind(name).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn set_sync_result(&self, name: &str, at: i64, error: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE sources SET last_sync = $2, last_error = $3 WHERE name = $1")
+            .bind(name)
+            .bind(at)
+            .bind(error)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// (followers, following, live posts, inbox entries) of a source.
+    pub async fn counts(&self, name: &str) -> Result<(i64, i64, i64, i64)> {
+        let mut out = [0i64; 4];
+        for (i, q) in [
+            "SELECT COUNT(*) AS n FROM followers WHERE source = $1",
+            "SELECT COUNT(*) AS n FROM following WHERE source = $1",
+            "SELECT COUNT(*) AS n FROM posts WHERE source = $1 AND deleted = 0",
+            "SELECT COUNT(*) AS n FROM inbox WHERE source = $1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            out[i] = sqlx::query(q).bind(name).fetch_one(&self.pool).await?.try_get("n")?;
+        }
+        Ok((out[0], out[1], out[2], out[3]))
+    }
+
+    // Followers.
+
+    pub async fn follower_inboxes(&self, name: &str) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT DISTINCT inbox FROM followers WHERE source = $1")
+            .bind(name)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(|r| r.try_get("inbox")).collect::<Result<_, _>>()?)
+    }
+
+    pub async fn add_follower(&self, name: &str, actor: &str, inbox: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO followers (source, actor, inbox) VALUES ($1, $2, $3)
+             ON CONFLICT (source, actor) DO UPDATE SET inbox = excluded.inbox",
+        )
+        .bind(name)
+        .bind(actor)
+        .bind(inbox)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_follower(&self, name: &str, actor: &str) -> Result<()> {
+        sqlx::query("DELETE FROM followers WHERE source = $1 AND actor = $2")
+            .bind(name)
+            .bind(actor)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // Following.
+
+    pub async fn add_following(&self, name: &str, actor: &str) -> Result<()> {
+        sqlx::query("INSERT INTO following (source, actor) VALUES ($1, $2) ON CONFLICT (source, actor) DO NOTHING")
+            .bind(name)
+            .bind(actor)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn accept_following(&self, name: &str, actor: &str) -> Result<()> {
+        sqlx::query("UPDATE following SET accepted = 1 WHERE source = $1 AND actor = $2")
+            .bind(name)
+            .bind(actor)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_following(&self, name: &str, actor: &str) -> Result<()> {
+        sqlx::query("DELETE FROM following WHERE source = $1 AND actor = $2")
+            .bind(name)
+            .bind(actor)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Sources that follow `actor` (and were accepted).
+    pub async fn sources_following(&self, actor: &str) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT source FROM following WHERE actor = $1 AND accepted = 1")
+            .bind(actor)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(|r| r.try_get("source")).collect::<Result<_, _>>()?)
+    }
+
+    // Posts.
+
+    pub async fn post(&self, name: &str, post: &str) -> Result<Option<Post>> {
+        let row = sqlx::query("SELECT * FROM posts WHERE source = $1 AND post = $2")
+            .bind(name)
+            .bind(post)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(post_from_row).transpose()?)
+    }
+
+    /// The source and post an ActivityPub id of ours belongs to.
+    pub async fn post_by_ap_id(&self, ap_id: &str) -> Result<Option<(String, Post)>> {
+        let row = sqlx::query("SELECT * FROM posts WHERE ap_id = $1")
+            .bind(ap_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(match row {
+            Some(r) => Some((r.try_get("source")?, post_from_row(&r)?)),
+            None => None,
+        })
+    }
+
+    pub async fn upsert_post(&self, name: &str, p: &Post) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO posts (source, post, ap_id, content, url, in_reply_to, published, deleted)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (source, post) DO UPDATE SET content = excluded.content, url = excluded.url,
+               in_reply_to = excluded.in_reply_to, deleted = excluded.deleted",
+        )
+        .bind(name)
+        .bind(&p.post)
+        .bind(&p.ap_id)
+        .bind(&p.content)
+        .bind(&p.url)
+        .bind(&p.in_reply_to)
+        .bind(p.published)
+        .bind(p.deleted as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // Outbox commands.
+
+    pub async fn command_done(&self, name: &str, entry: &str) -> Result<bool> {
+        Ok(sqlx::query("SELECT 1 AS one FROM commands_done WHERE source = $1 AND entry = $2")
+            .bind(name)
+            .bind(entry)
+            .fetch_optional(&self.pool)
+            .await?
+            .is_some())
+    }
+
+    pub async fn mark_command_done(&self, name: &str, entry: &str) -> Result<()> {
+        sqlx::query("INSERT INTO commands_done (source, entry) VALUES ($1, $2) ON CONFLICT (source, entry) DO NOTHING")
+            .bind(name)
+            .bind(entry)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // Inbox.
+
+    /// Adds an entry unless one with this `ap` id is already there.
+    pub async fn inbox_add(&self, name: &str, id: &str, ap: &str, at: i64, entry: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let exists = sqlx::query("SELECT 1 AS one FROM inbox WHERE source = $1 AND ap = $2")
+            .bind(name)
+            .bind(ap)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        if !exists {
+            sqlx::query("INSERT INTO inbox (source, id, ap, at, entry) VALUES ($1, $2, $3, $4, $5)")
+                .bind(name)
+                .bind(id)
+                .bind(ap)
+                .bind(at)
+                .bind(entry)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE sources SET inbox_change = inbox_change + 1 WHERE name = $1")
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Replaces the entry of `ap` everywhere (an edited note). Returns whether any changed.
+    pub async fn inbox_replace(&self, ap: &str, entry_for: impl Fn(&str) -> Option<String>) -> Result<bool> {
+        let rows = sqlx::query("SELECT source, id, entry FROM inbox WHERE ap = $1")
+            .bind(ap)
+            .fetch_all(&self.pool)
+            .await?;
+        let mut changed = false;
+        for r in rows {
+            let (source, id, old): (String, String, String) =
+                (r.try_get("source")?, r.try_get("id")?, r.try_get("entry")?);
+            let Some(new) = entry_for(&old) else { continue };
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("UPDATE inbox SET entry = $3 WHERE source = $1 AND id = $2")
+                .bind(&source)
+                .bind(&id)
+                .bind(&new)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE sources SET inbox_change = inbox_change + 1 WHERE name = $1")
+                .bind(&source)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// Removes every entry about `ap` (retracted by its author). Returns whether any were.
+    pub async fn inbox_remove(&self, ap: &str) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE sources SET inbox_change = inbox_change + 1 WHERE name IN (SELECT source FROM inbox WHERE ap = $1)")
+            .bind(ap)
+            .execute(&mut *tx)
+            .await?;
+        let done = sqlx::query("DELETE FROM inbox WHERE ap = $1").bind(ap).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// (id, at, entry JSON) of a source's inbox, oldest first.
+    pub async fn inbox_entries(&self, name: &str) -> Result<Vec<(String, i64, String)>> {
+        let rows = sqlx::query("SELECT id, at, entry FROM inbox WHERE source = $1 ORDER BY at, id")
+            .bind(name)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Ok((r.try_get("id")?, r.try_get("at")?, r.try_get("entry")?)))
+            .collect::<Result<_, sqlx::Error>>()?)
+    }
+
+    /// Sources whose inbox shard is out of date: (name, version last written, current change).
+    pub async fn dirty_inboxes(&self) -> Result<Vec<(String, i64, i64)>> {
+        let rows = sqlx::query(
+            "SELECT name, inbox_version, inbox_change FROM sources WHERE inbox_change > inbox_published",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Ok((r.try_get("name")?, r.try_get("inbox_version")?, r.try_get("inbox_change")?)))
+            .collect::<Result<_, sqlx::Error>>()?)
+    }
+
+    /// Record that shard `version` reflecting change `change` was written. Read the
+    /// change before the entries: a change in between leaves the inbox dirty.
+    pub async fn inbox_written(&self, name: &str, version: i64, change: i64) -> Result<()> {
+        sqlx::query("UPDATE sources SET inbox_version = $2, inbox_published = $3 WHERE name = $1")
+            .bind(name)
+            .bind(version)
+            .bind(change)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // Remote actors.
+
+    pub async fn actor(&self, id: &str) -> Result<Option<RemoteActor>> {
+        let row = sqlx::query("SELECT * FROM actors WHERE id = $1").bind(id).fetch_optional(&self.pool).await?;
+        Ok(match row {
+            Some(r) => Some(RemoteActor {
+                id: r.try_get("id")?,
+                handle: r.try_get("handle")?,
+                name: r.try_get("name")?,
+                inbox: r.try_get("inbox")?,
+                shared_inbox: r.try_get("shared_inbox")?,
+                public_key: r.try_get("public_key")?,
+                fetched_at: r.try_get("fetched_at")?,
+            }),
+            None => None,
+        })
+    }
+
+    pub async fn upsert_actor(&self, a: &RemoteActor) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO actors (id, handle, name, inbox, shared_inbox, public_key, fetched_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (id) DO UPDATE SET handle = excluded.handle, name = excluded.name, inbox = excluded.inbox,
+               shared_inbox = excluded.shared_inbox, public_key = excluded.public_key, fetched_at = excluded.fetched_at",
+        )
+        .bind(&a.id)
+        .bind(&a.handle)
+        .bind(&a.name)
+        .bind(&a.inbox)
+        .bind(&a.shared_inbox)
+        .bind(&a.public_key)
+        .bind(a.fetched_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn db() -> Db {
+        Db::connect("sqlite::memory:").await.unwrap()
+    }
+
+    fn source(name: &str) -> SourceConfig {
+        SourceConfig { name: name.into(), owner_key: Some("k".into()), enabled: true, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn sources_and_inbox() {
+        let db = db().await;
+        let key = db.inbox_key().await.unwrap();
+        assert_eq!(db.inbox_key().await.unwrap().to_bytes(), key.to_bytes(), "key is stable");
+
+        db.create_source(&source("a"), "priv", "pub").await.unwrap();
+        assert!(db.create_source(&source("a"), "priv", "pub").await.is_err(), "names are unique");
+        let mut c = source("a");
+        c.enabled = false;
+        assert!(db.update_source(&c).await.unwrap());
+        assert!(!db.source("a").await.unwrap().unwrap().config.enabled);
+
+        db.inbox_add("a", "1", "https://x/1", 5, "{}").await.unwrap();
+        db.inbox_add("a", "2", "https://x/1", 6, "{}").await.unwrap();
+        assert_eq!(db.inbox_entries("a").await.unwrap().len(), 1, "one entry per ap id");
+        assert_eq!(db.dirty_inboxes().await.unwrap(), vec![("a".to_string(), 0, 1)]);
+        db.inbox_written("a", 7, 1).await.unwrap();
+        assert!(db.dirty_inboxes().await.unwrap().is_empty());
+
+        assert!(db.inbox_remove("https://x/1").await.unwrap());
+        assert_eq!(db.dirty_inboxes().await.unwrap(), vec![("a".to_string(), 7, 2)]);
+
+        db.add_follower("a", "https://r/u", "https://r/inbox").await.unwrap();
+        db.add_follower("a", "https://r/u", "https://r/inbox").await.unwrap();
+        assert_eq!(db.counts("a").await.unwrap().0, 1);
+        assert!(db.delete_source("a").await.unwrap());
+        assert_eq!(db.counts("a").await.unwrap(), (0, 0, 0, 0));
+    }
+}

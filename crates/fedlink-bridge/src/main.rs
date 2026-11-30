@@ -1,0 +1,143 @@
+//! fedlink-bridge: publishes Freenet sites to the fediverse and collects what
+//! comes back into per-account inbox shards. See the README for the design.
+
+mod admin;
+mod ap;
+mod db;
+mod site;
+mod sync;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use activitypub_federation::config::{FederationConfig, FederationMiddleware};
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use ed25519_dalek::SigningKey;
+use fedlink_core::node::{DEFAULT_URL, Node};
+use serde::Deserialize;
+use tokio::sync::Notify;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// Configuration file.
+    #[arg(long, short, env = "FEDLINK_CONFIG", default_value = "fedlink.toml")]
+    config: PathBuf,
+}
+
+/// The infrastructure; sources are managed in the admin UI.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    /// Public domain of the bridge; accounts are `@name@domain`. Serve it over HTTPS.
+    domain: String,
+    /// Where the fediverse-facing HTTP server listens (put a TLS proxy in front).
+    #[serde(default = "default_bind")]
+    bind: SocketAddr,
+    /// Admin API and UI. Must be a loopback address: it is unauthenticated.
+    #[serde(default = "default_admin_bind")]
+    admin_bind: SocketAddr,
+    /// Directory with the built admin UI (crates/fedlink-admin).
+    admin_ui: Option<PathBuf>,
+    /// `sqlite://path?mode=rwc` or `postgres://…`.
+    #[serde(default = "default_database")]
+    database: String,
+    /// The Freenet node's WebSocket API.
+    #[serde(default = "default_node")]
+    node: String,
+    /// Seconds between syncs.
+    #[serde(default = "default_poll")]
+    poll_secs: u64,
+    /// Allow plain-http actors and webfinger (local testing only).
+    #[serde(default)]
+    debug: bool,
+}
+
+fn default_bind() -> SocketAddr {
+    "127.0.0.1:8080".parse().unwrap()
+}
+fn default_admin_bind() -> SocketAddr {
+    "127.0.0.1:8081".parse().unwrap()
+}
+fn default_database() -> String {
+    "sqlite://fedlink.sqlite?mode=rwc".into()
+}
+fn default_node() -> String {
+    DEFAULT_URL.into()
+}
+fn default_poll() -> u64 {
+    60
+}
+
+/// Shared by every request handler and the background tasks.
+pub struct App {
+    pub db: db::Db,
+    pub node: Node,
+    pub domain: String,
+    /// Signs every account's inbox shard.
+    pub inbox_key: SigningKey,
+    /// Wakes the sync loop early.
+    pub sync_now: Notify,
+    /// Wakes the inbox publisher.
+    pub inbox_changed: Notify,
+}
+
+pub type Ctx = activitypub_federation::config::Data<Arc<App>>;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "info,activitypub_federation=info".into()),
+        )
+        .init();
+    let cli = Cli::parse();
+    let text = std::fs::read_to_string(&cli.config)
+        .with_context(|| format!("reading {}", cli.config.display()))?;
+    let config: Config = toml::from_str(&text).with_context(|| format!("parsing {}", cli.config.display()))?;
+    if !config.admin_bind.ip().is_loopback() {
+        bail!("admin_bind must be a loopback address: the admin API has no authentication");
+    }
+
+    let db = db::Db::connect(&config.database).await?;
+    let inbox_key = db.inbox_key().await?;
+    let app = Arc::new(App {
+        db,
+        node: Node::new(config.node.clone(), Duration::from_secs(120)),
+        domain: config.domain.clone(),
+        inbox_key,
+        sync_now: Notify::new(),
+        inbox_changed: Notify::new(),
+    });
+
+    let federation = FederationConfig::builder()
+        .domain(config.domain.clone())
+        .app_data(app.clone())
+        .debug(config.debug)
+        .build()
+        .await?;
+
+    tokio::spawn(sync::run(federation.to_request_data(), Duration::from_secs(config.poll_secs)));
+    tokio::spawn(sync::publish_inboxes(app.clone()));
+
+    let public = ap::router().layer(FederationMiddleware::new(federation.clone()));
+    let admin = admin::router(app.clone(), config.admin_ui.clone());
+
+    let public_listener = tokio::net::TcpListener::bind(config.bind).await?;
+    let admin_listener = tokio::net::TcpListener::bind(config.admin_bind).await?;
+    tracing::info!(
+        "fediverse side on {}, admin on http://{}, inbox key {}",
+        config.bind,
+        config.admin_bind,
+        fedlink_core::key_to_string(&app.inbox_key.verifying_key())
+    );
+    tokio::try_join!(
+        async { axum::serve(public_listener, public).await.context("public server") },
+        async { axum::serve(admin_listener, admin).await.context("admin server") },
+    )?;
+    Ok(())
+}

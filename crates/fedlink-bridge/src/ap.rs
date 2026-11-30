@@ -1,0 +1,933 @@
+//! The fediverse side: actors, notes, WebFinger, inbox, delivery.
+//!
+//! Every source is a local actor `https://{domain}/users/{name}`. Remote
+//! activities are accepted only when they concern us: follows of our accounts,
+//! replies, mentions, likes and boosts of our posts, and posts by accounts we
+//! follow. Everything accepted lands in the source's inbox shard.
+
+use std::sync::Arc;
+
+use activitypub_federation::activity_queue::queue_activity;
+use activitypub_federation::axum::inbox::{ActivityData, receive_activity};
+use activitypub_federation::axum::json::FederationJson;
+use activitypub_federation::fetch::object_id::ObjectId;
+use activitypub_federation::fetch::webfinger::{Webfinger, build_webfinger_response, extract_webfinger_name};
+use activitypub_federation::kinds::activity::{
+    AcceptType, AnnounceType, CreateType, DeleteType, FollowType, LikeType, UndoType, UpdateType,
+};
+use activitypub_federation::protocol::helpers::deserialize_one_or_many;
+use activitypub_federation::protocol::public_key::PublicKey;
+use activitypub_federation::protocol::verification::verify_domains_match;
+use activitypub_federation::traits::{ActivityHandler, Actor, Object};
+use axum::extract::{Path, Query};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::{DateTime, TimeZone, Utc};
+use fedlink_core::Inbound;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tracing::debug;
+use url::Url;
+
+use crate::{App, Ctx, db};
+#[allow(unused_imports)] // enum_delegate expands to `Data<…>`.
+use activitypub_federation::config::Data;
+
+pub const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
+const CONTEXT: &str = "https://www.w3.org/ns/activitystreams";
+
+/// Handler error: anything, answered as 500 (or 404 via [`not_found`]).
+#[derive(Debug)]
+pub struct Error(pub anyhow::Error, StatusCode);
+
+impl<T: Into<anyhow::Error>> From<T> for Error {
+    fn from(e: T) -> Self {
+        Error(e.into(), StatusCode::INTERNAL_SERVER_ERROR)
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        if self.1.is_server_error() {
+            tracing::warn!("request failed: {:#}", self.0);
+        }
+        (self.1, self.0.to_string()).into_response()
+    }
+}
+
+fn not_found(what: impl std::fmt::Display) -> Error {
+    Error(anyhow::anyhow!("{what} not found"), StatusCode::NOT_FOUND)
+}
+
+fn bad_request(what: impl std::fmt::Display) -> Error {
+    Error(anyhow::anyhow!("{what}"), StatusCode::BAD_REQUEST)
+}
+
+// URLs of local things.
+
+pub fn actor_url(domain: &str, name: &str) -> Url {
+    Url::parse(&format!("https://{domain}/users/{name}")).expect("valid account names make valid URLs")
+}
+
+fn sub_url(domain: &str, name: &str, rest: &str) -> Url {
+    Url::parse(&format!("https://{domain}/users/{name}/{rest}")).expect("valid URL")
+}
+
+/// ActivityPub id of a post. Hashed: feed entry ids can be any string.
+pub fn post_url(domain: &str, name: &str, post: &str) -> Url {
+    let hash = blake3::hash(post.as_bytes()).to_hex();
+    sub_url(domain, name, &format!("posts/{}", &hash[..32]))
+}
+
+/// Deterministic, so the Undo of a Follow names the same id.
+fn follow_url(domain: &str, name: &str, target: &Url) -> Url {
+    let hash = blake3::hash(target.as_str().as_bytes()).to_hex();
+    sub_url(domain, name, &format!("follows/{}", &hash[..32]))
+}
+
+fn unique_url(domain: &str, name: &str, kind: &str) -> Url {
+    sub_url(domain, name, &format!("activities/{kind}/{}", fedlink_core::node::new_id()))
+}
+
+/// The account name if `url` is (or is below) one of our actors.
+pub fn local_name(domain: &str, url: &Url) -> Option<String> {
+    if url.host_str() != Some(domain) {
+        return None;
+    }
+    let mut segments = url.path_segments()?;
+    (segments.next()? == "users").then(|| segments.next().map(str::to_owned)).flatten()
+}
+
+/// The id of an object given inline or by reference.
+fn object_id(v: &Value) -> Option<Url> {
+    match v {
+        Value::String(s) => Url::parse(s).ok(),
+        Value::Object(o) => o.get("id").and_then(Value::as_str).and_then(|s| Url::parse(s).ok()),
+        _ => None,
+    }
+}
+
+// Actors.
+
+#[derive(Clone, Debug)]
+pub struct DbActor {
+    pub id: Url,
+    pub username: String,
+    pub handle: String,
+    pub name: Option<String>,
+    pub summary: Option<String>,
+    pub inbox: Url,
+    pub shared_inbox: Option<Url>,
+    pub public_key: String,
+    pub private_key: Option<String>,
+    pub fetched_at: Option<DateTime<Utc>>,
+}
+
+impl DbActor {
+    pub fn local(domain: &str, s: &db::Source) -> Self {
+        let name = &s.config.name;
+        DbActor {
+            id: actor_url(domain, name),
+            username: name.clone(),
+            handle: format!("@{name}@{domain}"),
+            name: s.config.display_name.clone(),
+            summary: s.config.summary.clone(),
+            inbox: sub_url(domain, name, "inbox"),
+            shared_inbox: Some(Url::parse(&format!("https://{domain}/inbox")).expect("valid URL")),
+            public_key: s.public_key.clone(),
+            private_key: Some(s.private_key.clone()),
+            fetched_at: None,
+        }
+    }
+
+    pub fn as_inbound(&self) -> fedlink_core::Actor {
+        fedlink_core::Actor { id: self.id.to_string(), handle: self.handle.clone(), name: self.name.clone() }
+    }
+
+    fn delivery_inbox(&self) -> Url {
+        self.shared_inbox.clone().unwrap_or_else(|| self.inbox.clone())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Person {
+    #[serde(rename = "type")]
+    kind: String,
+    id: ObjectId<DbActor>,
+    preferred_username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    inbox: Url,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outbox: Option<Url>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    followers: Option<Url>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoints: Option<Endpoints>,
+    public_key: PublicKey,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Endpoints {
+    #[serde(default)]
+    shared_inbox: Option<Url>,
+}
+
+#[async_trait::async_trait]
+impl Object for DbActor {
+    type DataType = Arc<App>;
+    type Kind = Person;
+    type Error = Error;
+
+    fn last_refreshed_at(&self) -> Option<DateTime<Utc>> {
+        // Local actors are never refetched.
+        Some(self.fetched_at.unwrap_or_else(Utc::now))
+    }
+
+    async fn read_from_id(id: Url, data: &Ctx) -> Result<Option<Self>, Error> {
+        if let Some(name) = local_name(&data.domain, &id) {
+            if id != actor_url(&data.domain, &name) {
+                return Ok(None);
+            }
+            return Ok(data.db.source(&name).await?.map(|s| DbActor::local(&data.domain, &s)));
+        }
+        let Some(a) = data.db.actor(id.as_str()).await? else { return Ok(None) };
+        Ok(Some(DbActor {
+            id: Url::parse(&a.id)?,
+            username: a.handle.trim_start_matches('@').split('@').next().unwrap_or_default().to_owned(),
+            handle: a.handle,
+            name: a.name,
+            summary: None,
+            inbox: Url::parse(&a.inbox)?,
+            shared_inbox: a.shared_inbox.as_deref().map(Url::parse).transpose()?,
+            public_key: a.public_key,
+            private_key: None,
+            fetched_at: Utc.timestamp_opt(a.fetched_at, 0).single(),
+        }))
+    }
+
+    async fn into_json(self, data: &Ctx) -> Result<Person, Error> {
+        Ok(Person {
+            kind: "Person".into(),
+            id: self.id.clone().into(),
+            preferred_username: self.username.clone(),
+            name: self.name.clone(),
+            summary: self.summary.clone(),
+            inbox: self.inbox.clone(),
+            outbox: Some(sub_url(&data.domain, &self.username, "outbox")),
+            followers: Some(sub_url(&data.domain, &self.username, "followers")),
+            endpoints: Some(Endpoints { shared_inbox: self.shared_inbox.clone() }),
+            public_key: self.public_key(),
+        })
+    }
+
+    async fn verify(json: &Person, expected_domain: &Url, _data: &Ctx) -> Result<(), Error> {
+        verify_domains_match(json.id.inner(), expected_domain)?;
+        Ok(())
+    }
+
+    async fn from_json(json: Person, data: &Ctx) -> Result<Self, Error> {
+        let host = json.id.inner().host_str().unwrap_or_default().to_owned();
+        let shared_inbox = json.endpoints.and_then(|e| e.shared_inbox);
+        let actor = DbActor {
+            id: json.id.into_inner(),
+            handle: format!("@{}@{host}", json.preferred_username),
+            username: json.preferred_username,
+            name: json.name.map(|n| ammonia::clean_text(&n)),
+            summary: None,
+            inbox: json.inbox,
+            shared_inbox,
+            public_key: json.public_key.public_key_pem,
+            private_key: None,
+            fetched_at: Some(Utc::now()),
+        };
+        data.db
+            .upsert_actor(&db::RemoteActor {
+                id: actor.id.to_string(),
+                handle: actor.handle.clone(),
+                name: actor.name.clone(),
+                inbox: actor.inbox.to_string(),
+                shared_inbox: actor.shared_inbox.as_ref().map(Url::to_string),
+                public_key: actor.public_key.clone(),
+                fetched_at: Utc::now().timestamp(),
+            })
+            .await?;
+        Ok(actor)
+    }
+}
+
+impl Actor for DbActor {
+    fn id(&self) -> Url {
+        self.id.clone()
+    }
+    fn public_key_pem(&self) -> &str {
+        &self.public_key
+    }
+    fn private_key_pem(&self) -> Option<String> {
+        self.private_key.clone()
+    }
+    fn inbox(&self) -> Url {
+        self.inbox.clone()
+    }
+    fn shared_inbox(&self) -> Option<Url> {
+        self.shared_inbox.clone()
+    }
+}
+
+// Notes we publish.
+
+pub fn note_json(domain: &str, name: &str, p: &db::Post) -> Value {
+    let mut note = json!({
+        "type": "Note",
+        "id": p.ap_id,
+        "attributedTo": actor_url(domain, name),
+        "to": [PUBLIC],
+        "cc": [sub_url(domain, name, "followers")],
+        "content": p.content,
+        "published": Utc.timestamp_opt(p.published, 0).single().unwrap_or_default().to_rfc3339(),
+    });
+    if let Some(r) = &p.in_reply_to {
+        note["inReplyTo"] = json!(r);
+    }
+    if let Some(u) = &p.url {
+        note["url"] = json!(u);
+    }
+    note
+}
+
+// Sending.
+
+/// An activity we send, as plain JSON.
+#[derive(Serialize, Debug)]
+struct Outgoing {
+    #[serde(skip)]
+    id: Url,
+    #[serde(skip)]
+    actor: Url,
+    #[serde(flatten)]
+    json: Value,
+}
+
+#[async_trait::async_trait]
+impl ActivityHandler for Outgoing {
+    type DataType = Arc<App>;
+    type Error = Error;
+    fn id(&self) -> &Url {
+        &self.id
+    }
+    fn actor(&self) -> &Url {
+        &self.actor
+    }
+    // queue_activity needs an ActivityHandler; an Outgoing is never received.
+    async fn verify(&self, _: &Ctx) -> Result<(), Error> {
+        Err(anyhow::anyhow!("outgoing activities are not received").into())
+    }
+    async fn receive(self, _: &Ctx) -> Result<(), Error> {
+        Err(anyhow::anyhow!("outgoing activities are not received").into())
+    }
+}
+
+/// Queue `activity` (JSON with an `id`) from `from` to `inboxes`.
+pub async fn send(data: &Ctx, from: &DbActor, mut activity: Value, inboxes: Vec<Url>) -> anyhow::Result<()> {
+    if inboxes.is_empty() {
+        return Ok(());
+    }
+    activity["@context"] = json!(CONTEXT);
+    activity["actor"] = json!(from.id);
+    let id = activity["id"].as_str().and_then(|s| Url::parse(s).ok()).ok_or_else(|| anyhow::anyhow!("activity without id"))?;
+    let outgoing = Outgoing { id, actor: from.id.clone(), json: activity };
+    queue_activity(&outgoing, from, inboxes, data).await?;
+    Ok(())
+}
+
+pub async fn follower_inboxes(data: &Ctx, name: &str) -> anyhow::Result<Vec<Url>> {
+    let mut out: Vec<Url> = Vec::new();
+    for i in data.db.follower_inboxes(name).await? {
+        out.push(Url::parse(&i)?);
+    }
+    Ok(out)
+}
+
+/// Create, Update or Delete of one of our posts, to the source's followers.
+pub async fn send_post(data: &Ctx, from: &DbActor, kind: &str, p: &db::Post) -> anyhow::Result<()> {
+    let object = if kind == "Delete" {
+        json!({ "type": "Tombstone", "id": p.ap_id })
+    } else {
+        note_json(&data.domain, &from.username, p)
+    };
+    let activity = json!({
+        "type": kind,
+        "id": unique_url(&data.domain, &from.username, &kind.to_lowercase()),
+        "to": [PUBLIC],
+        "cc": [sub_url(&data.domain, &from.username, "followers")],
+        "object": object,
+    });
+    send(data, from, activity, follower_inboxes(data, &from.username).await?).await
+}
+
+fn follow_json(domain: &str, from: &DbActor, target: &DbActor) -> Value {
+    json!({
+        "type": "Follow",
+        "id": follow_url(domain, &from.username, &target.id),
+        "actor": from.id,
+        "object": target.id,
+    })
+}
+
+pub async fn send_follow(data: &Ctx, from: &DbActor, target: &DbActor, undo: bool) -> anyhow::Result<()> {
+    let follow = follow_json(&data.domain, from, target);
+    let activity = if undo {
+        json!({ "type": "Undo", "id": unique_url(&data.domain, &from.username, "undo"), "object": follow })
+    } else {
+        follow
+    };
+    send(data, from, activity, vec![target.inbox.clone()]).await
+}
+
+// Receiving.
+
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(untagged)]
+#[enum_delegate::implement(ActivityHandler)]
+pub enum Incoming {
+    Follow(Follow),
+    Accept(Accept),
+    Undo(Undo),
+    Create(NoteActivity<CreateType>),
+    Update(NoteActivity<UpdateType>),
+    Like(React<LikeType>),
+    Announce(React<AnnounceType>),
+    Delete(Delete),
+    /// Anything else is acknowledged and dropped.
+    Other(Other),
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct Follow {
+    id: Url,
+    actor: ObjectId<DbActor>,
+    #[serde(rename = "type")]
+    kind: FollowType,
+    object: Url,
+}
+
+#[async_trait::async_trait]
+impl ActivityHandler for Follow {
+    type DataType = Arc<App>;
+    type Error = Error;
+    fn id(&self) -> &Url {
+        &self.id
+    }
+    fn actor(&self) -> &Url {
+        self.actor.inner()
+    }
+    async fn verify(&self, _: &Ctx) -> Result<(), Error> {
+        verify_domains_match(&self.id, self.actor.inner())?;
+        Ok(())
+    }
+    async fn receive(self, data: &Ctx) -> Result<(), Error> {
+        let name = local_name(&data.domain, &self.object).ok_or_else(|| bad_request("follow of a non-local actor"))?;
+        let source = data.db.source(&name).await?.filter(|s| s.config.enabled).ok_or_else(|| not_found(&name))?;
+        let local = DbActor::local(&data.domain, &source);
+        let follower = self.actor.dereference(data).await?;
+        data.db.add_follower(&name, follower.id.as_str(), follower.delivery_inbox().as_str()).await?;
+        let accept = json!({
+            "type": "Accept",
+            "id": unique_url(&data.domain, &name, "accept"),
+            "object": serde_json::to_value(&self)?,
+        });
+        send(data, &local, accept, vec![follower.inbox.clone()]).await?;
+        add_inbound(data, &name, self.id.as_str(), Inbound::Followed { actor: follower.as_inbound() }).await
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct Accept {
+    id: Url,
+    actor: ObjectId<DbActor>,
+    #[serde(rename = "type")]
+    kind: AcceptType,
+    object: Value,
+}
+
+#[async_trait::async_trait]
+impl ActivityHandler for Accept {
+    type DataType = Arc<App>;
+    type Error = Error;
+    fn id(&self) -> &Url {
+        &self.id
+    }
+    fn actor(&self) -> &Url {
+        self.actor.inner()
+    }
+    async fn verify(&self, _: &Ctx) -> Result<(), Error> {
+        verify_domains_match(&self.id, self.actor.inner())?;
+        Ok(())
+    }
+    async fn receive(self, data: &Ctx) -> Result<(), Error> {
+        // Our Follow, by id or inline: its id names the following account.
+        let Some(follow) = object_id(&self.object) else { return Err(bad_request("Accept without object")) };
+        match local_name(&data.domain, &follow) {
+            Some(name) if follow == follow_url(&data.domain, &name, self.actor.inner()) => {
+                data.db.accept_following(&name, self.actor.inner().as_str()).await?;
+                Ok(())
+            }
+            _ => {
+                debug!("ignoring Accept of {follow}");
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct Undo {
+    id: Url,
+    actor: ObjectId<DbActor>,
+    #[serde(rename = "type")]
+    kind: UndoType,
+    object: Value,
+}
+
+#[async_trait::async_trait]
+impl ActivityHandler for Undo {
+    type DataType = Arc<App>;
+    type Error = Error;
+    fn id(&self) -> &Url {
+        &self.id
+    }
+    fn actor(&self) -> &Url {
+        self.actor.inner()
+    }
+    async fn verify(&self, _: &Ctx) -> Result<(), Error> {
+        verify_domains_match(&self.id, self.actor.inner())?;
+        // An actor can only undo its own activities.
+        let undone = object_id(&self.object).ok_or_else(|| bad_request("Undo without object"))?;
+        verify_domains_match(&undone, self.actor.inner())?;
+        Ok(())
+    }
+    async fn receive(self, data: &Ctx) -> Result<(), Error> {
+        let undone = object_id(&self.object).ok_or_else(|| bad_request("Undo without object"))?;
+        if self.object.get("type").and_then(Value::as_str) == Some("Follow")
+            && let Some(target) = self.object.get("object").and_then(object_id)
+            && let Some(name) = local_name(&data.domain, &target)
+        {
+            data.db.remove_follower(&name, self.actor.inner().as_str()).await?;
+        }
+        // Retracts the Followed, Like or Announce entry it created.
+        if data.db.inbox_remove(undone.as_str()).await? {
+            data.inbox_changed.notify_one();
+        }
+        Ok(())
+    }
+}
+
+/// A note as received: only what is shown in the inbox.
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteIn {
+    id: Url,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    in_reply_to: Option<Url>,
+    #[serde(default)]
+    url: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_one_or_many")]
+    to: Vec<Value>,
+    #[serde(default, deserialize_with = "deserialize_one_or_many")]
+    cc: Vec<Value>,
+}
+
+impl NoteIn {
+    fn is_post(&self) -> bool {
+        matches!(self.kind.as_str(), "Note" | "Article" | "Page" | "Question")
+    }
+
+    fn url(&self) -> Option<String> {
+        match &self.url {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Object(o)) => o.get("href").and_then(Value::as_str).map(str::to_owned),
+            Some(Value::Array(a)) => a.iter().find_map(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Object(o) => o.get("href").and_then(Value::as_str).map(str::to_owned),
+                _ => None,
+            }),
+            _ => None,
+        }
+    }
+
+    fn content(&self) -> String {
+        ammonia::clean(self.content.as_deref().unwrap_or_default())
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct NoteActivity<K> {
+    id: Url,
+    actor: ObjectId<DbActor>,
+    #[serde(rename = "type")]
+    kind: K,
+    object: NoteIn,
+}
+
+impl<K> NoteActivity<K> {
+    fn check(&self) -> Result<(), Error> {
+        verify_domains_match(&self.id, self.actor.inner())?;
+        verify_domains_match(&self.object.id, self.actor.inner())?;
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl ActivityHandler for NoteActivity<CreateType> {
+    type DataType = Arc<App>;
+    type Error = Error;
+    fn id(&self) -> &Url {
+        &self.id
+    }
+    fn actor(&self) -> &Url {
+        self.actor.inner()
+    }
+    async fn verify(&self, _: &Ctx) -> Result<(), Error> {
+        self.check()
+    }
+    async fn receive(self, data: &Ctx) -> Result<(), Error> {
+        if !self.object.is_post() {
+            debug!("ignoring Create of a {}", self.object.kind);
+            return Ok(());
+        }
+        // (source, our post it replies to)
+        let mut targets: Vec<(String, Option<String>)> = Vec::new();
+        if let Some(parent) = &self.object.in_reply_to
+            && let Some((source, post)) = data.db.post_by_ap_id(parent.as_str()).await?
+        {
+            targets.push((source, Some(post.post)));
+        }
+        // Addressed to one of our accounts (a mention), or by an account one follows.
+        let mentioned = self.object.to.iter().chain(&self.object.cc).filter_map(object_id).filter_map(|u| {
+            let name = local_name(&data.domain, &u)?;
+            (u == actor_url(&data.domain, &name)).then_some(name)
+        });
+        let mentioned: Vec<String> = mentioned.collect();
+        for source in mentioned.into_iter().chain(data.db.sources_following(self.actor.inner().as_str()).await?) {
+            if !targets.iter().any(|(s, _)| *s == source) {
+                targets.push((source, None));
+            }
+        }
+        if targets.is_empty() {
+            debug!("ignoring {}: not addressed to us", self.object.id);
+            return Ok(());
+        }
+        let author = self.actor.dereference(data).await?;
+        for (source, reply_to) in targets {
+            let entry = Inbound::Note {
+                object: self.object.id.to_string(),
+                actor: author.as_inbound(),
+                content: self.object.content(),
+                reply_to,
+                url: self.object.url(),
+            };
+            add_inbound(data, &source, self.object.id.as_str(), entry).await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl ActivityHandler for NoteActivity<UpdateType> {
+    type DataType = Arc<App>;
+    type Error = Error;
+    fn id(&self) -> &Url {
+        &self.id
+    }
+    fn actor(&self) -> &Url {
+        self.actor.inner()
+    }
+    async fn verify(&self, _: &Ctx) -> Result<(), Error> {
+        self.check()
+    }
+    async fn receive(self, data: &Ctx) -> Result<(), Error> {
+        if !self.object.is_post() {
+            debug!("ignoring Update of a {}", self.object.kind);
+            return Ok(());
+        }
+        let content = self.object.content();
+        let changed = data
+            .db
+            .inbox_replace(self.object.id.as_str(), |old| {
+                let mut entry: Inbound = serde_json::from_str(old).ok()?;
+                if let Inbound::Note { content: c, .. } = &mut entry {
+                    *c = content.clone();
+                }
+                serde_json::to_string(&entry).ok()
+            })
+            .await?;
+        if changed {
+            data.inbox_changed.notify_one();
+        }
+        Ok(())
+    }
+}
+
+/// Like or Announce.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct React<K> {
+    id: Url,
+    actor: ObjectId<DbActor>,
+    #[serde(rename = "type")]
+    kind: K,
+    object: Value,
+}
+
+impl<K> React<K> {
+    async fn record(self, data: &Ctx, boost: bool) -> Result<(), Error> {
+        let Some(target) = object_id(&self.object) else { return Err(bad_request("missing object")) };
+        let Some((source, post)) = data.db.post_by_ap_id(target.as_str()).await? else {
+            debug!("ignoring reaction to {target}: not ours");
+            return Ok(());
+        };
+        let actor = self.actor.dereference(data).await?.as_inbound();
+        let entry = if boost {
+            Inbound::Boost { actor, post: post.post }
+        } else {
+            Inbound::Like { actor, post: post.post }
+        };
+        add_inbound(data, &source, self.id.as_str(), entry).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ActivityHandler for React<LikeType> {
+    type DataType = Arc<App>;
+    type Error = Error;
+    fn id(&self) -> &Url {
+        &self.id
+    }
+    fn actor(&self) -> &Url {
+        self.actor.inner()
+    }
+    async fn verify(&self, _: &Ctx) -> Result<(), Error> {
+        verify_domains_match(&self.id, self.actor.inner())?;
+        Ok(())
+    }
+    async fn receive(self, data: &Ctx) -> Result<(), Error> {
+        self.record(data, false).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ActivityHandler for React<AnnounceType> {
+    type DataType = Arc<App>;
+    type Error = Error;
+    fn id(&self) -> &Url {
+        &self.id
+    }
+    fn actor(&self) -> &Url {
+        self.actor.inner()
+    }
+    async fn verify(&self, _: &Ctx) -> Result<(), Error> {
+        verify_domains_match(&self.id, self.actor.inner())?;
+        Ok(())
+    }
+    async fn receive(self, data: &Ctx) -> Result<(), Error> {
+        self.record(data, true).await
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct Delete {
+    id: Url,
+    actor: ObjectId<DbActor>,
+    #[serde(rename = "type")]
+    kind: DeleteType,
+    object: Value,
+}
+
+#[async_trait::async_trait]
+impl ActivityHandler for Delete {
+    type DataType = Arc<App>;
+    type Error = Error;
+    fn id(&self) -> &Url {
+        &self.id
+    }
+    fn actor(&self) -> &Url {
+        self.actor.inner()
+    }
+    async fn verify(&self, _: &Ctx) -> Result<(), Error> {
+        let deleted = object_id(&self.object).ok_or_else(|| bad_request("Delete without object"))?;
+        verify_domains_match(&deleted, self.actor.inner())?;
+        Ok(())
+    }
+    async fn receive(self, data: &Ctx) -> Result<(), Error> {
+        let deleted = object_id(&self.object).ok_or_else(|| bad_request("Delete without object"))?;
+        if data.db.inbox_remove(deleted.as_str()).await? {
+            data.inbox_changed.notify_one();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+pub struct Other {
+    id: Url,
+    actor: ObjectId<DbActor>,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[async_trait::async_trait]
+impl ActivityHandler for Other {
+    type DataType = Arc<App>;
+    type Error = Error;
+    fn id(&self) -> &Url {
+        &self.id
+    }
+    fn actor(&self) -> &Url {
+        self.actor.inner()
+    }
+    async fn verify(&self, _: &Ctx) -> Result<(), Error> {
+        Ok(())
+    }
+    async fn receive(self, _: &Ctx) -> Result<(), Error> {
+        debug!("ignoring {} {}", self.kind, self.id);
+        Ok(())
+    }
+}
+
+async fn add_inbound(data: &Ctx, source: &str, ap: &str, entry: Inbound) -> Result<(), Error> {
+    let at = Utc::now().timestamp();
+    data.db
+        .inbox_add(source, &fedlink_core::node::new_id(), ap, at, &serde_json::to_string(&entry)?)
+        .await?;
+    data.inbox_changed.notify_one();
+    Ok(())
+}
+
+// HTTP.
+
+pub fn router() -> Router {
+    Router::new()
+        .route("/.well-known/webfinger", get(webfinger))
+        .route("/users/:name", get(actor))
+        .route("/users/:name/inbox", post(inbox))
+        .route("/inbox", post(inbox))
+        .route("/users/:name/outbox", get(outbox))
+        .route("/users/:name/followers", get(followers))
+        .route("/users/:name/posts/:id", get(note))
+}
+
+async fn enabled_source(data: &Ctx, name: &str) -> Result<db::Source, Error> {
+    data.db.source(name).await?.filter(|s| s.config.enabled).ok_or_else(|| not_found(name))
+}
+
+#[derive(Deserialize)]
+struct WebfingerQuery {
+    resource: String,
+}
+
+async fn webfinger(Query(q): Query<WebfingerQuery>, data: Ctx) -> Result<Json<Webfinger>, Error> {
+    let name = extract_webfinger_name(&q.resource, &data).map_err(|_| not_found(&q.resource))?;
+    let source = enabled_source(&data, name).await?;
+    Ok(Json(build_webfinger_response(q.resource.clone(), actor_url(&data.domain, &source.config.name))))
+}
+
+async fn actor(Path(name): Path<String>, data: Ctx) -> Result<FederationJson<Value>, Error> {
+    let source = enabled_source(&data, &name).await?;
+    let mut person = serde_json::to_value(DbActor::local(&data.domain, &source).into_json(&data).await?)?;
+    person["@context"] = json!([CONTEXT, "https://w3id.org/security/v1"]);
+    Ok(FederationJson(person))
+}
+
+async fn inbox(data: Ctx, activity: ActivityData) -> Result<StatusCode, Error> {
+    receive_activity::<Incoming, DbActor, Arc<App>>(activity, &data).await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn outbox(Path(name): Path<String>, data: Ctx) -> Result<FederationJson<Value>, Error> {
+    let source = enabled_source(&data, &name).await?;
+    let (_, _, posts, _) = data.db.counts(&source.config.name).await?;
+    Ok(FederationJson(collection(sub_url(&data.domain, &name, "outbox"), posts)))
+}
+
+async fn followers(Path(name): Path<String>, data: Ctx) -> Result<FederationJson<Value>, Error> {
+    let source = enabled_source(&data, &name).await?;
+    let (followers, ..) = data.db.counts(&source.config.name).await?;
+    Ok(FederationJson(collection(sub_url(&data.domain, &name, "followers"), followers)))
+}
+
+/// Only the size; the members are not listed.
+fn collection(id: Url, total: i64) -> Value {
+    json!({ "@context": CONTEXT, "type": "OrderedCollection", "id": id, "totalItems": total, "orderedItems": [] })
+}
+
+async fn note(Path((name, id)): Path<(String, String)>, data: Ctx) -> Result<Response, Error> {
+    let source = enabled_source(&data, &name).await?;
+    let ap_id = sub_url(&data.domain, &source.config.name, &format!("posts/{id}"));
+    match data.db.post_by_ap_id(ap_id.as_str()).await? {
+        Some((owner, p)) if owner == source.config.name && !p.deleted => {
+            let mut note = note_json(&data.domain, &owner, &p);
+            note["@context"] = json!(CONTEXT);
+            Ok(FederationJson(note).into_response())
+        }
+        Some((owner, _)) if owner == source.config.name => Ok(StatusCode::GONE.into_response()),
+        _ => Err(not_found(ap_id)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_urls() {
+        let d = "bridge.example";
+        assert_eq!(local_name(d, &actor_url(d, "blog")).as_deref(), Some("blog"));
+        assert_eq!(local_name(d, &post_url(d, "blog", "urn:x")).as_deref(), Some("blog"));
+        assert_eq!(local_name("other.example", &actor_url(d, "blog")), None);
+        assert_eq!(post_url(d, "blog", "urn:x"), post_url(d, "blog", "urn:x"));
+        assert_ne!(post_url(d, "blog", "urn:x"), post_url(d, "blog", "urn:y"));
+    }
+
+    #[test]
+    fn incoming_kinds() {
+        let parse = |v: Value| serde_json::from_value::<Incoming>(v).unwrap();
+        let actor = "https://r.example/u/a";
+        assert!(matches!(
+            parse(json!({"id":"https://r.example/1","type":"Follow","actor":actor,"object":"https://b/users/x"})),
+            Incoming::Follow(_)
+        ));
+        assert!(matches!(
+            parse(json!({"id":"https://r.example/2","type":"Create","actor":actor,
+                "object":{"id":"https://r.example/n","type":"Note","content":"<p>hi</p>","to":PUBLIC}})),
+            Incoming::Create(_)
+        ));
+        assert!(matches!(
+            parse(json!({"id":"https://r.example/3","type":"Update","actor":actor,
+                "object":{"id":"https://r.example/u/a","type":"Person"}})),
+            Incoming::Update(_)
+        ));
+        assert!(matches!(
+            parse(json!({"id":"https://r.example/4","type":"Like","actor":actor,"object":"https://b/p"})),
+            Incoming::Like(_)
+        ));
+        assert!(matches!(
+            parse(json!({"id":"https://r.example/5","type":"Move","actor":actor,"object":"https://b/p"})),
+            Incoming::Other(_)
+        ));
+    }
+}

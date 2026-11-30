@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use fedlink_core::node::{DEFAULT_URL, Node, generate_key, load_key, save_key};
-use fedlink_core::{Command, INBOX, Inbound, OUTBOX, contract_key, key_to_string, parse_key};
+use fedlink_core::{Command, Inbound, OUTBOX, contract_key, inbox_name, key_to_string, parse_key};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -25,14 +25,16 @@ struct Cli {
 enum Cmd {
     /// Create a signing key (owner or bridge) and print its public key.
     Keygen { path: PathBuf },
-    /// Print the public key and the contract ids of a key's outbox and inbox.
+    /// Print the contract id of an owner's outbox, or of a bridged account's inbox.
     Ids {
         /// Owner public key (base58).
         #[arg(long)]
         owner: Option<String>,
-        /// Bridge public key (base58).
-        #[arg(long)]
+        /// Bridge public key (base58), with --account.
+        #[arg(long, requires = "account")]
         bridge: Option<String>,
+        #[arg(long)]
+        account: Option<String>,
     },
     /// Follow a remote account (`user@host` or actor URL).
     Follow(Owner<Actor>),
@@ -41,11 +43,14 @@ enum Cmd {
     Delete(Owner<PostId>),
     /// Publish a post through the outbox.
     Post(Owner<NewPost>),
-    /// Print the bridge's inbox as JSON lines.
+    /// Print a bridged account's inbox as JSON lines.
     Inbox {
         /// Bridge public key (base58).
         #[arg(long, env = "FEDLINK_BRIDGE")]
         bridge: String,
+        /// The account's name on the bridge.
+        #[arg(long, env = "FEDLINK_ACCOUNT")]
+        account: String,
     },
 }
 
@@ -88,17 +93,18 @@ async fn main() -> Result<()> {
             println!("{}", key_to_string(&key.verifying_key()));
             return Ok(());
         }
-        Cmd::Ids { owner, bridge } => {
-            for (who, name, key) in [("owner", OUTBOX, owner), ("bridge", INBOX, bridge)] {
-                if let Some(key) = key {
-                    let id = contract_key(&parse_key(&key)?, name);
-                    println!("{who} {name}: {}", id.id());
-                }
+        Cmd::Ids { owner, bridge, account } => {
+            if let Some(owner) = owner {
+                println!("{OUTBOX}: {}", contract_key(&parse_key(&owner)?, OUTBOX).id());
+            }
+            if let (Some(bridge), Some(account)) = (bridge, account) {
+                let name = inbox_name(&account);
+                println!("{name}: {}", contract_key(&parse_key(&bridge)?, &name).id());
             }
             return Ok(());
         }
-        Cmd::Inbox { bridge } => {
-            let (_, log) = node.read_log::<Inbound>(&parse_key(&bridge)?, INBOX).await?;
+        Cmd::Inbox { bridge, account } => {
+            let (_, log) = node.read_log::<Inbound>(&parse_key(&bridge)?, &inbox_name(&account)).await?;
             for entry in log.entries {
                 println!("{}", serde_json::to_string(&entry)?);
             }

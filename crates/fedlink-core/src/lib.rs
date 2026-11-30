@@ -4,10 +4,11 @@
 //! (freenet-shared) and so each with exactly one writer:
 //!
 //! * [`OUTBOX`], signed by the site owner: posts and commands for the bridge.
-//! * [`INBOX`], signed by the bridge: what the fediverse sent back.
+//! * [`inbox_name`], signed by the bridge, one per bridged account: what the
+//!   fediverse sent back.
 //!
 //! A shard's key follows from its writer's public key and name, so knowing the
-//! two public keys is enough to find both logs.
+//! public keys (and the account name) is enough to find the logs.
 //!
 //! Payload: the log as JSON. Every write replaces the whole log with
 //! `version + 1`; the contract keeps the highest version.
@@ -19,8 +20,22 @@ use signed_shard_contract::{ShardParams, ShardState};
 
 /// Shard name of the owner's log.
 pub const OUTBOX: &str = "fedlink/outbox";
-/// Shard name of the bridge's log.
-pub const INBOX: &str = "fedlink/inbox";
+/// Prefix of the bridge's per-account inbox shards.
+pub const INBOX_PREFIX: &str = "fedlink/inbox/";
+
+/// Longest account name: shard names are at most 64 bytes.
+pub const MAX_ACCOUNT_LEN: usize = 64 - INBOX_PREFIX.len();
+
+/// Shard name of the inbox of bridged account `account`.
+pub fn inbox_name(account: &str) -> String {
+    format!("{INBOX_PREFIX}{account}")
+}
+
+/// Account names: 1..=30 of `a-z 0-9 _` (what fediverse software accepts everywhere).
+pub fn valid_account(name: &str) -> bool {
+    (1..=30).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
 
 /// Base58 code hash of freenet-shared's committed `signed_shard_contract.wasm`.
 /// Pinned so browsers can derive keys without carrying the wasm; a test checks it.
@@ -82,7 +97,8 @@ pub enum Command {
     Delete { post: String },
 }
 
-/// What the bridge writes to [`INBOX`].
+/// What the bridge writes to an account's inbox. The bridge removes entries
+/// again when the fediverse retracts them (Delete, Undo).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Inbound {
@@ -103,7 +119,6 @@ pub enum Inbound {
     Like { actor: Actor, post: String },
     Boost { actor: Actor, post: String },
     Followed { actor: Actor },
-    Unfollowed { actor: Actor },
 }
 
 /// A remote account as shown to readers.
@@ -189,6 +204,8 @@ pub use publisher::*;
 #[cfg(feature = "node")]
 pub mod node;
 
+pub mod admin;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,7 +242,7 @@ mod tests {
         assert_eq!((version, back), (3, log));
         assert!(read::<Command>(&state, &other.verifying_key(), OUTBOX).is_err());
         // Bound to the shard name too.
-        assert!(read::<Command>(&state, &owner.verifying_key(), INBOX).is_err());
+        assert!(read::<Command>(&state, &owner.verifying_key(), &inbox_name("a")).is_err());
         assert_eq!(read::<Command>(&[], &owner.verifying_key(), OUTBOX).unwrap().0, 0);
     }
 
