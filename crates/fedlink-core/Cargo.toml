@@ -1,0 +1,22 @@
+[package]
+name = "fedlink-core"
+description = "Shared types for fedlink: the owner's outbox and the bridge's inbox, stored as signed shards"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+signed-shard-contract.workspace = true
+freenet-stdlib.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bs58.workspace = true
+thiserror.workspace = true
+
+[features]
+# Signing logs and deriving contract keys (embeds the shard contract wasm).
+publisher = ["signed-shard-contract/publisher"]
+
+[dev-dependencies]
+signed-shard-contract = { workspace = true, features = ["publisher"] }

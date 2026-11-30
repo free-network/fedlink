@@ -1,0 +1,241 @@
+//! What a Freenet site and its fedlink bridge exchange.
+//!
+//! Two append-only logs, each stored as a `signed-shard-contract` instance
+//! (freenet-shared) and so each with exactly one writer:
+//!
+//! * [`OUTBOX`], signed by the site owner: posts and commands for the bridge.
+//! * [`INBOX`], signed by the bridge: what the fediverse sent back.
+//!
+//! A shard's key follows from its writer's public key and name, so knowing the
+//! two public keys is enough to find both logs.
+//!
+//! Payload: the log as JSON. Every write replaces the whole log with
+//! `version + 1`; the contract keeps the highest version.
+
+use ed25519_dalek::VerifyingKey;
+use freenet_stdlib::prelude::{ContractKey, Parameters};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use signed_shard_contract::{ShardParams, ShardState};
+
+/// Shard name of the owner's log.
+pub const OUTBOX: &str = "fedlink/outbox";
+/// Shard name of the bridge's log.
+pub const INBOX: &str = "fedlink/inbox";
+
+/// Base58 code hash of freenet-shared's committed `signed_shard_contract.wasm`.
+/// Pinned so browsers can derive keys without carrying the wasm; a test checks it.
+pub const SHARD_CODE_HASH: &str = "8ZyomK9qgCFGavjjT45q9oCvb7NVstpQPdKWvFKvMvyv";
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("shard: {0}")]
+    Shard(String),
+    #[error("log payload: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid public key: {0}")]
+    Key(String),
+}
+
+/// One log entry. `id` is unique within its log; `at` is unix seconds.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Entry<T> {
+    pub id: String,
+    pub at: u64,
+    #[serde(flatten)]
+    pub item: T,
+}
+
+/// An append-only log, oldest entry first.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Log<T> {
+    pub entries: Vec<Entry<T>>,
+}
+
+impl<T> Default for Log<T> {
+    fn default() -> Self {
+        Self { entries: Vec::new() }
+    }
+}
+
+impl<T> Log<T> {
+    pub fn contains(&self, id: &str) -> bool {
+        self.entries.iter().any(|e| e.id == id)
+    }
+}
+
+/// What the owner writes to [`OUTBOX`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Command {
+    /// A post written on Freenet (level 2: published from inside the site).
+    Post {
+        /// HTML.
+        content: String,
+        /// ActivityPub id of the post this replies to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        in_reply_to: Option<String>,
+    },
+    /// Follow a remote account: `user@host` or an actor URL.
+    Follow { actor: String },
+    Unfollow { actor: String },
+    /// Retract a post: the id of a `Post` entry or of a site feed entry.
+    Delete { post: String },
+}
+
+/// What the bridge writes to [`INBOX`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Inbound {
+    /// A reply to one of our posts, or a post by an account we follow.
+    Note {
+        /// ActivityPub id of the note.
+        object: String,
+        actor: Actor,
+        /// HTML, sanitized by the bridge.
+        content: String,
+        /// Our post this replies to (fedlink post id), if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
+        /// Human-readable link to the note.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
+    Like { actor: Actor, post: String },
+    Boost { actor: Actor, post: String },
+    Followed { actor: Actor },
+    Unfollowed { actor: Actor },
+}
+
+/// A remote account as shown to readers.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Actor {
+    /// ActivityPub id.
+    pub id: String,
+    /// `@user@host`.
+    pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Parameters of shard `name` written by `writer`.
+pub fn params(writer: &VerifyingKey, name: &str) -> Vec<u8> {
+    let mut p = writer.as_bytes().to_vec();
+    p.extend_from_slice(name.as_bytes());
+    p
+}
+
+/// Contract key of shard `name` written by `writer`.
+pub fn contract_key(writer: &VerifyingKey, name: &str) -> ContractKey {
+    ContractKey::from_params(SHARD_CODE_HASH, Parameters::from(params(writer, name)))
+        .expect("SHARD_CODE_HASH is valid base58")
+}
+
+pub fn parse_key(base58: &str) -> Result<VerifyingKey, Error> {
+    let bytes: [u8; 32] = bs58::decode(base58.trim())
+        .into_vec()
+        .map_err(|e| Error::Key(e.to_string()))?
+        .try_into()
+        .map_err(|_| Error::Key("expected 32 bytes".into()))?;
+    VerifyingKey::from_bytes(&bytes).map_err(|e| Error::Key(e.to_string()))
+}
+
+pub fn key_to_string(key: &VerifyingKey) -> String {
+    bs58::encode(key.as_bytes()).into_string()
+}
+
+/// Verify a shard state fetched from the network and decode its log.
+/// An empty state (shard never written) is version 0 with an empty log.
+pub fn read<T: DeserializeOwned>(
+    state: &[u8],
+    writer: &VerifyingKey,
+    name: &str,
+) -> Result<(u64, Log<T>), Error> {
+    if state.is_empty() {
+        return Ok((0, Log::default()));
+    }
+    let params = params(writer, name);
+    let shard = ShardParams::parse(&params).map_err(|e| Error::Shard(e.to_string()))?;
+    let parsed = ShardState::parse(state).map_err(|e| Error::Shard(e.to_string()))?;
+    parsed
+        .verify(&params, &shard.publisher)
+        .map_err(|e| Error::Shard(e.to_string()))?;
+    Ok((parsed.version, serde_json::from_slice(parsed.payload)?))
+}
+
+#[cfg(feature = "publisher")]
+mod publisher {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    /// Sign `log` as the state of shard `name` at `version`.
+    pub fn write<T: Serialize>(
+        log: &Log<T>,
+        key: &SigningKey,
+        name: &str,
+        version: u64,
+    ) -> Result<Vec<u8>, Error> {
+        let payload = serde_json::to_vec(log)?;
+        signed_shard_contract::sign_state(key, name, version, &payload)
+            .map_err(|e| Error::Shard(e.to_string()))
+    }
+
+    /// The shard contract's wasm, for PUTting a shard that does not exist yet.
+    pub use signed_shard_contract::CONTRACT_WASM;
+}
+
+#[cfg(feature = "publisher")]
+pub use publisher::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use freenet_stdlib::prelude::ContractCode;
+
+    #[test]
+    fn pinned_code_hash_matches_the_wasm() {
+        let code = ContractCode::from(signed_shard_contract::CONTRACT_WASM);
+        assert_eq!(code.hash().encode(), SHARD_CODE_HASH);
+        let key = SigningKey::from_bytes(&[7; 32]);
+        assert_eq!(
+            contract_key(&key.verifying_key(), OUTBOX),
+            signed_shard_contract::contract_key(&params(&key.verifying_key(), OUTBOX)),
+        );
+    }
+
+    #[test]
+    fn roundtrip_and_reject_wrong_writer() {
+        let owner = SigningKey::from_bytes(&[1; 32]);
+        let other = SigningKey::from_bytes(&[2; 32]);
+        let log = Log {
+            entries: vec![Entry {
+                id: "a".into(),
+                at: 1,
+                item: Command::Follow { actor: "x@y".into() },
+            }],
+        };
+        let payload = serde_json::to_vec(&log).unwrap();
+        let state =
+            signed_shard_contract::sign_state(&owner, OUTBOX, 3, &payload).unwrap();
+
+        let (version, back) = read::<Command>(&state, &owner.verifying_key(), OUTBOX).unwrap();
+        assert_eq!((version, back), (3, log));
+        assert!(read::<Command>(&state, &other.verifying_key(), OUTBOX).is_err());
+        // Bound to the shard name too.
+        assert!(read::<Command>(&state, &owner.verifying_key(), INBOX).is_err());
+        assert_eq!(read::<Command>(&[], &owner.verifying_key(), OUTBOX).unwrap().0, 0);
+    }
+
+    #[test]
+    fn wire_format() {
+        let e = Entry {
+            id: "1".into(),
+            at: 2,
+            item: Command::Post { content: "<p>hi</p>".into(), in_reply_to: None },
+        };
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"id":"1","at":2,"type":"post","content":"<p>hi</p>"}"#
+        );
+    }
+}
