@@ -1,0 +1,20 @@
+[package]
+name = "fedlink-admin"
+description = "Admin UI of fedlink-bridge: manage the bridged sources"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+
+# Built with `dx build --release -p fedlink-admin` (or `nix build .#fedlink-admin`);
+# the bridge serves the output directory (`admin_ui` in its config).
+[dependencies]
+fedlink-core.workspace = true
+serde.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# dx refuses a dioxus or wasm-bindgen of another version than its own
+# (dx 0.7.10, wasm-bindgen-cli 0.2.118): bump these together with the flake.
+dioxus = { version = "=0.7.10", features = ["web"] }
+wasm-bindgen = "=0.2.118"
+gloo-net = { version = "0.6", default-features = false, features = ["http", "json"] }
+js-sys = "0.3"

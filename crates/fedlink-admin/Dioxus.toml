@@ -1,0 +1,5 @@
+[application]
+name = "fedlink-admin"
+
+[web.app]
+title = "fedlink bridge"

@@ -1,0 +1,113 @@
+{
+  description = "fedlink - bridges Freenet sites to the fediverse (ActivityPub)";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    flake-utils.url = "github:numtide/flake-utils";
+  };
+
+  outputs = { self, nixpkgs, rust-overlay, flake-utils, ... }:
+    flake-utils.lib.eachDefaultSystem (system:
+      let
+        pkgs = import nixpkgs {
+          inherit system;
+          overlays = [ (import rust-overlay) ];
+        };
+
+        rustToolchain = pkgs.rust-bin.stable.latest.default.override {
+          extensions = [ "rust-src" "rust-analyzer" "clippy" "rustfmt" ];
+          targets = [ "wasm32-unknown-unknown" ];
+        };
+
+        rustPlatform = pkgs.makeRustPlatform {
+          cargo = rustToolchain;
+          rustc = rustToolchain;
+        };
+
+        # Must match `wasm-bindgen` in Cargo.lock exactly (and dioxus-cli's dioxus).
+        wasm-bindgen-cli = pkgs.wasm-bindgen-cli_0_2_118;
+
+        src = pkgs.lib.cleanSourceWith {
+          src = ./.;
+          filter = path: type:
+            let rel = pkgs.lib.removePrefix (toString ./. + "/") (toString path);
+            in !(pkgs.lib.hasPrefix "target" rel || pkgs.lib.hasPrefix ".claude" rel);
+        };
+
+        version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+        cargoLock = {
+          lockFile = ./Cargo.lock;
+          # freenet-shared (signed-shard-contract) is a git dependency.
+          allowBuiltinFetchGit = true;
+        };
+
+        native = pname: rustPlatform.buildRustPackage {
+          inherit pname version src cargoLock;
+          cargoBuildFlags = [ "-p" pname ];
+          cargoTestFlags = [ "-p" pname ];
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          # lzma-sys (website archives) links liblzma; SQLite is bundled by sqlx.
+          buildInputs = [ pkgs.xz ];
+        };
+
+        # A browser crate: wasm32 build + wasm-bindgen, plus its static files.
+        web = { pname, extraFiles ? "" }: rustPlatform.buildRustPackage {
+          inherit pname version src cargoLock;
+          nativeBuildInputs = [ wasm-bindgen-cli pkgs.binaryen ];
+          buildPhase = ''
+            runHook preBuild
+            cargo build --release --frozen --target wasm32-unknown-unknown -p ${pname}
+            runHook postBuild
+          '';
+          doCheck = false;
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out
+            name=${builtins.replaceStrings [ "-" ] [ "_" ] pname}
+            # A bin keeps its dashes, a cdylib gets underscores; deps/ holds neither.
+            wasm=$(find target -path '*wasm32-unknown-unknown/release/*' -not -path '*/deps/*' \
+              \( -name "$name.wasm" -o -name "${pname}.wasm" \) | head -n1)
+            wasm-bindgen --target web --no-typescript --out-name "$name" --out-dir $out "$wasm"
+            wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int \
+              -o $out/''${name}_bg.wasm $out/''${name}_bg.wasm
+            ${extraFiles}
+            runHook postInstall
+          '';
+        };
+
+        fedlink-bridge = native "fedlink-bridge";
+        fedlink-cli = native "fedlink-cli";
+        fedlink-admin = web {
+          pname = "fedlink-admin";
+          extraFiles = "cp crates/fedlink-admin/index.html $out/";
+        };
+        fedlink-site = web { pname = "fedlink-site"; };
+      in
+      {
+        packages = {
+          default = fedlink-bridge;
+          inherit fedlink-bridge fedlink-cli fedlink-admin fedlink-site;
+        };
+
+        devShells.default = pkgs.mkShell {
+          buildInputs = [
+            rustToolchain
+            pkgs.dioxus-cli
+            wasm-bindgen-cli
+            pkgs.binaryen
+            pkgs.pkg-config
+            pkgs.xz
+            pkgs.sqlite
+          ];
+          RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+          shellHook = ''
+            echo "fedlink: cargo test --workspace | cargo run -p fedlink-bridge -- -c fedlink.toml"
+            echo "         nix build .#fedlink-admin (admin UI) | nix build .#fedlink-site (site widget)"
+          '';
+        };
+      });
+}
