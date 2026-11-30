@@ -488,8 +488,10 @@ impl Db {
 mod tests {
     use super::*;
 
+    /// SQLite in memory, or the database in `FEDLINK_TEST_DATABASE` (e.g. a scratch Postgres).
     async fn db() -> Db {
-        Db::connect("sqlite::memory:").await.unwrap()
+        let url = std::env::var("FEDLINK_TEST_DATABASE").unwrap_or_else(|_| "sqlite::memory:".into());
+        Db::connect(&url).await.unwrap()
     }
 
     fn source(name: &str) -> SourceConfig {
