@@ -11,6 +11,8 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {
-    eprintln!("fedlink-admin runs in the browser: build it with `dx build --release -p fedlink-admin`");
+    eprintln!(
+        "fedlink-admin runs in the browser: build it with `dx build --release -p fedlink-admin`"
+    );
     std::process::exit(1);
 }

@@ -43,7 +43,11 @@ pub struct Node {
 
 impl Node {
     pub fn new(url: impl Into<String>, timeout: Duration) -> Self {
-        Self { url: url.into(), timeout, api: Mutex::new(None) }
+        Self {
+            url: url.into(),
+            timeout,
+            api: Mutex::new(None),
+        }
     }
 
     /// Outer error: the exchange failed. Inner error: the node answered with an error.
@@ -62,7 +66,9 @@ impl Node {
         }
         let api = slot.as_mut().expect("connected above");
         let result = async {
-            api.send(req).await.map_err(|e| format!("sending {what}: {e}"))?;
+            api.send(req)
+                .await
+                .map_err(|e| format!("sending {what}: {e}"))?;
             let answer = tokio::time::timeout(self.timeout, api.recv())
                 .await
                 .map_err(|_| format!("{what} timed out after {:?}", self.timeout))?;
@@ -70,7 +76,9 @@ impl Node {
                 Err(e)
                     if matches!(
                         e.kind(),
-                        ErrorKind::ChannelClosed | ErrorKind::Disconnect | ErrorKind::TransportProtocolDisconnect
+                        ErrorKind::ChannelClosed
+                            | ErrorKind::Disconnect
+                            | ErrorKind::TransportProtocolDisconnect
                     ) =>
                 {
                     Err(format!("{what}: connection lost: {e}"))
@@ -95,49 +103,66 @@ impl Node {
             blocking_subscribe: false,
         });
         match self.request(&format!("GET {id}"), req).await? {
-            Ok(HostResponse::ContractResponse(ContractResponse::GetResponse { key, state, .. }))
-                if *key.id() == id =>
-            {
-                Ok(Some(state.to_vec()))
-            }
+            Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+                key,
+                state,
+                ..
+            })) if *key.id() == id => Ok(Some(state.to_vec())),
             Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id }))
                 if instance_id == id =>
             {
                 Ok(None)
             }
             // What a node in local mode answers instead of NotFound.
-            Err(e) if matches!(
-                e.kind(),
-                ErrorKind::RequestError(RequestError::ContractError(ContractError::MissingContract { key }))
-                    if *key == id
-            ) =>
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::RequestError(RequestError::ContractError(ContractError::MissingContract { key }))
+                        if *key == id
+                ) =>
             {
                 Ok(None)
             }
-            Ok(other) => Err(NodeError::Request(format!("unexpected answer to GET {id}: {other}"))),
+            Ok(other) => Err(NodeError::Request(format!(
+                "unexpected answer to GET {id}: {other}"
+            ))),
             Err(e) => Err(NodeError::Request(format!("GET {id} failed: {e}"))),
         }
     }
 
     /// PUT a state; on an existing contract the contract merges it in.
-    pub async fn put(&self, code: &[u8], params: Vec<u8>, state: Vec<u8>) -> Result<ContractKey, NodeError> {
+    pub async fn put(
+        &self,
+        code: &[u8],
+        params: Vec<u8>,
+        state: Vec<u8>,
+    ) -> Result<ContractKey, NodeError> {
         let code = Arc::new(ContractCode::from(code.to_vec()));
         let params = Parameters::from(params);
         let key = ContractKey::from_params_and_code(&params, &*code);
         let req = ClientRequest::ContractOp(ContractRequest::Put {
-            contract: ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(code, params))),
+            contract: ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+                code, params,
+            ))),
             state: WrappedState::new(state),
             related_contracts: Default::default(),
             subscribe: false,
             blocking_subscribe: false,
         });
         match self.request(&format!("PUT {}", key.id()), req).await? {
-            Ok(HostResponse::ContractResponse(ContractResponse::PutResponse { key: k })) if k == key => Ok(key),
-            // A PUT to a contract the node already has is answered as the update it is.
-            Ok(HostResponse::ContractResponse(ContractResponse::UpdateResponse { key: k, .. })) if k == key => {
+            Ok(HostResponse::ContractResponse(ContractResponse::PutResponse { key: k }))
+                if k == key =>
+            {
                 Ok(key)
             }
-            Ok(other) => Err(NodeError::Request(format!("unexpected answer to PUT {}: {other}", key.id()))),
+            // A PUT to a contract the node already has is answered as the update it is.
+            Ok(HostResponse::ContractResponse(ContractResponse::UpdateResponse {
+                key: k, ..
+            })) if k == key => Ok(key),
+            Ok(other) => Err(NodeError::Request(format!(
+                "unexpected answer to PUT {}: {other}",
+                key.id()
+            ))),
             Err(e) => Err(NodeError::Request(format!("PUT {} failed: {e}", key.id()))),
         }
     }
@@ -168,17 +193,29 @@ impl Node {
         let at = now();
         let new: Vec<Entry<T>> = items
             .into_iter()
-            .map(|item| Entry { id: new_id(), at, item })
+            .map(|item| Entry {
+                id: new_id(),
+                at,
+                item,
+            })
             .collect();
         log.entries.extend(new.iter().cloned());
         let state = write(&log, key, name, version + 1)?;
-        self.put(crate::CONTRACT_WASM, params(&key.verifying_key(), name), state).await?;
+        self.put(
+            crate::CONTRACT_WASM,
+            params(&key.verifying_key(), name),
+            state,
+        )
+        .await?;
         Ok(new)
     }
 }
 
 pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// 16 random bytes, hex.
@@ -201,7 +238,9 @@ pub fn load_key(path: &std::path::Path) -> std::io::Result<SigningKey> {
     let bytes: [u8; 32] = hex::decode(text.trim())
         .ok()
         .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| std::io::Error::other(format!("{}: expected 32 hex-encoded bytes", path.display())))?;
+        .ok_or_else(|| {
+            std::io::Error::other(format!("{}: expected 32 hex-encoded bytes", path.display()))
+        })?;
     Ok(SigningKey::from_bytes(&bytes))
 }
 

@@ -24,7 +24,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Create a signing key (owner or bridge) and print its public key.
-    Keygen { path: PathBuf },
+    Keygen {
+        path: PathBuf,
+    },
     /// Print the contract id of an owner's outbox, or of a bridged account's inbox.
     Ids {
         /// Owner public key (base58).
@@ -93,9 +95,16 @@ async fn main() -> Result<()> {
             println!("{}", key_to_string(&key.verifying_key()));
             return Ok(());
         }
-        Cmd::Ids { owner, bridge, account } => {
+        Cmd::Ids {
+            owner,
+            bridge,
+            account,
+        } => {
             if let Some(owner) = owner {
-                println!("{OUTBOX}: {}", contract_key(&parse_key(&owner)?, OUTBOX).id());
+                println!(
+                    "{OUTBOX}: {}",
+                    contract_key(&parse_key(&owner)?, OUTBOX).id()
+                );
             }
             if let (Some(bridge), Some(account)) = (bridge, account) {
                 let name = inbox_name(&account);
@@ -104,18 +113,33 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Cmd::Inbox { bridge, account } => {
-            let (_, log) = node.read_log::<Inbound>(&parse_key(&bridge)?, &inbox_name(&account)).await?;
+            let (_, log) = node
+                .read_log::<Inbound>(&parse_key(&bridge)?, &inbox_name(&account))
+                .await?;
             for entry in log.entries {
                 println!("{}", serde_json::to_string(&entry)?);
             }
             return Ok(());
         }
-        Cmd::Follow(o) => (o.key, Command::Follow { actor: o.args.actor }),
-        Cmd::Unfollow(o) => (o.key, Command::Unfollow { actor: o.args.actor }),
+        Cmd::Follow(o) => (
+            o.key,
+            Command::Follow {
+                actor: o.args.actor,
+            },
+        ),
+        Cmd::Unfollow(o) => (
+            o.key,
+            Command::Unfollow {
+                actor: o.args.actor,
+            },
+        ),
         Cmd::Delete(o) => (o.key, Command::Delete { post: o.args.post }),
         Cmd::Post(o) => (
             o.key,
-            Command::Post { content: o.args.content, in_reply_to: o.args.in_reply_to },
+            Command::Post {
+                content: o.args.content,
+                in_reply_to: o.args.in_reply_to,
+            },
         ),
     };
     let (path, command) = command;

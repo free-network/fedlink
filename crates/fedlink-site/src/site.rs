@@ -1,0 +1,257 @@
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use fedlink_core::delegate::{Request, Response};
+use fedlink_core::{
+    Command, Entry, Inbound, Log, OUTBOX, contract_key, inbox_name, params, parse_key, read,
+};
+use freenet_stdlib::client_api::{
+    ClientError, ClientRequest, ContractError, ContractRequest, ContractResponse, DelegateRequest,
+    ErrorKind, HostResponse, RequestError,
+};
+use freenet_stdlib::prelude::{
+    ApplicationMessage, ContractCode, ContractContainer, ContractInstanceId,
+    ContractWasmAPIVersion, Delegate, DelegateCode, DelegateContainer, DelegateKey,
+    DelegateWasmAPIVersion, InboundDelegateMsg, OutboundDelegateMsg, Parameters, WrappedContract,
+    WrappedState,
+};
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
+
+use crate::node::{Answer, Node};
+
+/// One page's connection to its node, and (after [`Site::load_delegate`]) to
+/// the owner-key delegate.
+#[derive(Default)]
+pub struct Site {
+    node: Node,
+    delegate: RefCell<Option<DelegateKey>>,
+}
+
+fn err(e: ClientError) -> String {
+    e.to_string()
+}
+
+impl Site {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    async fn get(&self, id: ContractInstanceId) -> Result<Option<Vec<u8>>, String> {
+        let answer = self
+            .node
+            .request(ClientRequest::ContractOp(ContractRequest::Get {
+                key: id,
+                return_contract_code: false,
+                subscribe: false,
+                blocking_subscribe: false,
+            }))
+            .await;
+        match answer {
+            Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+                key,
+                state,
+                ..
+            })) if *key.id() == id => Ok(Some(state.to_vec())),
+            Ok(HostResponse::ContractResponse(ContractResponse::NotFound { .. })) => Ok(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::RequestError(RequestError::ContractError(
+                        ContractError::MissingContract { .. }
+                    ))
+                ) =>
+            {
+                Ok(None)
+            }
+            other => Err(unexpected("GET", other)),
+        }
+    }
+
+    /// The inbox of `account` on the bridge with key `bridge` (base58).
+    /// Empty until the bridge has written it.
+    pub async fn inbox(&self, bridge: &str, account: &str) -> Result<Log<Inbound>, String> {
+        let bridge = parse_key(bridge).map_err(|e| e.to_string())?;
+        let name = inbox_name(account);
+        let state = self
+            .get(*contract_key(&bridge, &name).id())
+            .await?
+            .unwrap_or_default();
+        Ok(read(&state, &bridge, &name).map_err(|e| e.to_string())?.1)
+    }
+
+    /// Register `fedlink-delegate` (its wasm fetched from `wasm_url`) with the node.
+    pub async fn load_delegate(&self, wasm_url: &str) -> Result<(), String> {
+        let code = fetch_bytes(wasm_url).await?;
+        let params = Parameters::from(Vec::<u8>::new());
+        let delegate = Delegate::from((&DelegateCode::from(code), &params)).into_owned();
+        let key = delegate.key().clone();
+        let answer = self
+            .node
+            .request(ClientRequest::DelegateOp(
+                DelegateRequest::RegisterDelegate {
+                    delegate: DelegateContainer::Wasm(DelegateWasmAPIVersion::V1(delegate)),
+                    // Ignored by the node (it derives the delegate's key itself).
+                    cipher: [0; 32],
+                    nonce: [0; 24],
+                },
+            ))
+            .await;
+        match answer {
+            Ok(HostResponse::DelegateResponse { key: k, .. }) if k == key => {
+                *self.delegate.borrow_mut() = Some(key);
+                Ok(())
+            }
+            other => Err(unexpected("registering the delegate", other)),
+        }
+    }
+
+    async fn ask(&self, request: &Request) -> Result<Response, String> {
+        let key = self
+            .delegate
+            .borrow()
+            .clone()
+            .ok_or("the fedlink delegate is not loaded")?;
+        let payload = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+        let answer = self
+            .node
+            .request(ClientRequest::DelegateOp(
+                DelegateRequest::ApplicationMessages {
+                    key: key.clone(),
+                    params: Parameters::from(Vec::<u8>::new()),
+                    inbound: vec![InboundDelegateMsg::ApplicationMessage(
+                        ApplicationMessage::new(payload),
+                    )],
+                },
+            ))
+            .await;
+        let values = match answer {
+            Ok(HostResponse::DelegateResponse { key: k, values }) if k == key => values,
+            other => return Err(unexpected("asking the delegate", other)),
+        };
+        let reply = values.into_iter().find_map(|v| match v {
+            OutboundDelegateMsg::ApplicationMessage(m) => Some(m.payload),
+            _ => None,
+        });
+        match serde_json::from_slice(&reply.ok_or("the delegate did not answer")?) {
+            Ok(Response::Error { message }) => Err(message),
+            Ok(r) => Ok(r),
+            Err(e) => Err(format!("unreadable answer from the delegate: {e}")),
+        }
+    }
+
+    /// The owner key this site stored in the delegate, if any (base58).
+    pub async fn owner_key(&self) -> Result<Option<String>, String> {
+        match self.ask(&Request::PublicKey).await? {
+            Response::Key { public } => Ok(public),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Store the owner's secret key (hex) in the delegate; returns the public key.
+    pub async fn import_key(&self, secret_hex: &str) -> Result<String, String> {
+        match self
+            .ask(&Request::ImportKey {
+                secret: secret_hex.to_owned(),
+            })
+            .await?
+        {
+            Response::Key { public: Some(k) } => Ok(k),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    /// Append `command` to the owner's outbox; returns the new entry's id.
+    ///
+    /// ponytail: read-modify-write like the CLI; two writers at once lose one append.
+    pub async fn publish(&self, command: Command) -> Result<String, String> {
+        let owner = self
+            .owner_key()
+            .await?
+            .ok_or("import the owner key first")?;
+        let owner = parse_key(&owner).map_err(|e| e.to_string())?;
+        let state = self
+            .get(*contract_key(&owner, OUTBOX).id())
+            .await?
+            .unwrap_or_default();
+        let (version, mut log) =
+            read::<Command>(&state, &owner, OUTBOX).map_err(|e| e.to_string())?;
+        let id = random_id()?;
+        let at = (js_sys::Date::now() / 1000.0) as u64;
+        log.entries.push(Entry {
+            id: id.clone(),
+            at,
+            item: command,
+        });
+        let payload = serde_json::to_vec(&log).map_err(|e| e.to_string())?;
+        let signed = match self
+            .ask(&Request::SignOutbox {
+                version: version + 1,
+                payload,
+            })
+            .await?
+        {
+            Response::Signed { state } => state,
+            other => return Err(format!("unexpected answer {other:?}")),
+        };
+        let code = Arc::new(ContractCode::from(fedlink_core::CONTRACT_WASM.to_vec()));
+        let params = Parameters::from(params(&owner, OUTBOX));
+        let answer = self
+            .node
+            .request(ClientRequest::ContractOp(ContractRequest::Put {
+                contract: ContractContainer::from(ContractWasmAPIVersion::V1(
+                    WrappedContract::new(code, params),
+                )),
+                state: WrappedState::new(signed),
+                related_contracts: Default::default(),
+                subscribe: false,
+                blocking_subscribe: false,
+            }))
+            .await;
+        match answer {
+            Ok(HostResponse::ContractResponse(
+                ContractResponse::PutResponse { .. } | ContractResponse::UpdateResponse { .. },
+            )) => Ok(id),
+            other => Err(unexpected("publishing the outbox", other)),
+        }
+    }
+}
+
+fn unexpected(what: &str, answer: Answer) -> String {
+    match answer {
+        Ok(r) => format!("{what}: unexpected answer from the node: {r}"),
+        Err(e) => format!("{what}: {}", err(e)),
+    }
+}
+
+async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
+    let window = web_sys::window().ok_or("no window")?;
+    let resp: web_sys::Response = JsFuture::from(window.fetch_with_str(url))
+        .await
+        .map_err(|_| format!("fetching {url} failed"))?
+        .dyn_into()
+        .map_err(|_| "fetch returned no Response")?;
+    if !resp.ok() {
+        return Err(format!("fetching {url}: HTTP {}", resp.status()));
+    }
+    let buf = JsFuture::from(
+        resp.array_buffer()
+            .map_err(|_| "reading the response failed")?,
+    )
+    .await
+    .map_err(|_| "reading the response failed")?;
+    Ok(js_sys::Uint8Array::new(&buf).to_vec())
+}
+
+/// 16 random bytes, hex, from the browser's CSPRNG.
+fn random_id() -> Result<String, String> {
+    let crypto = web_sys::window()
+        .ok_or("no window")?
+        .crypto()
+        .map_err(|_| "no crypto")?;
+    let mut b = [0u8; 16];
+    crypto
+        .get_random_values_with_u8_array(&mut b)
+        .map_err(|_| "no randomness")?;
+    Ok(hex::encode(b))
+}

@@ -26,7 +26,11 @@ pub fn file_in_website(state: &[u8], path: &str) -> Result<Vec<u8>> {
     let mut tar = tar::Archive::new(xz2::read::XzDecoder::new(archive));
     for entry in tar.entries().context("reading the website archive")? {
         let mut entry = entry.context("reading the website archive")?;
-        let name = entry.path()?.to_string_lossy().trim_start_matches("./").to_string();
+        let name = entry
+            .path()?
+            .to_string_lossy()
+            .trim_start_matches("./")
+            .to_string();
         if name == want {
             let mut bytes = Vec::new();
             entry.read_to_end(&mut bytes)?;
@@ -46,8 +50,14 @@ fn web_section(state: &[u8]) -> Result<&[u8]> {
         Ok((at + 8, len))
     };
     let (meta_at, meta_len) = take(0)?;
-    let (web_at, web_len) = take(meta_at.checked_add(meta_len).context("bad metadata length")?)?;
-    state.get(web_at..web_at.checked_add(web_len).context("bad archive length")?).context("website state is truncated")
+    let (web_at, web_len) = take(
+        meta_at
+            .checked_add(meta_len)
+            .context("bad metadata length")?,
+    )?;
+    state
+        .get(web_at..web_at.checked_add(web_len).context("bad archive length")?)
+        .context("website state is truncated")
 }
 
 /// Posts of an RSS, Atom or JSON feed.
@@ -72,14 +82,20 @@ pub fn parse_feed(bytes: &[u8]) -> Result<Vec<FeedPost>> {
                 id: e.id,
                 content,
                 url: e.links.into_iter().next().map(|l| l.href),
-                published: e.published.or(e.updated).map(|d| d.timestamp()).unwrap_or(0),
+                published: e
+                    .published
+                    .or(e.updated)
+                    .map(|d| d.timestamp())
+                    .unwrap_or(0),
             })
         })
         .collect())
 }
 
 fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[cfg(test)]
@@ -98,7 +114,9 @@ pub(crate) mod tests {
         }
         let raw = tar.into_inner().unwrap();
         let mut xz = Vec::new();
-        xz2::read::XzEncoder::new(raw.as_slice(), 6).read_to_end(&mut xz).unwrap();
+        xz2::read::XzEncoder::new(raw.as_slice(), 6)
+            .read_to_end(&mut xz)
+            .unwrap();
         let meta = b"meta";
         let mut state = (meta.len() as u64).to_be_bytes().to_vec();
         state.extend_from_slice(meta);

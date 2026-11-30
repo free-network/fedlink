@@ -30,12 +30,20 @@ async fn check(resp: Result<Response, gloo_net::Error>) -> Result<Response, Stri
     } else {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        Err(if text.is_empty() { format!("HTTP {status}") } else { text })
+        Err(if text.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            text
+        })
     }
 }
 
 async fn load() -> Result<Status, String> {
-    check(Request::get("/api/status").send().await).await?.json().await.map_err(|e| e.to_string())
+    check(Request::get("/api/status").send().await)
+        .await?
+        .json()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 async fn save(config: SourceConfig, new: bool) -> Result<(), String> {
@@ -44,15 +52,25 @@ async fn save(config: SourceConfig, new: bool) -> Result<(), String> {
     } else {
         Request::put(&format!("/api/sources/{}", config.name))
     };
-    check(req.json(&config).map_err(|e| e.to_string())?.send().await).await.map(drop)
+    check(req.json(&config).map_err(|e| e.to_string())?.send().await)
+        .await
+        .map(drop)
 }
 
 async fn remove(name: String) -> Result<(), String> {
-    check(Request::delete(&format!("/api/sources/{name}")).send().await).await.map(drop)
+    check(
+        Request::delete(&format!("/api/sources/{name}"))
+            .send()
+            .await,
+    )
+    .await
+    .map(drop)
 }
 
 async fn sync_now() -> Result<(), String> {
-    check(Request::post("/api/sync").send().await).await.map(drop)
+    check(Request::post("/api/sync").send().await)
+        .await
+        .map(drop)
 }
 
 /// The form being edited, if any, and whether it is a new source.

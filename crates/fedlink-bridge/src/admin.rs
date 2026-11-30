@@ -30,14 +30,19 @@ pub fn router(app: Arc<App>, ui: Option<PathBuf>) -> Router {
         .route("/api/sync", post(sync))
         .with_state(app);
     let api = match ui {
-        Some(dir) => api.fallback_service(ServeDir::new(&dir).fallback(ServeFile::new(dir.join("index.html")))),
+        Some(dir) => api
+            .fallback_service(ServeDir::new(&dir).fallback(ServeFile::new(dir.join("index.html")))),
         None => api,
     };
     api.layer(middleware::from_fn(loopback_host_only))
 }
 
 async fn loopback_host_only(req: Request, next: Next) -> Response {
-    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or_default();
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default();
     let hostname = match host.rsplit_once(':') {
         Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
         _ => host,
@@ -45,7 +50,11 @@ async fn loopback_host_only(req: Request, next: Next) -> Response {
     if matches!(hostname, "localhost" | "127.0.0.1" | "[::1]") {
         next.run(req).await
     } else {
-        (StatusCode::FORBIDDEN, "the admin interface answers only to localhost").into_response()
+        (
+            StatusCode::FORBIDDEN,
+            "the admin interface answers only to localhost",
+        )
+            .into_response()
     }
 }
 
@@ -72,7 +81,9 @@ async fn status(State(app): AppState) -> Result<Json<Status>, ApiError> {
         let (followers, following, posts, inbox) = app.db.counts(&s.config.name).await?;
         sources.push(SourceStatus {
             handle: format!("@{}@{}", s.config.name, app.domain),
-            inbox_id: contract_key(&bridge, &inbox_name(&s.config.name)).id().to_string(),
+            inbox_id: contract_key(&bridge, &inbox_name(&s.config.name))
+                .id()
+                .to_string(),
             last_sync: s.last_sync,
             last_error: s.last_error,
             followers,
@@ -82,7 +93,11 @@ async fn status(State(app): AppState) -> Result<Json<Status>, ApiError> {
             config: s.config,
         });
     }
-    Ok(Json(Status { domain: app.domain.clone(), bridge_key: key_to_string(&bridge), sources }))
+    Ok(Json(Status {
+        domain: app.domain.clone(),
+        bridge_key: key_to_string(&bridge),
+        sources,
+    }))
 }
 
 fn check(config: &SourceConfig) -> Result<(), ApiError> {
@@ -92,13 +107,21 @@ fn check(config: &SourceConfig) -> Result<(), ApiError> {
     }
 }
 
-async fn create(State(app): AppState, Json(config): Json<SourceConfig>) -> Result<StatusCode, ApiError> {
+async fn create(
+    State(app): AppState,
+    Json(config): Json<SourceConfig>,
+) -> Result<StatusCode, ApiError> {
     check(&config)?;
     if app.db.source(&config.name).await?.is_some() {
-        return Err(ApiError(StatusCode::CONFLICT, format!("{} exists already", config.name)));
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("{} exists already", config.name),
+        ));
     }
     let keys = generate_actor_keypair()?;
-    app.db.create_source(&config, &keys.private_key, &keys.public_key).await?;
+    app.db
+        .create_source(&config, &keys.private_key, &keys.public_key)
+        .await?;
     app.sync_now.notify_one();
     Ok(StatusCode::CREATED)
 }
@@ -109,7 +132,10 @@ async fn update(
     Json(config): Json<SourceConfig>,
 ) -> Result<StatusCode, ApiError> {
     if config.name != name {
-        return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "an account cannot be renamed".into()));
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "an account cannot be renamed".into(),
+        ));
     }
     check(&config)?;
     if !app.db.update_source(&config).await? {

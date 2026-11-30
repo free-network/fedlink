@@ -98,7 +98,8 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let text = std::fs::read_to_string(&cli.config)
         .with_context(|| format!("reading {}", cli.config.display()))?;
-    let config: Config = toml::from_str(&text).with_context(|| format!("parsing {}", cli.config.display()))?;
+    let config: Config =
+        toml::from_str(&text).with_context(|| format!("parsing {}", cli.config.display()))?;
     if !config.admin_bind.ip().is_loopback() {
         bail!("admin_bind must be a loopback address: the admin API has no authentication");
     }
@@ -121,7 +122,10 @@ async fn main() -> Result<()> {
         .build()
         .await?;
 
-    tokio::spawn(sync::run(federation.to_request_data(), Duration::from_secs(config.poll_secs)));
+    tokio::spawn(sync::run(
+        federation.to_request_data(),
+        Duration::from_secs(config.poll_secs),
+    ));
     tokio::spawn(sync::publish_inboxes(app.clone()));
 
     let public = ap::router().layer(FederationMiddleware::new(federation.clone()));
@@ -136,8 +140,16 @@ async fn main() -> Result<()> {
         fedlink_core::key_to_string(&app.inbox_key.verifying_key())
     );
     tokio::try_join!(
-        async { axum::serve(public_listener, public).await.context("public server") },
-        async { axum::serve(admin_listener, admin).await.context("admin server") },
+        async {
+            axum::serve(public_listener, public)
+                .await
+                .context("public server")
+        },
+        async {
+            axum::serve(admin_listener, admin)
+                .await
+                .context("admin server")
+        },
     )?;
     Ok(())
 }

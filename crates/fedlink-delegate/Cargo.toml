@@ -1,0 +1,22 @@
+[package]
+name = "fedlink-delegate"
+description = "Keeps a fedlink site owner's signing key on their node and signs outbox states"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fedlink-core = { workspace = true, features = ["publisher"] }
+freenet-stdlib = { workspace = true, features = ["contract"] }
+ed25519-dalek.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+
+[features]
+default = ["freenet-main-delegate"]
+# Exports the delegate entry point; only wanted when building the wasm.
+freenet-main-delegate = []
+trace = ["freenet-stdlib/trace"]

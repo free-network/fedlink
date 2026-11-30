@@ -34,7 +34,9 @@ pub fn inbox_name(account: &str) -> String {
 /// Account names: 1..=30 of `a-z 0-9 _` (what fediverse software accepts everywhere).
 pub fn valid_account(name: &str) -> bool {
     (1..=30).contains(&name.len())
-        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// Base58 code hash of freenet-shared's committed `signed_shard_contract.wasm`.
@@ -68,7 +70,9 @@ pub struct Log<T> {
 
 impl<T> Default for Log<T> {
     fn default() -> Self {
-        Self { entries: Vec::new() }
+        Self {
+            entries: Vec::new(),
+        }
     }
 }
 
@@ -91,10 +95,16 @@ pub enum Command {
         in_reply_to: Option<String>,
     },
     /// Follow a remote account: `user@host` or an actor URL.
-    Follow { actor: String },
-    Unfollow { actor: String },
+    Follow {
+        actor: String,
+    },
+    Unfollow {
+        actor: String,
+    },
     /// Retract a post: the id of a `Post` entry or of a site feed entry.
-    Delete { post: String },
+    Delete {
+        post: String,
+    },
 }
 
 /// What the bridge writes to an account's inbox. The bridge removes entries
@@ -116,9 +126,17 @@ pub enum Inbound {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
     },
-    Like { actor: Actor, post: String },
-    Boost { actor: Actor, post: String },
-    Followed { actor: Actor },
+    Like {
+        actor: Actor,
+        post: String,
+    },
+    Boost {
+        actor: Actor,
+        post: String,
+    },
+    Followed {
+        actor: Actor,
+    },
 }
 
 /// A remote account as shown to readers.
@@ -205,6 +223,7 @@ pub use publisher::*;
 pub mod node;
 
 pub mod admin;
+pub mod delegate;
 
 #[cfg(test)]
 mod tests {
@@ -231,19 +250,25 @@ mod tests {
             entries: vec![Entry {
                 id: "a".into(),
                 at: 1,
-                item: Command::Follow { actor: "x@y".into() },
+                item: Command::Follow {
+                    actor: "x@y".into(),
+                },
             }],
         };
         let payload = serde_json::to_vec(&log).unwrap();
-        let state =
-            signed_shard_contract::sign_state(&owner, OUTBOX, 3, &payload).unwrap();
+        let state = signed_shard_contract::sign_state(&owner, OUTBOX, 3, &payload).unwrap();
 
         let (version, back) = read::<Command>(&state, &owner.verifying_key(), OUTBOX).unwrap();
         assert_eq!((version, back), (3, log));
         assert!(read::<Command>(&state, &other.verifying_key(), OUTBOX).is_err());
         // Bound to the shard name too.
         assert!(read::<Command>(&state, &owner.verifying_key(), &inbox_name("a")).is_err());
-        assert_eq!(read::<Command>(&[], &owner.verifying_key(), OUTBOX).unwrap().0, 0);
+        assert_eq!(
+            read::<Command>(&[], &owner.verifying_key(), OUTBOX)
+                .unwrap()
+                .0,
+            0
+        );
     }
 
     #[test]
@@ -251,7 +276,10 @@ mod tests {
         let e = Entry {
             id: "1".into(),
             at: 2,
-            item: Command::Post { content: "<p>hi</p>".into(), in_reply_to: None },
+            item: Command::Post {
+                content: "<p>hi</p>".into(),
+                in_reply_to: None,
+            },
         };
         assert_eq!(
             serde_json::to_string(&e).unwrap(),

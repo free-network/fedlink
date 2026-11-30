@@ -55,12 +55,16 @@
         };
 
         # A browser crate: wasm32 build + wasm-bindgen, plus its static files.
-        web = { pname, extraFiles ? "" }: rustPlatform.buildRustPackage {
+        web = { pname, extraPackages ? [ ], extraFiles ? "" }: rustPlatform.buildRustPackage {
           inherit pname version src cargoLock;
           nativeBuildInputs = [ wasm-bindgen-cli pkgs.binaryen ];
           buildPhase = ''
             runHook preBuild
-            cargo build --release --frozen --target wasm32-unknown-unknown -p ${pname}
+            # One cargo run per crate: unified features would drag the page's
+            # wasm-bindgen into a delegate, which the node cannot load.
+            for p in ${pname} ${toString extraPackages}; do
+              cargo build --release --frozen --target wasm32-unknown-unknown -p $p
+            done
             runHook postBuild
           '';
           doCheck = false;
@@ -85,7 +89,13 @@
           pname = "fedlink-admin";
           extraFiles = "cp crates/fedlink-admin/index.html $out/";
         };
-        fedlink-site = web { pname = "fedlink-site"; };
+        # The widget module plus the owner-key delegate it registers (level 2).
+        # Copy the output into the site as `fedlink/`.
+        fedlink-site = web {
+          pname = "fedlink-site";
+          extraPackages = [ "fedlink-delegate" ];
+          extraFiles = "cp target/wasm32-unknown-unknown/release/fedlink_delegate.wasm $out/";
+        };
       in
       {
         packages = {

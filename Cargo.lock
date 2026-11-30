@@ -1816,6 +1816,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "fedlink-delegate"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "fedlink-core",
+ "freenet-stdlib",
+ "hex",
+ "serde_json",
+]
+
+[[package]]
+name = "fedlink-site"
+version = "0.1.0"
+dependencies = [
+ "fedlink-core",
+ "freenet-stdlib",
+ "futures",
+ "hex",
+ "js-sys",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "feed-rs"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

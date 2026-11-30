@@ -1,0 +1,32 @@
+[package]
+name = "fedlink-site"
+description = "fedlink for Freenet sites: show fediverse replies (inbox), publish posts through the owner's outbox"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["widget"]
+# The drop-in widget: mounts on `.fedlink` / `.fedlink-compose` elements when
+# the module loads. Rust apps (e.g. Dioxus) using the API turn it off.
+widget = []
+
+[dependencies]
+fedlink-core = { workspace = true, features = ["publisher"] }
+serde_json.workspace = true
+hex.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+freenet-stdlib = { workspace = true, features = ["net"] }
+# Same version as dioxus-cli / wasm-bindgen-cli in the flake.
+wasm-bindgen = "=0.2.118"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+futures = "0.3"
+web-sys = { version = "0.3", features = [
+  "Crypto", "Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlInputElement",
+  "HtmlTextAreaElement", "Location", "MessageEvent", "NodeList", "Text", "Response", "WebSocket", "Window",
+] }

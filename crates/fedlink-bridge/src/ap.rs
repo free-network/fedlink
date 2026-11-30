@@ -11,7 +11,9 @@ use activitypub_federation::activity_queue::queue_activity;
 use activitypub_federation::axum::inbox::{ActivityData, receive_activity};
 use activitypub_federation::axum::json::FederationJson;
 use activitypub_federation::fetch::object_id::ObjectId;
-use activitypub_federation::fetch::webfinger::{Webfinger, build_webfinger_response, extract_webfinger_name};
+use activitypub_federation::fetch::webfinger::{
+    Webfinger, build_webfinger_response, extract_webfinger_name,
+};
 use activitypub_federation::kinds::activity::{
     AcceptType, AnnounceType, CreateType, DeleteType, FollowType, LikeType, UndoType, UpdateType,
 };
@@ -74,7 +76,8 @@ fn bad_request(what: impl std::fmt::Display) -> Error {
 // URLs of local things.
 
 pub fn actor_url(domain: &str, name: &str) -> Url {
-    Url::parse(&format!("https://{domain}/users/{name}")).expect("valid account names make valid URLs")
+    Url::parse(&format!("https://{domain}/users/{name}"))
+        .expect("valid account names make valid URLs")
 }
 
 fn sub_url(domain: &str, name: &str, rest: &str) -> Url {
@@ -94,7 +97,11 @@ fn follow_url(domain: &str, name: &str, target: &Url) -> Url {
 }
 
 fn unique_url(domain: &str, name: &str, kind: &str) -> Url {
-    sub_url(domain, name, &format!("activities/{kind}/{}", fedlink_core::node::new_id()))
+    sub_url(
+        domain,
+        name,
+        &format!("activities/{kind}/{}", fedlink_core::node::new_id()),
+    )
 }
 
 /// The account name if `url` is (or is below) one of our actors.
@@ -103,14 +110,19 @@ pub fn local_name(domain: &str, url: &Url) -> Option<String> {
         return None;
     }
     let mut segments = url.path_segments()?;
-    (segments.next()? == "users").then(|| segments.next().map(str::to_owned)).flatten()
+    (segments.next()? == "users")
+        .then(|| segments.next().map(str::to_owned))
+        .flatten()
 }
 
 /// The id of an object given inline or by reference.
 fn object_id(v: &Value) -> Option<Url> {
     match v {
         Value::String(s) => Url::parse(s).ok(),
-        Value::Object(o) => o.get("id").and_then(Value::as_str).and_then(|s| Url::parse(s).ok()),
+        Value::Object(o) => o
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|s| Url::parse(s).ok()),
         _ => None,
     }
 }
@@ -149,11 +161,17 @@ impl DbActor {
     }
 
     pub fn as_inbound(&self) -> fedlink_core::Actor {
-        fedlink_core::Actor { id: self.id.to_string(), handle: self.handle.clone(), name: self.name.clone() }
+        fedlink_core::Actor {
+            id: self.id.to_string(),
+            handle: self.handle.clone(),
+            name: self.name.clone(),
+        }
     }
 
     fn delivery_inbox(&self) -> Url {
-        self.shared_inbox.clone().unwrap_or_else(|| self.inbox.clone())
+        self.shared_inbox
+            .clone()
+            .unwrap_or_else(|| self.inbox.clone())
     }
 }
 
@@ -201,12 +219,24 @@ impl Object for DbActor {
             if id != actor_url(&data.domain, &name) {
                 return Ok(None);
             }
-            return Ok(data.db.source(&name).await?.map(|s| DbActor::local(&data.domain, &s)));
+            return Ok(data
+                .db
+                .source(&name)
+                .await?
+                .map(|s| DbActor::local(&data.domain, &s)));
         }
-        let Some(a) = data.db.actor(id.as_str()).await? else { return Ok(None) };
+        let Some(a) = data.db.actor(id.as_str()).await? else {
+            return Ok(None);
+        };
         Ok(Some(DbActor {
             id: Url::parse(&a.id)?,
-            username: a.handle.trim_start_matches('@').split('@').next().unwrap_or_default().to_owned(),
+            username: a
+                .handle
+                .trim_start_matches('@')
+                .split('@')
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
             handle: a.handle,
             name: a.name,
             summary: None,
@@ -228,7 +258,9 @@ impl Object for DbActor {
             inbox: self.inbox.clone(),
             outbox: Some(sub_url(&data.domain, &self.username, "outbox")),
             followers: Some(sub_url(&data.domain, &self.username, "followers")),
-            endpoints: Some(Endpoints { shared_inbox: self.shared_inbox.clone() }),
+            endpoints: Some(Endpoints {
+                shared_inbox: self.shared_inbox.clone(),
+            }),
             public_key: self.public_key(),
         })
     }
@@ -340,14 +372,26 @@ impl ActivityHandler for Outgoing {
 }
 
 /// Queue `activity` (JSON with an `id`) from `from` to `inboxes`.
-pub async fn send(data: &Ctx, from: &DbActor, mut activity: Value, inboxes: Vec<Url>) -> anyhow::Result<()> {
+pub async fn send(
+    data: &Ctx,
+    from: &DbActor,
+    mut activity: Value,
+    inboxes: Vec<Url>,
+) -> anyhow::Result<()> {
     if inboxes.is_empty() {
         return Ok(());
     }
     activity["@context"] = json!(CONTEXT);
     activity["actor"] = json!(from.id);
-    let id = activity["id"].as_str().and_then(|s| Url::parse(s).ok()).ok_or_else(|| anyhow::anyhow!("activity without id"))?;
-    let outgoing = Outgoing { id, actor: from.id.clone(), json: activity };
+    let id = activity["id"]
+        .as_str()
+        .and_then(|s| Url::parse(s).ok())
+        .ok_or_else(|| anyhow::anyhow!("activity without id"))?;
+    let outgoing = Outgoing {
+        id,
+        actor: from.id.clone(),
+        json: activity,
+    };
     queue_activity(&outgoing, from, inboxes, data).await?;
     Ok(())
 }
@@ -374,7 +418,13 @@ pub async fn send_post(data: &Ctx, from: &DbActor, kind: &str, p: &db::Post) -> 
         "cc": [sub_url(&data.domain, &from.username, "followers")],
         "object": object,
     });
-    send(data, from, activity, follower_inboxes(data, &from.username).await?).await
+    send(
+        data,
+        from,
+        activity,
+        follower_inboxes(data, &from.username).await?,
+    )
+    .await
 }
 
 fn follow_json(domain: &str, from: &DbActor, target: &DbActor) -> Value {
@@ -386,7 +436,12 @@ fn follow_json(domain: &str, from: &DbActor, target: &DbActor) -> Value {
     })
 }
 
-pub async fn send_follow(data: &Ctx, from: &DbActor, target: &DbActor, undo: bool) -> anyhow::Result<()> {
+pub async fn send_follow(
+    data: &Ctx,
+    from: &DbActor,
+    target: &DbActor,
+    undo: bool,
+) -> anyhow::Result<()> {
     let follow = follow_json(&data.domain, from, target);
     let activity = if undo {
         json!({ "type": "Undo", "id": unique_url(&data.domain, &from.username, "undo"), "object": follow })
@@ -438,18 +493,38 @@ impl ActivityHandler for Follow {
         Ok(())
     }
     async fn receive(self, data: &Ctx) -> Result<(), Error> {
-        let name = local_name(&data.domain, &self.object).ok_or_else(|| bad_request("follow of a non-local actor"))?;
-        let source = data.db.source(&name).await?.filter(|s| s.config.enabled).ok_or_else(|| not_found(&name))?;
+        let name = local_name(&data.domain, &self.object)
+            .ok_or_else(|| bad_request("follow of a non-local actor"))?;
+        let source = data
+            .db
+            .source(&name)
+            .await?
+            .filter(|s| s.config.enabled)
+            .ok_or_else(|| not_found(&name))?;
         let local = DbActor::local(&data.domain, &source);
         let follower = self.actor.dereference(data).await?;
-        data.db.add_follower(&name, follower.id.as_str(), follower.delivery_inbox().as_str()).await?;
+        data.db
+            .add_follower(
+                &name,
+                follower.id.as_str(),
+                follower.delivery_inbox().as_str(),
+            )
+            .await?;
         let accept = json!({
             "type": "Accept",
             "id": unique_url(&data.domain, &name, "accept"),
             "object": serde_json::to_value(&self)?,
         });
         send(data, &local, accept, vec![follower.inbox.clone()]).await?;
-        add_inbound(data, &name, self.id.as_str(), Inbound::Followed { actor: follower.as_inbound() }).await
+        add_inbound(
+            data,
+            &name,
+            self.id.as_str(),
+            Inbound::Followed {
+                actor: follower.as_inbound(),
+            },
+        )
+        .await
     }
 }
 
@@ -478,10 +553,14 @@ impl ActivityHandler for Accept {
     }
     async fn receive(self, data: &Ctx) -> Result<(), Error> {
         // Our Follow, by id or inline: its id names the following account.
-        let Some(follow) = object_id(&self.object) else { return Err(bad_request("Accept without object")) };
+        let Some(follow) = object_id(&self.object) else {
+            return Err(bad_request("Accept without object"));
+        };
         match local_name(&data.domain, &follow) {
             Some(name) if follow == follow_url(&data.domain, &name, self.actor.inner()) => {
-                data.db.accept_following(&name, self.actor.inner().as_str()).await?;
+                data.db
+                    .accept_following(&name, self.actor.inner().as_str())
+                    .await?;
                 Ok(())
             }
             _ => {
@@ -524,7 +603,9 @@ impl ActivityHandler for Undo {
             && let Some(target) = self.object.get("object").and_then(object_id)
             && let Some(name) = local_name(&data.domain, &target)
         {
-            data.db.remove_follower(&name, self.actor.inner().as_str()).await?;
+            data.db
+                .remove_follower(&name, self.actor.inner().as_str())
+                .await?;
         }
         // Retracts the Followed, Like or Announce entry it created.
         if data.db.inbox_remove(undone.as_str()).await? {
@@ -619,12 +700,22 @@ impl ActivityHandler for NoteActivity<CreateType> {
             targets.push((source, Some(post.post)));
         }
         // Addressed to one of our accounts (a mention), or by an account one follows.
-        let mentioned = self.object.to.iter().chain(&self.object.cc).filter_map(object_id).filter_map(|u| {
-            let name = local_name(&data.domain, &u)?;
-            (u == actor_url(&data.domain, &name)).then_some(name)
-        });
+        let mentioned = self
+            .object
+            .to
+            .iter()
+            .chain(&self.object.cc)
+            .filter_map(object_id)
+            .filter_map(|u| {
+                let name = local_name(&data.domain, &u)?;
+                (u == actor_url(&data.domain, &name)).then_some(name)
+            });
         let mentioned: Vec<String> = mentioned.collect();
-        for source in mentioned.into_iter().chain(data.db.sources_following(self.actor.inner().as_str()).await?) {
+        for source in mentioned.into_iter().chain(
+            data.db
+                .sources_following(self.actor.inner().as_str())
+                .await?,
+        ) {
             if !targets.iter().any(|(s, _)| *s == source) {
                 targets.push((source, None));
             }
@@ -696,16 +787,24 @@ pub struct React<K> {
 
 impl<K> React<K> {
     async fn record(self, data: &Ctx, boost: bool) -> Result<(), Error> {
-        let Some(target) = object_id(&self.object) else { return Err(bad_request("missing object")) };
+        let Some(target) = object_id(&self.object) else {
+            return Err(bad_request("missing object"));
+        };
         let Some((source, post)) = data.db.post_by_ap_id(target.as_str()).await? else {
             debug!("ignoring reaction to {target}: not ours");
             return Ok(());
         };
         let actor = self.actor.dereference(data).await?.as_inbound();
         let entry = if boost {
-            Inbound::Boost { actor, post: post.post }
+            Inbound::Boost {
+                actor,
+                post: post.post,
+            }
         } else {
-            Inbound::Like { actor, post: post.post }
+            Inbound::Like {
+                actor,
+                post: post.post,
+            }
         };
         add_inbound(data, &source, self.id.as_str(), entry).await
     }
@@ -769,12 +868,14 @@ impl ActivityHandler for Delete {
         self.actor.inner()
     }
     async fn verify(&self, _: &Ctx) -> Result<(), Error> {
-        let deleted = object_id(&self.object).ok_or_else(|| bad_request("Delete without object"))?;
+        let deleted =
+            object_id(&self.object).ok_or_else(|| bad_request("Delete without object"))?;
         verify_domains_match(&deleted, self.actor.inner())?;
         Ok(())
     }
     async fn receive(self, data: &Ctx) -> Result<(), Error> {
-        let deleted = object_id(&self.object).ok_or_else(|| bad_request("Delete without object"))?;
+        let deleted =
+            object_id(&self.object).ok_or_else(|| bad_request("Delete without object"))?;
         if data.db.inbox_remove(deleted.as_str()).await? {
             data.inbox_changed.notify_one();
         }
@@ -812,7 +913,13 @@ impl ActivityHandler for Other {
 async fn add_inbound(data: &Ctx, source: &str, ap: &str, entry: Inbound) -> Result<(), Error> {
     let at = Utc::now().timestamp();
     data.db
-        .inbox_add(source, &fedlink_core::node::new_id(), ap, at, &serde_json::to_string(&entry)?)
+        .inbox_add(
+            source,
+            &fedlink_core::node::new_id(),
+            ap,
+            at,
+            &serde_json::to_string(&entry)?,
+        )
         .await?;
     data.inbox_changed.notify_one();
     Ok(())
@@ -832,7 +939,11 @@ pub fn router() -> Router {
 }
 
 async fn enabled_source(data: &Ctx, name: &str) -> Result<db::Source, Error> {
-    data.db.source(name).await?.filter(|s| s.config.enabled).ok_or_else(|| not_found(name))
+    data.db
+        .source(name)
+        .await?
+        .filter(|s| s.config.enabled)
+        .ok_or_else(|| not_found(name))
 }
 
 #[derive(Deserialize)]
@@ -843,12 +954,19 @@ struct WebfingerQuery {
 async fn webfinger(Query(q): Query<WebfingerQuery>, data: Ctx) -> Result<Json<Webfinger>, Error> {
     let name = extract_webfinger_name(&q.resource, &data).map_err(|_| not_found(&q.resource))?;
     let source = enabled_source(&data, name).await?;
-    Ok(Json(build_webfinger_response(q.resource.clone(), actor_url(&data.domain, &source.config.name))))
+    Ok(Json(build_webfinger_response(
+        q.resource.clone(),
+        actor_url(&data.domain, &source.config.name),
+    )))
 }
 
 async fn actor(Path(name): Path<String>, data: Ctx) -> Result<FederationJson<Value>, Error> {
     let source = enabled_source(&data, &name).await?;
-    let mut person = serde_json::to_value(DbActor::local(&data.domain, &source).into_json(&data).await?)?;
+    let mut person = serde_json::to_value(
+        DbActor::local(&data.domain, &source)
+            .into_json(&data)
+            .await?,
+    )?;
     person["@context"] = json!([CONTEXT, "https://w3id.org/security/v1"]);
     Ok(FederationJson(person))
 }
@@ -861,13 +979,19 @@ async fn inbox(data: Ctx, activity: ActivityData) -> Result<StatusCode, Error> {
 async fn outbox(Path(name): Path<String>, data: Ctx) -> Result<FederationJson<Value>, Error> {
     let source = enabled_source(&data, &name).await?;
     let (_, _, posts, _) = data.db.counts(&source.config.name).await?;
-    Ok(FederationJson(collection(sub_url(&data.domain, &name, "outbox"), posts)))
+    Ok(FederationJson(collection(
+        sub_url(&data.domain, &name, "outbox"),
+        posts,
+    )))
 }
 
 async fn followers(Path(name): Path<String>, data: Ctx) -> Result<FederationJson<Value>, Error> {
     let source = enabled_source(&data, &name).await?;
     let (followers, ..) = data.db.counts(&source.config.name).await?;
-    Ok(FederationJson(collection(sub_url(&data.domain, &name, "followers"), followers)))
+    Ok(FederationJson(collection(
+        sub_url(&data.domain, &name, "followers"),
+        followers,
+    )))
 }
 
 /// Only the size; the members are not listed.
@@ -896,8 +1020,14 @@ mod tests {
     #[test]
     fn local_urls() {
         let d = "bridge.example";
-        assert_eq!(local_name(d, &actor_url(d, "blog")).as_deref(), Some("blog"));
-        assert_eq!(local_name(d, &post_url(d, "blog", "urn:x")).as_deref(), Some("blog"));
+        assert_eq!(
+            local_name(d, &actor_url(d, "blog")).as_deref(),
+            Some("blog")
+        );
+        assert_eq!(
+            local_name(d, &post_url(d, "blog", "urn:x")).as_deref(),
+            Some("blog")
+        );
         assert_eq!(local_name("other.example", &actor_url(d, "blog")), None);
         assert_eq!(post_url(d, "blog", "urn:x"), post_url(d, "blog", "urn:x"));
         assert_ne!(post_url(d, "blog", "urn:x"), post_url(d, "blog", "urn:y"));
@@ -908,25 +1038,35 @@ mod tests {
         let parse = |v: Value| serde_json::from_value::<Incoming>(v).unwrap();
         let actor = "https://r.example/u/a";
         assert!(matches!(
-            parse(json!({"id":"https://r.example/1","type":"Follow","actor":actor,"object":"https://b/users/x"})),
+            parse(
+                json!({"id":"https://r.example/1","type":"Follow","actor":actor,"object":"https://b/users/x"})
+            ),
             Incoming::Follow(_)
         ));
         assert!(matches!(
-            parse(json!({"id":"https://r.example/2","type":"Create","actor":actor,
-                "object":{"id":"https://r.example/n","type":"Note","content":"<p>hi</p>","to":PUBLIC}})),
+            parse(
+                json!({"id":"https://r.example/2","type":"Create","actor":actor,
+                "object":{"id":"https://r.example/n","type":"Note","content":"<p>hi</p>","to":PUBLIC}})
+            ),
             Incoming::Create(_)
         ));
         assert!(matches!(
-            parse(json!({"id":"https://r.example/3","type":"Update","actor":actor,
-                "object":{"id":"https://r.example/u/a","type":"Person"}})),
+            parse(
+                json!({"id":"https://r.example/3","type":"Update","actor":actor,
+                "object":{"id":"https://r.example/u/a","type":"Person"}})
+            ),
             Incoming::Update(_)
         ));
         assert!(matches!(
-            parse(json!({"id":"https://r.example/4","type":"Like","actor":actor,"object":"https://b/p"})),
+            parse(
+                json!({"id":"https://r.example/4","type":"Like","actor":actor,"object":"https://b/p"})
+            ),
             Incoming::Like(_)
         ));
         assert!(matches!(
-            parse(json!({"id":"https://r.example/5","type":"Move","actor":actor,"object":"https://b/p"})),
+            parse(
+                json!({"id":"https://r.example/5","type":"Move","actor":actor,"object":"https://b/p"})
+            ),
             Incoming::Other(_)
         ));
     }

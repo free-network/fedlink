@@ -44,8 +44,7 @@ pub struct RemoteActor {
     pub fetched_at: i64,
 }
 
-const SOURCE_COLUMNS: &str =
-    "name, display_name, summary, site, feed_path, owner_key, enabled, private_key, public_key, last_sync, last_error";
+const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, enabled, private_key, public_key, last_sync, last_error";
 
 fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
     Ok(Source {
@@ -87,8 +86,13 @@ impl Db {
             .max_connections(max)
             .connect(url)
             .await
-            .with_context(|| format!("opening database {}", url.split('?').next().unwrap_or(url)))?;
-        sqlx::migrate!("./migrations").run(&pool).await.context("running migrations")?;
+            .with_context(|| {
+                format!("opening database {}", url.split('?').next().unwrap_or(url))
+            })?;
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .context("running migrations")?;
         Ok(Self { pool })
     }
 
@@ -114,22 +118,31 @@ impl Db {
     }
 
     pub async fn sources(&self) -> Result<Vec<Source>> {
-        let rows = sqlx::query(&format!("SELECT {SOURCE_COLUMNS} FROM sources ORDER BY name"))
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(&format!(
+            "SELECT {SOURCE_COLUMNS} FROM sources ORDER BY name"
+        ))
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.iter().map(source_from_row).collect::<Result<_, _>>()?)
     }
 
     pub async fn source(&self, name: &str) -> Result<Option<Source>> {
-        let row = sqlx::query(&format!("SELECT {SOURCE_COLUMNS} FROM sources WHERE name = $1"))
-            .bind(name)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(&format!(
+            "SELECT {SOURCE_COLUMNS} FROM sources WHERE name = $1"
+        ))
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.as_ref().map(source_from_row).transpose()?)
     }
 
     /// Fails if the name is taken.
-    pub async fn create_source(&self, c: &SourceConfig, private_key: &str, public_key: &str) -> Result<()> {
+    pub async fn create_source(
+        &self,
+        c: &SourceConfig,
+        private_key: &str,
+        public_key: &str,
+    ) -> Result<()> {
         sqlx::query(
             "INSERT INTO sources (name, display_name, summary, site, feed_path, owner_key, enabled, private_key, public_key)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
@@ -175,7 +188,10 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
         }
-        let done = sqlx::query("DELETE FROM sources WHERE name = $1").bind(name).execute(&mut *tx).await?;
+        let done = sqlx::query("DELETE FROM sources WHERE name = $1")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(done.rows_affected() > 0)
     }
@@ -202,7 +218,11 @@ impl Db {
         .into_iter()
         .enumerate()
         {
-            out[i] = sqlx::query(q).bind(name).fetch_one(&self.pool).await?.try_get("n")?;
+            out[i] = sqlx::query(q)
+                .bind(name)
+                .fetch_one(&self.pool)
+                .await?
+                .try_get("n")?;
         }
         Ok((out[0], out[1], out[2], out[3]))
     }
@@ -214,7 +234,10 @@ impl Db {
             .bind(name)
             .fetch_all(&self.pool)
             .await?;
-        Ok(rows.iter().map(|r| r.try_get("inbox")).collect::<Result<_, _>>()?)
+        Ok(rows
+            .iter()
+            .map(|r| r.try_get("inbox"))
+            .collect::<Result<_, _>>()?)
     }
 
     pub async fn add_follower(&self, name: &str, actor: &str, inbox: &str) -> Result<()> {
@@ -274,7 +297,10 @@ impl Db {
             .bind(actor)
             .fetch_all(&self.pool)
             .await?;
-        Ok(rows.iter().map(|r| r.try_get("source")).collect::<Result<_, _>>()?)
+        Ok(rows
+            .iter()
+            .map(|r| r.try_get("source"))
+            .collect::<Result<_, _>>()?)
     }
 
     // Posts.
@@ -323,12 +349,14 @@ impl Db {
     // Outbox commands.
 
     pub async fn command_done(&self, name: &str, entry: &str) -> Result<bool> {
-        Ok(sqlx::query("SELECT 1 AS one FROM commands_done WHERE source = $1 AND entry = $2")
-            .bind(name)
-            .bind(entry)
-            .fetch_optional(&self.pool)
-            .await?
-            .is_some())
+        Ok(
+            sqlx::query("SELECT 1 AS one FROM commands_done WHERE source = $1 AND entry = $2")
+                .bind(name)
+                .bind(entry)
+                .fetch_optional(&self.pool)
+                .await?
+                .is_some(),
+        )
     }
 
     pub async fn mark_command_done(&self, name: &str, entry: &str) -> Result<()> {
@@ -343,7 +371,14 @@ impl Db {
     // Inbox.
 
     /// Adds an entry unless one with this `ap` id is already there.
-    pub async fn inbox_add(&self, name: &str, id: &str, ap: &str, at: i64, entry: &str) -> Result<()> {
+    pub async fn inbox_add(
+        &self,
+        name: &str,
+        id: &str,
+        ap: &str,
+        at: i64,
+        entry: &str,
+    ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         let exists = sqlx::query("SELECT 1 AS one FROM inbox WHERE source = $1 AND ap = $2")
             .bind(name)
@@ -352,14 +387,16 @@ impl Db {
             .await?
             .is_some();
         if !exists {
-            sqlx::query("INSERT INTO inbox (source, id, ap, at, entry) VALUES ($1, $2, $3, $4, $5)")
-                .bind(name)
-                .bind(id)
-                .bind(ap)
-                .bind(at)
-                .bind(entry)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "INSERT INTO inbox (source, id, ap, at, entry) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(name)
+            .bind(id)
+            .bind(ap)
+            .bind(at)
+            .bind(entry)
+            .execute(&mut *tx)
+            .await?;
             sqlx::query("UPDATE sources SET inbox_change = inbox_change + 1 WHERE name = $1")
                 .bind(name)
                 .execute(&mut *tx)
@@ -370,7 +407,11 @@ impl Db {
     }
 
     /// Replaces the entry of `ap` everywhere (an edited note). Returns whether any changed.
-    pub async fn inbox_replace(&self, ap: &str, entry_for: impl Fn(&str) -> Option<String>) -> Result<bool> {
+    pub async fn inbox_replace(
+        &self,
+        ap: &str,
+        entry_for: impl Fn(&str) -> Option<String>,
+    ) -> Result<bool> {
         let rows = sqlx::query("SELECT source, id, entry FROM inbox WHERE ap = $1")
             .bind(ap)
             .fetch_all(&self.pool)
@@ -404,7 +445,10 @@ impl Db {
             .bind(ap)
             .execute(&mut *tx)
             .await?;
-        let done = sqlx::query("DELETE FROM inbox WHERE ap = $1").bind(ap).execute(&mut *tx).await?;
+        let done = sqlx::query("DELETE FROM inbox WHERE ap = $1")
+            .bind(ap)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(done.rows_affected() > 0)
     }
@@ -430,7 +474,13 @@ impl Db {
         .await?;
         Ok(rows
             .iter()
-            .map(|r| Ok((r.try_get("name")?, r.try_get("inbox_version")?, r.try_get("inbox_change")?)))
+            .map(|r| {
+                Ok((
+                    r.try_get("name")?,
+                    r.try_get("inbox_version")?,
+                    r.try_get("inbox_change")?,
+                ))
+            })
             .collect::<Result<_, sqlx::Error>>()?)
     }
 
@@ -449,7 +499,10 @@ impl Db {
     // Remote actors.
 
     pub async fn actor(&self, id: &str) -> Result<Option<RemoteActor>> {
-        let row = sqlx::query("SELECT * FROM actors WHERE id = $1").bind(id).fetch_optional(&self.pool).await?;
+        let row = sqlx::query("SELECT * FROM actors WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(match row {
             Some(r) => Some(RemoteActor {
                 id: r.try_get("id")?,
@@ -490,39 +543,70 @@ mod tests {
 
     /// SQLite in memory, or the database in `FEDLINK_TEST_DATABASE` (e.g. a scratch Postgres).
     async fn db() -> Db {
-        let url = std::env::var("FEDLINK_TEST_DATABASE").unwrap_or_else(|_| "sqlite::memory:".into());
+        let url =
+            std::env::var("FEDLINK_TEST_DATABASE").unwrap_or_else(|_| "sqlite::memory:".into());
         Db::connect(&url).await.unwrap()
     }
 
     fn source(name: &str) -> SourceConfig {
-        SourceConfig { name: name.into(), owner_key: Some("k".into()), enabled: true, ..Default::default() }
+        SourceConfig {
+            name: name.into(),
+            owner_key: Some("k".into()),
+            enabled: true,
+            ..Default::default()
+        }
     }
 
     #[tokio::test]
     async fn sources_and_inbox() {
         let db = db().await;
         let key = db.inbox_key().await.unwrap();
-        assert_eq!(db.inbox_key().await.unwrap().to_bytes(), key.to_bytes(), "key is stable");
+        assert_eq!(
+            db.inbox_key().await.unwrap().to_bytes(),
+            key.to_bytes(),
+            "key is stable"
+        );
 
         db.create_source(&source("a"), "priv", "pub").await.unwrap();
-        assert!(db.create_source(&source("a"), "priv", "pub").await.is_err(), "names are unique");
+        assert!(
+            db.create_source(&source("a"), "priv", "pub").await.is_err(),
+            "names are unique"
+        );
         let mut c = source("a");
         c.enabled = false;
         assert!(db.update_source(&c).await.unwrap());
         assert!(!db.source("a").await.unwrap().unwrap().config.enabled);
 
-        db.inbox_add("a", "1", "https://x/1", 5, "{}").await.unwrap();
-        db.inbox_add("a", "2", "https://x/1", 6, "{}").await.unwrap();
-        assert_eq!(db.inbox_entries("a").await.unwrap().len(), 1, "one entry per ap id");
-        assert_eq!(db.dirty_inboxes().await.unwrap(), vec![("a".to_string(), 0, 1)]);
+        db.inbox_add("a", "1", "https://x/1", 5, "{}")
+            .await
+            .unwrap();
+        db.inbox_add("a", "2", "https://x/1", 6, "{}")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.inbox_entries("a").await.unwrap().len(),
+            1,
+            "one entry per ap id"
+        );
+        assert_eq!(
+            db.dirty_inboxes().await.unwrap(),
+            vec![("a".to_string(), 0, 1)]
+        );
         db.inbox_written("a", 7, 1).await.unwrap();
         assert!(db.dirty_inboxes().await.unwrap().is_empty());
 
         assert!(db.inbox_remove("https://x/1").await.unwrap());
-        assert_eq!(db.dirty_inboxes().await.unwrap(), vec![("a".to_string(), 7, 2)]);
+        assert_eq!(
+            db.dirty_inboxes().await.unwrap(),
+            vec![("a".to_string(), 7, 2)]
+        );
 
-        db.add_follower("a", "https://r/u", "https://r/inbox").await.unwrap();
-        db.add_follower("a", "https://r/u", "https://r/inbox").await.unwrap();
+        db.add_follower("a", "https://r/u", "https://r/inbox")
+            .await
+            .unwrap();
+        db.add_follower("a", "https://r/u", "https://r/inbox")
+            .await
+            .unwrap();
         assert_eq!(db.counts("a").await.unwrap().0, 1);
         assert!(db.delete_source("a").await.unwrap());
         assert_eq!(db.counts("a").await.unwrap(), (0, 0, 0, 0));

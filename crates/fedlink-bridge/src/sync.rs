@@ -29,7 +29,11 @@ pub async fn run(data: Ctx, every: Duration) {
                         warn!(source = %s.config.name, "sync failed: {e:#}");
                     }
                     let error = result.err().map(|e| format!("{e:#}"));
-                    if let Err(e) = data.db.set_sync_result(&s.config.name, Utc::now().timestamp(), error.as_deref()).await {
+                    if let Err(e) = data
+                        .db
+                        .set_sync_result(&s.config.name, Utc::now().timestamp(), error.as_deref())
+                        .await
+                    {
                         warn!("recording sync result: {e:#}");
                     }
                 }
@@ -79,7 +83,10 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
             Ok(log) => {
                 for entry in log.entries {
                     let (target, undo) = match entry.item {
-                        Command::Post { content, in_reply_to } => {
+                        Command::Post {
+                            content,
+                            in_reply_to,
+                        } => {
                             wanted.push(Wanted {
                                 post: entry.id,
                                 content,
@@ -126,17 +133,29 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
         }
     }
 
-    if problems.is_empty() { Ok(()) } else { Err(anyhow!(problems.join("; "))) }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(problems.join("; ")))
+    }
 }
 
 async fn site_posts(data: &Ctx, site: &str, path: &str) -> Result<Vec<site::FeedPost>> {
     let id = ContractInstanceId::from_str(site).map_err(|e| anyhow!("site id {site}: {e}"))?;
-    let state = data.node.get(id).await?.with_context(|| format!("site {site} is not on the network"))?;
+    let state = data
+        .node
+        .get(id)
+        .await?
+        .with_context(|| format!("site {site} is not on the network"))?;
     let mut posts = site::parse_feed(&site::file_in_website(&state, path)?)?;
     // Relative links point into the site: make them links a reader's own node can open.
     let base = url::Url::parse(&format!("http://127.0.0.1:7509/v1/contract/web/{site}/"))?;
     for p in &mut posts {
-        p.url = p.url.take().and_then(|u| base.join(&u).ok()).map(String::from);
+        p.url = p
+            .url
+            .take()
+            .and_then(|u| base.join(&u).ok())
+            .map(String::from);
     }
     Ok(posts)
 }
@@ -161,7 +180,11 @@ async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<()> {
     let kind = match &existing {
         None => "Create",
         Some(old) if old.deleted => return Ok(()),
-        Some(old) if old.content == post.content && old.in_reply_to == post.in_reply_to && old.url == post.url => {
+        Some(old)
+            if old.content == post.content
+                && old.in_reply_to == post.in_reply_to
+                && old.url == post.url =>
+        {
             return Ok(());
         }
         Some(_) => "Update",
@@ -175,7 +198,10 @@ async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<()> {
 /// `user@host`, `@user@host` or an actor URL.
 async fn resolve(data: &Ctx, target: &str) -> Result<DbActor> {
     if target.starts_with("https://") || target.starts_with("http://") {
-        return ObjectId::<DbActor>::parse(target)?.dereference(data).await.map_err(|e| e.0);
+        return ObjectId::<DbActor>::parse(target)?
+            .dereference(data)
+            .await
+            .map_err(|e| e.0);
     }
     webfinger_resolve_actor::<Arc<App>, DbActor>(target.trim_start_matches('@'), data)
         .await
@@ -186,9 +212,13 @@ async fn follow(data: &Ctx, from: &DbActor, target: &str, undo: bool) -> Result<
     let target = resolve(data, target).await?;
     ap::send_follow(data, from, &target, undo).await?;
     if undo {
-        data.db.remove_following(&from.username, target.id.as_str()).await
+        data.db
+            .remove_following(&from.username, target.id.as_str())
+            .await
     } else {
-        data.db.add_following(&from.username, target.id.as_str()).await
+        data.db
+            .add_following(&from.username, target.id.as_str())
+            .await
     }
 }
 
@@ -210,14 +240,22 @@ async fn publish_dirty(app: &App) -> Result<()> {
     for (name, last_version, change) in app.db.dirty_inboxes().await? {
         let mut log = Log::<Inbound>::default();
         for (id, at, entry) in app.db.inbox_entries(&name).await? {
-            log.entries.push(fedlink_core::Entry { id, at: at as u64, item: serde_json::from_str(&entry)? });
+            log.entries.push(fedlink_core::Entry {
+                id,
+                at: at as u64,
+                item: serde_json::from_str(&entry)?,
+            });
         }
         // Milliseconds, so a bridge whose database was reset still writes newer versions.
         let version = (Utc::now().timestamp_millis()).max(last_version + 1);
         let shard = inbox_name(&name);
         let state = fedlink_core::write(&log, &app.inbox_key, &shard, version as u64)?;
         app.node
-            .put(fedlink_core::CONTRACT_WASM, params(&app.inbox_key.verifying_key(), &shard), state)
+            .put(
+                fedlink_core::CONTRACT_WASM,
+                params(&app.inbox_key.verifying_key(), &shard),
+                state,
+            )
             .await?;
         app.db.inbox_written(&name, version, change).await?;
         info!(source = %name, entries = log.entries.len(), "inbox published");

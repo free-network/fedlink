@@ -81,7 +81,10 @@ mod tests {
 
     #[test]
     fn validation() {
-        let mut c = SourceConfig { name: "blog".into(), ..Default::default() };
+        let mut c = SourceConfig {
+            name: "blog".into(),
+            ..Default::default()
+        };
         assert!(c.problem().is_some(), "needs a site or owner key");
         c.site = Some(bs58::encode([1u8; 32]).into_string());
         assert!(c.problem().is_some(), "site needs a feed path");
