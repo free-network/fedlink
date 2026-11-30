@@ -50,8 +50,8 @@
           cargoBuildFlags = [ "-p" pname ];
           cargoTestFlags = [ "-p" pname ];
           nativeBuildInputs = [ pkgs.pkg-config ];
-          # lzma-sys (website archives) links liblzma; SQLite is bundled by sqlx.
-          buildInputs = [ pkgs.xz ];
+          # lzma-sys (website archives) and libsqlite3-sys link these via pkg-config.
+          buildInputs = [ pkgs.xz pkgs.sqlite ];
         };
 
         # A browser crate: wasm32 build + wasm-bindgen, plus its static files.
