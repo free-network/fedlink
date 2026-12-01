@@ -25,3 +25,6 @@ Rules:
   node cannot load that delegate.
 - Test against a throwaway node rather than the real network:
   `freenet local --ws-api-port 7611 --config-dir … --data-dir …`.
+- Federation changes: run the Mastodon VM test (`nix/federation-test.nix`,
+  `checks.<system>.federation`). It needs KVM and builds freenet-core from
+  source.

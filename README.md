@@ -66,6 +66,28 @@ Add sources in the admin UI (`http://127.0.0.1:8081`; use an SSH tunnel when
 the bridge runs remotely). Each source is one account and needs a website plus
 feed path, an owner key, or both.
 
+On NixOS, import `fedlink.nixosModules.default`:
+
+```nix
+services.fedlink-bridge = {
+  enable = true;
+  settings.domain = "bridge.example.org";   # any fedlink.toml key
+};
+```
+
+It runs the bridge only: add a Freenet node and a TLS reverse proxy to
+`127.0.0.1:8080`. The bridge trusts the system CA store as well as the
+bundled roots.
+
+## Testing
+
+`cargo test --workspace` covers the logic. `nix build .#checks.x86_64-linux.federation -L`
+is a NixOS VM test against a real Mastodon: a bridge VM runs a Freenet node
+and the bridge, and a Mastodon user finds and follows the bridged account. It
+then checks that posts arrive, that replies, likes and the user's own posts
+reach the Freenet inbox, that the bridge can follow back, and that deletes and
+unfollows work.
+
 ## Owner CLI
 
 ```sh

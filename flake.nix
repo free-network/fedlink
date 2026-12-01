@@ -8,9 +8,26 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     flake-utils.url = "github:numtide/flake-utils";
+    # The Rust Freenet node, for the federation VM test.
+    freenet-core = {
+      url = "github:freenet/freenet-core/v0.2.170";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-utils.follows = "flake-utils";
+    };
   };
 
-  outputs = { self, nixpkgs, rust-overlay, flake-utils, ... }:
+  outputs = { self, nixpkgs, rust-overlay, flake-utils, freenet-core, ... }:
+    {
+      # services.fedlink-bridge, defaulting to this flake's packages.
+      nixosModules.default = { lib, pkgs, ... }: {
+        imports = [ ./nix/module.nix ];
+        services.fedlink-bridge = {
+          package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.fedlink-bridge;
+          settings.admin_ui =
+            lib.mkDefault "${self.packages.${pkgs.stdenv.hostPlatform.system}.fedlink-admin}";
+        };
+      };
+    } //
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs {
@@ -52,6 +69,7 @@
           nativeBuildInputs = [ pkgs.pkg-config ];
           # lzma-sys (website archives) and libsqlite3-sys link these via pkg-config.
           buildInputs = [ pkgs.xz pkgs.sqlite ];
+          meta.mainProgram = pname;
         };
 
         # A browser crate: wasm32 build + wasm-bindgen, plus its static files.
@@ -101,6 +119,20 @@
         packages = {
           default = fedlink-bridge;
           inherit fedlink-bridge fedlink-cli fedlink-admin fedlink-site;
+        };
+
+        checks = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          federation = import ./nix/federation-test.nix {
+            inherit pkgs fedlink-cli;
+            # Current nixpkgs make -sys crates link system libraries, which
+            # freenet-core's package.nix does not provide (fails on its own lock too).
+            freenet = freenet-core.packages.${system}.freenet.overrideAttrs (o: {
+              nativeBuildInputs = (o.nativeBuildInputs or [ ]) ++ [ pkgs.pkg-config ];
+              buildInputs = (o.buildInputs or [ ])
+                ++ [ pkgs.zstd pkgs.rust-jemalloc-sys-unprefixed ];
+            });
+            fedlinkModule = self.nixosModules.default;
+          };
         };
 
         devShells.default = pkgs.mkShell {
