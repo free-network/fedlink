@@ -10,6 +10,9 @@ edition.workspace = true
 fedlink-core = { workspace = true, features = ["node"] }
 freenet-stdlib.workspace = true
 activitypub_federation = { version = "0.6.6", default-features = false, features = ["axum"] }
+# Only adds a feature to activitypub_federation's client: trust the system's
+# CA store (e.g. NixOS security.pki) next to the bundled webpki roots.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 # The axum activitypub_federation 0.6 is built against.
 axum = { version = "0.7", features = ["json", "query", "tokio", "http1"] }
 tower-http = { version = "0.6", features = ["fs"] }
