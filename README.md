@@ -7,7 +7,7 @@ Freenet contract that the site can show.
 ```
  Freenet                                         clearnet
  website (feed.xml) ─────────┐                ┌──────────────────────┐
- owner outbox shard ─────────┼── polled ────▶ │ fedlink-bridge       │ ── ActivityPub ──▶ fediverse
+ owner outbox shard ─────────┼─ subscribed ─▶ │ fedlink-bridge       │ ── ActivityPub ──▶ fediverse
    (posts, follows, deletes) │                │  admin UI (loopback) │ ◀── inbox ──────
  inbox shard per account ◀───┴── written ──── │  SQLite / Postgres   │
    (signed by the bridge)                     └──────────────────────┘
@@ -59,7 +59,7 @@ admin_bind = "127.0.0.1:8081"     # loopback only: the admin API has no authenti
 admin_ui = "/path/to/fedlink-admin"   # output of `nix build .#fedlink-admin`
 database = "sqlite://fedlink.sqlite?mode=rwc"   # or postgres://user@host/db
 node = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native"
-poll_secs = 60
+poll_secs = 300                   # fallback; changes arrive by subscription
 ```
 
 Add sources in the admin UI (`http://127.0.0.1:8081`; use an SSH tunnel when
@@ -91,7 +91,10 @@ fedlink inbox --bridge BRIDGE_KEY --account blog
 - **Feed links** are rewritten to `http://127.0.0.1:7509/v1/contract/web/…`,
   which opens for readers who run a node.
 - **Limits:** a shard holds at most 4 MiB, and the outbox and inbox are single
-  shards for now. Sources are polled every `poll_secs`.
+  shards for now.
+- **Sync** starts when the node reports a change of a site or outbox. Every
+  `poll_secs` the bridge also reads all sources, in case a notification was
+  missed or the node refused a subscription (an outbox nobody wrote yet).
 
 ## Licenses
 

@@ -122,6 +122,7 @@ async fn create(
     app.db
         .create_source(&config, &keys.private_key, &keys.public_key)
         .await?;
+    app.sources_changed.notify_one();
     app.sync_now.notify_one();
     Ok(StatusCode::CREATED)
 }
@@ -141,6 +142,7 @@ async fn update(
     if !app.db.update_source(&config).await? {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("no source {name}")));
     }
+    app.sources_changed.notify_one();
     app.sync_now.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -148,6 +150,7 @@ async fn update(
 /// ponytail: followers are not told (no Delete of the actor); they see it vanish.
 async fn remove(State(app): AppState, Path(name): Path<String>) -> Result<StatusCode, ApiError> {
     if app.db.delete_source(&name).await? {
+        app.sources_changed.notify_one();
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError(StatusCode::NOT_FOUND, format!("no source {name}")))

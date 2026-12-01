@@ -69,7 +69,7 @@ fn default_node() -> String {
     DEFAULT_URL.into()
 }
 fn default_poll() -> u64 {
-    60
+    300
 }
 
 /// Shared by every request handler and the background tasks.
@@ -81,6 +81,8 @@ pub struct App {
     pub inbox_key: SigningKey,
     /// Wakes the sync loop early.
     pub sync_now: Notify,
+    /// Makes the watcher resubscribe.
+    pub sources_changed: Notify,
     /// Wakes the inbox publisher.
     pub inbox_changed: Notify,
 }
@@ -112,6 +114,7 @@ async fn main() -> Result<()> {
         domain: config.domain.clone(),
         inbox_key,
         sync_now: Notify::new(),
+        sources_changed: Notify::new(),
         inbox_changed: Notify::new(),
     });
 
@@ -122,10 +125,9 @@ async fn main() -> Result<()> {
         .build()
         .await?;
 
-    tokio::spawn(sync::run(
-        federation.to_request_data(),
-        Duration::from_secs(config.poll_secs),
-    ));
+    let poll = Duration::from_secs(config.poll_secs);
+    tokio::spawn(sync::run(federation.to_request_data(), poll));
+    tokio::spawn(sync::watch(app.clone(), poll));
     tokio::spawn(sync::publish_inboxes(app.clone()));
 
     let public = ap::router().layer(FederationMiddleware::new(federation.clone()));

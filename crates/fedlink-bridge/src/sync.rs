@@ -1,8 +1,10 @@
 //! The background work: reading sources from Freenet and publishing inboxes to it.
 //!
-//! ponytail: sources are polled (every `poll_secs`, or when the admin asks);
-//! subscribe to the contracts when lower latency is worth one long-lived
-//! connection per source.
+//! Sources are synced when the node reports a change of a site or outbox
+//! ([`watch`]), when the admin asks, and every `poll_secs` as a fallback.
+//!
+//! ponytail: any change syncs every source; sync just the changed one if
+//! there are many sources.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -14,7 +16,7 @@ use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use fedlink_core::{Command, Inbound, Log, OUTBOX, inbox_name, params, parse_key};
 use freenet_stdlib::prelude::ContractInstanceId;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::ap::{self, DbActor};
 use crate::{App, Ctx, db, site};
@@ -45,6 +47,91 @@ pub async fn run(data: Ctx, every: Duration) {
             _ = data.sync_now.notified() => {}
         }
     }
+}
+
+const RECONNECT: Duration = Duration::from_secs(10);
+
+/// Subscribes to every enabled source's site and outbox and wakes the sync
+/// loop when one changes. Contracts the node refuses (an outbox nobody wrote
+/// yet) are left to polling and retried every `retry`.
+///
+/// ponytail: a node that is down is retried every `RECONNECT`, without backoff.
+pub async fn watch(app: Arc<App>, retry: Duration) {
+    loop {
+        let ids = match watched(&app).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                warn!("listing sources to watch: {e:#}");
+                tokio::time::sleep(retry).await;
+                continue;
+            }
+        };
+        if ids.is_empty() {
+            app.sources_changed.notified().await;
+            continue;
+        }
+        let (mut sub, refused) = match app.node.subscribe(&ids).await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("subscribing: {e}; retrying in {RECONNECT:?}");
+                tokio::select! {
+                    _ = tokio::time::sleep(RECONNECT) => {}
+                    _ = app.sources_changed.notified() => {}
+                }
+                continue;
+            }
+        };
+        for (id, why) in &refused {
+            warn!(%id, "not subscribed ({why}); polled instead");
+        }
+        info!(contracts = ids.len() - refused.len(), "subscribed");
+        // Catch up on what changed while not subscribed.
+        app.sync_now.notify_one();
+        let resubscribe = async {
+            if refused.is_empty() {
+                std::future::pending().await
+            } else {
+                tokio::time::sleep(retry).await
+            }
+        };
+        tokio::pin!(resubscribe);
+        loop {
+            tokio::select! {
+                changed = sub.changed() => match changed {
+                    Ok(id) => {
+                        debug!(%id, "changed");
+                        app.sync_now.notify_one();
+                    }
+                    Err(e) => {
+                        warn!("{e}; resubscribing");
+                        tokio::time::sleep(RECONNECT).await;
+                        break;
+                    }
+                },
+                _ = app.sources_changed.notified() => break,
+                _ = &mut resubscribe => break,
+            }
+        }
+    }
+}
+
+/// Sites and outboxes of the enabled sources.
+async fn watched(app: &App) -> Result<Vec<ContractInstanceId>> {
+    let mut ids = Vec::new();
+    for s in app.db.sources().await? {
+        if !s.config.enabled {
+            continue;
+        }
+        if let Some(site) = &s.config.site {
+            ids.push(
+                ContractInstanceId::from_str(site).map_err(|e| anyhow!("site id {site}: {e}"))?,
+            );
+        }
+        if let Some(owner) = &s.config.owner_key {
+            ids.push(*fedlink_core::contract_key(&parse_key(owner)?, OUTBOX).id());
+        }
+    }
+    Ok(ids)
 }
 
 /// A post a source wants published.

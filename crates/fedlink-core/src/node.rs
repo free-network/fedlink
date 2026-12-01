@@ -50,6 +50,66 @@ impl Node {
         }
     }
 
+    async fn connect(&self) -> Result<WebApi, NodeError> {
+        let (ws, _) = tokio::time::timeout(self.timeout, connect_async(self.url.as_str()))
+            .await
+            .map_err(|_| NodeError::Connect(self.url.clone(), "connect timed out".into()))?
+            .map_err(|e| NodeError::Connect(self.url.clone(), e.to_string()))?;
+        Ok(WebApi::start(ws))
+    }
+
+    /// Subscribe to `ids` on a connection of its own. Contracts the node
+    /// refuses (e.g. not on the network yet) are left out and returned with
+    /// the reason.
+    pub async fn subscribe(
+        &self,
+        ids: &[ContractInstanceId],
+    ) -> Result<(Subscription, Vec<(ContractInstanceId, String)>), NodeError> {
+        let mut api = self.connect().await?;
+        let mut refused = Vec::new();
+        for &id in ids {
+            api.send(ClientRequest::ContractOp(ContractRequest::Subscribe {
+                key: id,
+                summary: None,
+            }))
+            .await
+            .map_err(|e| NodeError::Request(format!("sending SUBSCRIBE {id}: {e}")))?;
+            loop {
+                let answer = tokio::time::timeout(self.timeout, api.recv())
+                    .await
+                    .map_err(|_| NodeError::Request(format!("SUBSCRIBE {id} timed out")))?;
+                match answer {
+                    Ok(HostResponse::ContractResponse(ContractResponse::SubscribeResponse {
+                        key,
+                        subscribed,
+                    })) if *key.id() == id => {
+                        if !subscribed {
+                            refused.push((id, "the node did not subscribe".into()));
+                        }
+                        break;
+                    }
+                    Ok(HostResponse::ContractResponse(ContractResponse::NotFound {
+                        instance_id,
+                    })) if instance_id == id => {
+                        refused.push((id, "not found".into()));
+                        break;
+                    }
+                    // Changes of contracts subscribed just before; the caller
+                    // reads everything once subscribed anyway.
+                    Ok(_) => {}
+                    Err(e) if lost(&e) => {
+                        return Err(NodeError::Request(format!("SUBSCRIBE {id}: {e}")));
+                    }
+                    Err(e) => {
+                        refused.push((id, e.to_string()));
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((Subscription { api }, refused))
+    }
+
     /// Outer error: the exchange failed. Inner error: the node answered with an error.
     async fn request(
         &self,
@@ -58,11 +118,7 @@ impl Node {
     ) -> Result<Result<HostResponse, ClientError>, NodeError> {
         let mut slot = self.api.lock().await;
         if slot.is_none() {
-            let (ws, _) = tokio::time::timeout(self.timeout, connect_async(self.url.as_str()))
-                .await
-                .map_err(|_| NodeError::Connect(self.url.clone(), "connect timed out".into()))?
-                .map_err(|e| NodeError::Connect(self.url.clone(), e.to_string()))?;
-            *slot = Some(WebApi::start(ws));
+            *slot = Some(self.connect().await?);
         }
         let api = slot.as_mut().expect("connected above");
         let result = async {
@@ -73,16 +129,7 @@ impl Node {
                 .await
                 .map_err(|_| format!("{what} timed out after {:?}", self.timeout))?;
             match answer {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::ChannelClosed
-                            | ErrorKind::Disconnect
-                            | ErrorKind::TransportProtocolDisconnect
-                    ) =>
-                {
-                    Err(format!("{what}: connection lost: {e}"))
-                }
+                Err(e) if lost(&e) => Err(format!("{what}: connection lost: {e}")),
                 answer => Ok(answer),
             }
         }
@@ -208,6 +255,35 @@ impl Node {
         )
         .await?;
         Ok(new)
+    }
+}
+
+fn lost(e: &ClientError) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::ChannelClosed | ErrorKind::Disconnect | ErrorKind::TransportProtocolDisconnect
+    )
+}
+
+/// Change notifications from [`Node::subscribe`].
+pub struct Subscription {
+    api: WebApi,
+}
+
+impl Subscription {
+    /// Waits for a subscribed contract to change. Not cancellation-safe: drop the subscription once a call was
+    /// cancelled.
+    pub async fn changed(&mut self) -> Result<ContractInstanceId, NodeError> {
+        loop {
+            match self.api.recv().await {
+                Ok(HostResponse::ContractResponse(ContractResponse::UpdateNotification {
+                    key,
+                    ..
+                })) => return Ok(*key.id()),
+                Ok(_) => {}
+                Err(e) => return Err(NodeError::Request(format!("subscription: {e}"))),
+            }
+        }
     }
 }
 
