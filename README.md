@@ -100,3 +100,5 @@ fedlink inbox --bridge BRIDGE_KEY --account blog
 
 `fedlink-bridge` is AGPL-3.0-only, because it builds on `activitypub_federation`.
 Everything else (core, CLI, site, delegate, admin UI) is MIT OR Apache-2.0.
+See [LICENSE-AGPL](LICENSE-AGPL), [LICENSE-MIT](LICENSE-MIT) and
+[LICENSE-APACHE](LICENSE-APACHE).
