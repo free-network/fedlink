@@ -1,18 +1,24 @@
 [package]
-name = "fedlink-site"
+name = "freenet-fedlink-site"
 description = "fedlink for Freenet sites: show fediverse replies (inbox), publish posts through the owner's outbox"
 license = "MIT OR Apache-2.0"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["freenet", "activitypub", "fediverse", "wasm"]
 
 [lib]
+name = "fedlink_site"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["widget"]
+default = ["widget", "js"]
 # The drop-in widget: mounts on `.fedlink` / `.fedlink-compose` elements when
 # the module loads. Rust apps (e.g. Dioxus) using the API turn it off.
 widget = []
+# The JavaScript/TypeScript API (`FedlinkSite`), for the npm package.
+js = []
 
 [dependencies]
 fedlink-core = { workspace = true, features = ["publisher"] }

@@ -73,14 +73,16 @@
         };
 
         # A browser crate: wasm32 build + wasm-bindgen, plus its static files.
-        web = { pname, extraPackages ? [ ], extraFiles ? "" }: rustPlatform.buildRustPackage {
+        # `package` is the cargo package when it differs from pname (the lib name).
+        web = { pname, package ? pname, typescript ? false, extraPackages ? [ ], extraFiles ? "" }:
+          rustPlatform.buildRustPackage {
           inherit pname version src cargoLock;
           nativeBuildInputs = [ wasm-bindgen-cli pkgs.binaryen ];
           buildPhase = ''
             runHook preBuild
             # One cargo run per crate: unified features would drag the page's
             # wasm-bindgen into a delegate, which the node cannot load.
-            for p in ${pname} ${toString extraPackages}; do
+            for p in ${package} ${toString extraPackages}; do
               cargo build --release --frozen --target wasm32-unknown-unknown -p $p
             done
             runHook postBuild
@@ -93,7 +95,7 @@
             # A bin keeps its dashes, a cdylib gets underscores; deps/ holds neither.
             wasm=$(find target -path '*wasm32-unknown-unknown/release/*' -not -path '*/deps/*' \
               \( -name "$name.wasm" -o -name "${pname}.wasm" \) | head -n1)
-            wasm-bindgen --target web --no-typescript --out-name "$name" --out-dir $out "$wasm"
+            wasm-bindgen --target web ${pkgs.lib.optionalString (!typescript) "--no-typescript"} --out-name "$name" --out-dir $out "$wasm"
             wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int \
               -o $out/''${name}_bg.wasm $out/''${name}_bg.wasm
             ${extraFiles}
@@ -109,10 +111,29 @@
         };
         # The widget module plus the owner-key delegate it registers (level 2).
         # Copy the output into the site as `fedlink/`.
+        # Also the npm package: `cd result && npm publish`.
         fedlink-site = web {
           pname = "fedlink-site";
+          package = "freenet-fedlink-site";
+          typescript = true;
           extraPackages = [ "fedlink-delegate" ];
-          extraFiles = "cp target/wasm32-unknown-unknown/release/fedlink_delegate.wasm $out/";
+          extraFiles = ''
+            cp target/wasm32-unknown-unknown/release/fedlink_delegate.wasm \
+              crates/fedlink-site/README.md LICENSE-MIT LICENSE-APACHE $out/
+            cp ${pkgs.writeText "package.json" (builtins.toJSON {
+              name = "freenet-fedlink-site";
+              inherit version;
+              description = "fedlink for Freenet sites: fediverse replies on the page, posting through the owner's outbox";
+              license = "MIT OR Apache-2.0";
+              repository = { type = "git"; url = "git+https://github.com/free-network/fedlink.git"; };
+              keywords = [ "freenet" "activitypub" "fediverse" "wasm" ];
+              type = "module";
+              main = "fedlink_site.js";
+              types = "fedlink_site.d.ts";
+              files = [ "fedlink_site.js" "fedlink_site.d.ts" "fedlink_site_bg.wasm"
+                        "fedlink_site_bg.wasm.d.ts" "fedlink_delegate.wasm" ];
+            })} $out/package.json
+          '';
         };
       in
       {

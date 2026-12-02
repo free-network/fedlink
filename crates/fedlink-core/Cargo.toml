@@ -1,9 +1,13 @@
 [package]
-name = "fedlink-core"
+name = "freenet-fedlink-core"
 description = "Shared types for fedlink: the owner's outbox and the bridge's inbox, stored as signed shards"
 license = "MIT OR Apache-2.0"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
+
+[lib]
+name = "fedlink_core"
 
 [dependencies]
 signed-shard-contract.workspace = true

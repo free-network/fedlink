@@ -8,6 +8,9 @@
 //! With the `widget` feature (default), loading the module also mounts the
 //! drop-in widgets: `<div class="fedlink" data-bridge=… data-account=…
 //! [data-post=…]>` shows replies, `<div class="fedlink-compose">` a post form.
+//!
+//! With the `js` feature (default), the module also exports `FedlinkSite`, the
+//! same API for JavaScript/TypeScript (published to npm as `freenet-fedlink-site`).
 
 use fedlink_core::{Entry, Inbound, Log};
 
@@ -43,6 +46,8 @@ mod site;
 pub use site::Site;
 #[cfg(all(target_arch = "wasm32", feature = "widget"))]
 mod widget;
+#[cfg(all(target_arch = "wasm32", feature = "js"))]
+mod js;
 
 #[cfg(test)]
 mod tests {

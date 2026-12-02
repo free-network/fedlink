@@ -1758,7 +1758,7 @@ name = "fedlink-admin"
 version = "0.1.0"
 dependencies = [
  "dioxus",
- "fedlink-core",
+ "freenet-fedlink-core",
  "gloo-net",
  "js-sys",
  "serde",
@@ -1779,8 +1779,8 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "enum_delegate",
- "fedlink-core",
  "feed-rs",
+ "freenet-fedlink-core",
  "freenet-stdlib",
  "hex",
  "reqwest",
@@ -1804,26 +1804,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "fedlink-core",
+ "freenet-fedlink-core",
  "serde_json",
  "tokio",
-]
-
-[[package]]
-name = "fedlink-core"
-version = "0.1.0"
-dependencies = [
- "bs58",
- "ed25519-dalek",
- "freenet-stdlib",
- "getrandom 0.3.4",
- "hex",
- "serde",
- "serde_json",
- "signed-shard-contract",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
 ]
 
 [[package]]
@@ -1831,25 +1814,10 @@ name = "fedlink-delegate"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
- "fedlink-core",
+ "freenet-fedlink-core",
  "freenet-stdlib",
  "hex",
  "serde_json",
-]
-
-[[package]]
-name = "fedlink-site"
-version = "0.1.0"
-dependencies = [
- "fedlink-core",
- "freenet-stdlib",
- "futures",
- "hex",
- "js-sys",
- "serde_json",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
 ]
 
 [[package]]
@@ -1937,6 +1905,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "freenet-fedlink-core"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+ "ed25519-dalek",
+ "freenet-stdlib",
+ "getrandom 0.3.4",
+ "hex",
+ "serde",
+ "serde_json",
+ "signed-shard-contract",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "freenet-fedlink-site"
+version = "0.1.0"
+dependencies = [
+ "freenet-fedlink-core",
+ "freenet-stdlib",
+ "futures",
+ "hex",
+ "js-sys",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

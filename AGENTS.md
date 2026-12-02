@@ -7,9 +7,15 @@ Design and usage are in README.md. Crates:
 - `fedlink-bridge` (AGPL): `ap.rs` fediverse side, `sync.rs` polling and
   inbox publishing, `db.rs` storage, `admin.rs` admin API, `site.rs` website feeds.
 - `fedlink-cli` (`fedlink`), `fedlink-admin` (Dioxus), `fedlink-site` (browser
-  widget and API), `fedlink-delegate` (owner key on the node).
+  widget, Rust API, and the `FedlinkSite` TS API in `js.rs`), `fedlink-delegate` (owner key on the node).
 
 Rules:
+
+- `fedlink-core` and `fedlink-site` are published as `freenet-fedlink-core` and
+  `freenet-fedlink-site` (crates.io; the site also on npm from
+  `nix build .#fedlink-site`). Their lib names stay `fedlink_core` /
+  `fedlink_site`. Keep `js.rs`'s TypeScript types in step with `Inbound` and
+  `Command`.
 
 - **Schema changes go through migrations:** add a file under
   `crates/fedlink-bridge/migrations/` and never edit one that has been released.

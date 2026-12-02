@@ -40,9 +40,12 @@ an owner key plus a bridge key is all the configuration either side needs.
    shows this snippet for each source.
 3. **Publish from the site.** Add `<div class="fedlink-compose"></div>`. On the
    owner's node, `fedlink-delegate` keeps the owner key (imported once, stored
-   per website) and signs outbox updates. Rust/Dioxus sites can depend on
-   `fedlink-site` with `default-features = false` and use `fedlink_site::Site`
-   directly.
+   per website) and signs outbox updates.
+
+Sites with their own UI use the `freenet-fedlink-site` API instead of the
+widgets: `FedlinkSite` from TypeScript/JavaScript (npm, typed), or
+`fedlink_site::Site` from Rust (crates.io, `default-features = false`). See
+[its README](crates/fedlink-site/README.md).
 
 ## Running the bridge
 

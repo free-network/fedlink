@@ -5,9 +5,10 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+repository = "https://github.com/free-network/fedlink"
 
 [workspace.dependencies]
-fedlink-core = { path = "crates/fedlink-core" }
+fedlink-core = { path = "crates/fedlink-core", version = "0.1.0", package = "freenet-fedlink-core" }
 signed-shard-contract = { git = "https://github.com/free-network/freenet-shared", default-features = false }
 freenet-stdlib = "0.12.2"
 ed25519-dalek = { version = "2.1", default-features = false, features = ["std"] }
