@@ -2209,6 +2209,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek 2.2.0",
  "freenet-fedlink-core",
+ "freenet-migrate",
  "freenet-stdlib 0.12.2",
  "hex",
  "serde_json",

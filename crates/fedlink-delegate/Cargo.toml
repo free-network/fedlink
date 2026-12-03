@@ -14,6 +14,8 @@ freenet-stdlib = { workspace = true, features = ["contract"] }
 ed25519-dalek.workspace = true
 serde_json.workspace = true
 hex.workspace = true
+# Carrying sites' secrets over to the next build (export/import, markers).
+freenet-migrate = { version = "0.8", default-features = false, features = ["delegate"] }
 
 [features]
 default = ["freenet-main-delegate"]

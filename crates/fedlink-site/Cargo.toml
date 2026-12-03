@@ -34,5 +34,5 @@ js-sys = "0.3"
 futures = "0.3"
 web-sys = { version = "0.3", features = [
   "Crypto", "Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlInputElement",
-  "HtmlTextAreaElement", "Location", "MessageEvent", "NodeList", "Text", "Response", "WebSocket", "Window",
+  "HtmlTextAreaElement", "Location", "console", "MessageEvent", "NodeList", "Text", "Response", "WebSocket", "Window",
 ] }

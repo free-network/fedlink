@@ -109,26 +109,25 @@
           pname = "fedlink-admin";
           extraFiles = "cp crates/fedlink-admin/release.html $out/index.html";
         };
-        # The widget module plus the owner-key delegate it registers (level 2).
-        # Copy the output into the site as `fedlink/`.
+        # The delegate both ship is the committed build: its hash is where
+        # owner keys and portal sign-ins are stored (scripts/build-delegate-wasm.sh).
         # The portal page the bridge publishes on Freenet (`portal` in its
         # config), with the delegate that keeps its Viso sign-in.
         fedlink-portal = web {
           pname = "fedlink-portal";
-          extraPackages = [ "fedlink-delegate" ];
           extraFiles = ''
-            cp crates/fedlink-portal/index.html $out/
-            cp target/wasm32-unknown-unknown/release/fedlink_delegate.wasm $out/
+            cp crates/fedlink-portal/index.html crates/fedlink-delegate/fedlink_delegate.wasm $out/
           '';
         };
-        # Also the npm package: `cd result && npm publish`.
+        # The widget module plus the owner-key delegate it registers (level 2).
+        # Copy the output into the site as `fedlink/`. Also the npm package:
+        # `cd result && npm publish`.
         fedlink-site = web {
           pname = "fedlink-site";
           package = "freenet-fedlink-site";
           typescript = true;
-          extraPackages = [ "fedlink-delegate" ];
           extraFiles = ''
-            cp target/wasm32-unknown-unknown/release/fedlink_delegate.wasm \
+            cp crates/fedlink-delegate/fedlink_delegate.wasm \
               crates/fedlink-site/README.md LICENSE-MIT LICENSE-APACHE $out/
             cp ${pkgs.writeText "package.json" (builtins.toJSON {
               name = "freenet-fedlink-site";

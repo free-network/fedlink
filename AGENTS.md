@@ -34,6 +34,15 @@ Rules:
   bridge then publishes it under a higher pointer version. `pointer-v1.wasm`
   (freenet-migrate) and `web-container-contract.wasm` (the portal's address)
   in `fedlink-bridge` must never change.
+- `crates/fedlink-delegate/fedlink_delegate.wasm` is committed too: its hash
+  is the delegate's address, where every site's owner key and every portal
+  sign-in is stored. Changes to `fedlink-core` change a fresh build, so the
+  portal and the site package ship the committed file. Rebuild it only with
+  `scripts/build-delegate-wasm.sh`, which records the replaced build in
+  `fedlink-core/delegate-lineage.txt`; pages then carry each site's secrets
+  over (`Site::migrate`: Export from the old build, Import into the new,
+  freenet-migrate markers). Keep `Export`, `Import` and `Migrated` working in
+  every build, and the per-site key layout (`fedlink/site/<id>/`).
 - Users may only link extractor kinds in `extract::is_user_allowed`; add a
   kind there only if it has a single author.
 - `SHARD_CODE_HASH` in core pins freenet-shared's committed shard wasm. A test

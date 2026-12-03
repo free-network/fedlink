@@ -101,6 +101,13 @@ impl Site {
         match answer {
             Ok(HostResponse::DelegateResponse { key: k, .. }) if k == key => {
                 *self.delegate.borrow_mut() = Some(key);
+                // An older build may hold this site's key or sign-in. Never
+                // fatal: the page works with what this build has.
+                if let Err(e) = self.migrate().await {
+                    web_sys::console::warn_1(
+                        &format!("fedlink: migrating the delegate: {e}").into(),
+                    );
+                }
                 Ok(())
             }
             other => Err(unexpected("registering the delegate", other)),
@@ -114,6 +121,53 @@ impl Site {
             .borrow()
             .clone()
             .ok_or("the fedlink delegate is not loaded")?;
+        self.ask_at(key, request).await
+    }
+
+    /// Carries this site's secrets over from older delegate builds still
+    /// registered on the node (`fedlink_core::delegate::LINEAGE`), newest
+    /// first, stopping at the first that brings any. Returns how many came over.
+    async fn migrate(&self) -> Result<usize, String> {
+        use fedlink_core::delegate::predecessors;
+        for p in predecessors() {
+            let old = DelegateKey::from_params(p.code_hash, &Parameters::from(Vec::<u8>::new()))
+                .map_err(|e| format!("lineage: {e}"))?;
+            let predecessor = p.code_hash.to_owned();
+            if !p.exports {
+                // An early build: only the value a site stored comes over.
+                if let Ok(Response::Value { value: Some(_) }) = self.ask(&Request::Load).await {
+                    return Ok(0);
+                }
+                if let Ok(Response::Value { value: Some(v) }) =
+                    self.ask_at(old, &Request::Load).await
+                {
+                    self.ask(&Request::Store { value: Some(v) }).await?;
+                    return Ok(1);
+                }
+                continue;
+            }
+            if let Ok(Response::Migration { done: true, .. }) = self
+                .ask(&Request::Migrated {
+                    predecessor: predecessor.clone(),
+                })
+                .await
+            {
+                return Ok(0);
+            }
+            // Not registered on this node, or not answering: nothing to carry.
+            let Ok(Response::Exported { data }) = self.ask_at(old, &Request::Export).await else {
+                continue;
+            };
+            match self.ask(&Request::Import { predecessor, data }).await? {
+                Response::Migration { imported, .. } if imported > 0 => return Ok(imported),
+                Response::Migration { .. } => continue,
+                other => return Err(format!("importing: unexpected answer {other:?}")),
+            }
+        }
+        Ok(0)
+    }
+
+    async fn ask_at(&self, key: DelegateKey, request: &Request) -> Result<Response, String> {
         let payload = serde_json::to_vec(request).map_err(|e| e.to_string())?;
         let answer = self
             .node
