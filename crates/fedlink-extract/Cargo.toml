@@ -1,0 +1,20 @@
+[package]
+name = "fedlink-extract"
+description = "Reading Freenet sources for fedlink: website feeds and clover-extract contracts, in the bridge and in the portal"
+# clover-extract is AGPL-3.0-or-later.
+license = "AGPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+fedlink-core = { workspace = true, features = ["publisher"] }
+clover-extract = { git = "https://github.com/free-network/clover-search", rev = "9f6c966bba9b4f222ac9122714e4b3e9e674c086" }
+feed-rs = "2"
+anyhow.workspace = true
+
+[dev-dependencies]
+tar = "0.4"
+xz2 = "0.1"
+ed25519-dalek.workspace = true

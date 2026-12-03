@@ -2169,8 +2169,8 @@ dependencies = [
  "clover-extract",
  "ed25519-dalek 2.2.0",
  "enum_delegate",
+ "fedlink-extract",
  "fedlink-meta-contract",
- "feed-rs",
  "freenet-fedlink-core",
  "freenet-migrate",
  "freenet-stdlib 0.12.2",
@@ -2213,6 +2213,19 @@ dependencies = [
  "freenet-stdlib 0.12.2",
  "hex",
  "serde_json",
+]
+
+[[package]]
+name = "fedlink-extract"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clover-extract",
+ "ed25519-dalek 2.2.0",
+ "feed-rs",
+ "freenet-fedlink-core",
+ "tar",
+ "xz2",
 ]
 
 [[package]]

@@ -27,40 +27,11 @@ use crate::ap::{self, DbActor};
 use crate::sync::{Wanted, publish, retract};
 use crate::{App, Ctx, db};
 
-/// Kinds with many users, bridged on a subdomain with an account per author.
-pub fn is_index(kind: &str) -> bool {
-    matches!(
-        kind,
-        kinds::RIVER_ROOM
-            | kinds::CALLIOPE_BOARD
-            | kinds::CALLIOPE_THREAD
-            | kinds::FREEBIRD_DIRECTORY
-            | kinds::ATLAS_INDEX
-            | kinds::ASOCIAL_STORE
-    )
-}
-
-/// Single-author kinds a portal user may link to an account. An allowlist,
-/// so a kind clover-extract adds later stays off until it is listed here.
-pub fn is_user_allowed(kind: &str) -> bool {
-    matches!(
-        kind,
-        kinds::WEBSITE
-            | kinds::DELTA_SITE
-            | kinds::FREEBIRD_FEED
-            | kinds::RADICA_FEED
-            | kinds::PIXIE_ALBUM
-            | kinds::PIXIE_IMAGE
-    )
-}
+pub use fedlink_extract::{is_index, is_user_allowed};
 
 /// Every kind an extracted contract can be read as, for the admin UI.
 pub fn kinds() -> Vec<String> {
-    clover_extract::classify::KIND_NAMES
-        .iter()
-        .filter(|k| !matches!(**k, kinds::UNKNOWN | kinds::APP_OWNED))
-        .map(|k| k.to_string())
-        .collect()
+    fedlink_extract::kinds()
 }
 
 /// The docs of an extracted source's contract, and the kind read.
@@ -225,18 +196,6 @@ async fn post_all(
 ///
 /// ponytail: Atlas and Delta pointers are not resolved, only their known code
 /// hashes; the admin picks the kind for newer ones.
-/// The kind of contract `id` (base58), as [`sync`] will read it.
-pub async fn kind_of(app: &App, id: &str) -> Result<String> {
-    let instance =
-        ContractInstanceId::from_str(id).map_err(|e| anyhow!("contract id {id}: {e}"))?;
-    let (state, _, code_hash) = app
-        .node
-        .get_contract(instance)
-        .await?
-        .with_context(|| format!("contract {id} is not on the network"))?;
-    detect(app, id, &code_hash, &state).await
-}
-
 async fn detect(data: &App, id: &str, code_hash: &str, state: &[u8]) -> Result<String> {
     let kind = classify(id, code_hash, state, &Resolved::default(), || Ok(None))?;
     if kind != Kind::Unknown {
@@ -421,14 +380,5 @@ mod tests {
             Some("http://127.0.0.1:7509/v1/contract/web/ID/a.html")
         );
         assert_eq!(link(kinds::RIVER_ROOM, "freenet:ID/x"), None);
-    }
-
-    #[test]
-    fn user_kinds_are_single_author() {
-        for k in clover_extract::classify::KIND_NAMES {
-            assert!(!(is_user_allowed(k) && is_index(k)), "{k}");
-        }
-        assert!(is_user_allowed(kinds::FREEBIRD_FEED));
-        assert!(!is_user_allowed(kinds::UNKNOWN) && !is_user_allowed(kinds::FREEBIRD_INBOX));
     }
 }

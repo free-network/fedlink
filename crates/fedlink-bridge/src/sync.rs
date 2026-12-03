@@ -20,7 +20,7 @@ use freenet_stdlib::prelude::ContractInstanceId;
 use tracing::{debug, info, warn};
 
 use crate::ap::{self, DbActor};
-use crate::{App, Ctx, db, extract, portal, site};
+use crate::{App, Ctx, db, extract, portal};
 
 pub async fn run(data: Ctx, every: Duration) {
     loop {
@@ -240,14 +240,14 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
     }
 }
 
-async fn site_posts(data: &Ctx, site: &str, path: &str) -> Result<Vec<site::FeedPost>> {
+async fn site_posts(data: &Ctx, site: &str, path: &str) -> Result<Vec<fedlink_extract::FeedPost>> {
     let id = ContractInstanceId::from_str(site).map_err(|e| anyhow!("site id {site}: {e}"))?;
     let state = data
         .node
         .get(id)
         .await?
         .with_context(|| format!("site {site} is not on the network"))?;
-    let mut posts = site::parse_feed(&site::file_in_website(&state, path)?)?;
+    let mut posts = fedlink_extract::parse_feed(&fedlink_extract::file_in_website(&state, path)?)?;
     // Relative links point into the site: make them links a reader's own node can open.
     let base = url::Url::parse(&format!("http://127.0.0.1:7509/v1/contract/web/{site}/"))?;
     for p in &mut posts {

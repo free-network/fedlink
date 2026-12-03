@@ -7,7 +7,6 @@ mod db;
 mod extract;
 mod home;
 mod portal;
-mod site;
 mod sync;
 
 use std::net::SocketAddr;

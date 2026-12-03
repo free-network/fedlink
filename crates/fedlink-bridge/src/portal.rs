@@ -646,30 +646,101 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
             if let Some(p) = check.problem() {
                 return Ok(Err(p));
             }
-            // Only single-author contracts: multi-user ones get an extractor
-            // subdomain from the admin.
-            if let Some(id) = &c.contract {
-                match crate::extract::kind_of(app, id).await {
-                    Ok(kind) if crate::extract::is_index(&kind) => {
-                        return Ok(Err(format!(
-                            "{kind} has many authors: ask the bridge's admin for it"
-                        )));
-                    }
-                    Ok(kind) if !crate::extract::is_user_allowed(&kind) => {
-                        return Ok(Err(format!(
-                            "{kind} contracts cannot be linked to an account"
-                        )));
-                    }
-                    Ok(kind) => db.set_detected_kind(&c.name, &kind).await?,
-                    Err(e) => return Ok(Err(format!("reading {id}: {e:#}"))),
-                }
+            // The same test the portal ran: every source must read.
+            let found = match test_sources(app, &c).await? {
+                Ok(found) => found,
+                Err(reason) => return Ok(Err(reason)),
+            };
+            if let Some((kind, _)) = &found.contract {
+                db.set_detected_kind(&c.name, kind).await?;
             }
             db.update_source(&c).await?;
-            Ok(handle.clone())
+            Ok(format!("{handle}: {}", found.summary()))
         }
         // Claims are carried out by `claim` and `check_proofs`, never approved.
         Request::ClaimAuthor { .. } => Err("a claim needs its proof".into()),
     })
+}
+
+/// What a test of an account's sources found.
+#[derive(Default)]
+struct Tested {
+    website: Option<fedlink_extract::Found>,
+    outbox: Option<fedlink_extract::Found>,
+    contract: Option<(String, fedlink_extract::Found)>,
+}
+
+impl Tested {
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(f) = &self.website {
+            parts.push(format!("feed with {} posts", f.posts));
+        }
+        if let Some(f) = &self.outbox {
+            parts.push(format!("outbox with {} posts", f.posts));
+        }
+        if let Some((kind, f)) = &self.contract {
+            parts.push(format!("{kind} with {} posts", f.posts));
+        }
+        if parts.is_empty() {
+            "no sources".into()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// Reads every source of `c` from the network, as the bridge will: a
+/// website's feed, an owner's outbox, a single-author contract. The reason
+/// if one fails.
+async fn test_sources(app: &App, c: &SourceConfig) -> Result<Result<Tested, String>> {
+    use std::str::FromStr;
+    let mut t = Tested::default();
+    let instance =
+        |id: &str| ContractInstanceId::from_str(id).map_err(|e| format!("contract id {id}: {e}"));
+    if let (Some(site), Some(path)) = (&c.site, &c.feed_path) {
+        let id = match instance(site) {
+            Ok(id) => id,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some(state) = app.node.get(id).await? else {
+            return Ok(Err(format!("the website {site} is not on the network")));
+        };
+        match fedlink_extract::check_website(&state, path) {
+            Ok(f) => t.website = Some(f),
+            Err(e) => return Ok(Err(format!("the website's feed: {e:#}"))),
+        }
+    }
+    if let Some(owner) = &c.owner_key {
+        let state = match parse_key(owner) {
+            Ok(k) => {
+                app.node
+                    .get(*contract_key(&k, fedlink_core::OUTBOX).id())
+                    .await?
+            }
+            Err(_) => None,
+        };
+        match fedlink_extract::check_outbox(state.as_deref(), owner) {
+            Ok(f) => t.outbox = Some(f),
+            Err(e) => return Ok(Err(format!("the outbox: {e:#}"))),
+        }
+    }
+    if let Some(contract) = &c.contract {
+        let id = match instance(contract) {
+            Ok(id) => id,
+            Err(e) => return Ok(Err(e)),
+        };
+        let Some((state, params, code_hash)) = app.node.get_contract(id).await? else {
+            return Ok(Err(format!(
+                "the contract {contract} is not on the network"
+            )));
+        };
+        match fedlink_extract::check_contract(contract, &code_hash, &state, &params) {
+            Ok(found) => t.contract = Some(found),
+            Err(e) => return Ok(Err(format!("{e:#}"))),
+        }
+    }
+    Ok(Ok(t))
 }
 
 /// The account name of `@user@host`, if it is ours.
