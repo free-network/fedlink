@@ -3,3 +3,7 @@ name = "fedlink-admin"
 
 [web.app]
 title = "fedlink bridge"
+
+# `dx serve`: the admin API of a bridge running locally (admin_bind).
+[[web.proxy]]
+backend = "http://127.0.0.1:8081/api/"

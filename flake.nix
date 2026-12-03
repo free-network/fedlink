@@ -107,7 +107,7 @@
         fedlink-cli = native "fedlink-cli";
         fedlink-admin = web {
           pname = "fedlink-admin";
-          extraFiles = "cp crates/fedlink-admin/index.html $out/";
+          extraFiles = "cp crates/fedlink-admin/release.html $out/index.html";
         };
         # The widget module plus the owner-key delegate it registers (level 2).
         # Copy the output into the site as `fedlink/`.

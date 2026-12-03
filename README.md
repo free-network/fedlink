@@ -69,6 +69,10 @@ Add sources in the admin UI (`http://127.0.0.1:8081`; use an SSH tunnel when
 the bridge runs remotely). Each source is one account and needs a website plus
 feed path, an owner key, or both.
 
+To work on the admin UI, run the bridge and `dx serve --port 8090` in
+`crates/fedlink-admin`. It proxies `/api` to `127.0.0.1:8081`. With sccache
+as `RUSTC_WRAPPER`, unset it for dx.
+
 On NixOS, import `fedlink.nixosModules.default`:
 
 ```nix
