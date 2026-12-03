@@ -676,7 +676,7 @@ fn shell(host: &str, domain: &str, look: &Look, body: &str) -> String {
             .portal
             .as_deref()
             .map(|u| format!(
-                " · <a href=\"{}\">Configure your freenet fediverse connection here</a> (requires freenet)",
+                " · Configure your freenet fediverse connection <a href=\"{}\">here</a> (requires freenet)",
                 u
             ))
             .unwrap_or_default(),
@@ -728,7 +728,7 @@ mod tests {
             portal: Some("http://127.0.0.1:7509/v1/contract/web/P/".into()),
         };
         let html = render("b", "b", &look, &[a], &[("room.b".into(), None)]);
-        assert!(html.contains(r#"<a href="http://127.0.0.1:7509/v1/contract/web/P/">Configure your freenet fediverse connection here</a> (requires freenet)"#));
+        assert!(html.contains(r#"Configure your freenet fediverse connection <a href="http://127.0.0.1:7509/v1/contract/web/P/">here</a> (requires freenet)"#));
         assert!(!html.contains("<script>"));
         assert!(html.contains("<p>hi</p>"));
         assert!(html.contains("https://room.b/"));
