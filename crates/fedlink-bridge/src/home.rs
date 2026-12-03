@@ -69,15 +69,15 @@ pub async fn page(headers: HeaderMap, data: Ctx) -> Result<Response, Error> {
         // The group account first.
         accounts.sort_by_key(|e| !e.handle.starts_with(&format!("@{sub}@")));
     }
+    let look = look(&data, host).await?;
     if accounts.is_empty() && subdomains.is_empty() && host != domain {
         return Ok((
             StatusCode::NOT_FOUND,
-            Html(render(host, domain, None, &[], &[])),
+            Html(render(host, domain, &look, &[], &[])),
         )
             .into_response());
     }
-    let theme = theme(&data, host).await?;
-    Ok(Html(render(host, domain, theme, &accounts, &subdomains)).into_response())
+    Ok(Html(render(host, domain, &look, &accounts, &subdomains)).into_response())
 }
 
 async fn entry(data: &Ctx, s: &db::Source) -> Result<Entry, Error> {
@@ -364,16 +364,16 @@ async fn profile_page(
         let body = "<section class=\"card\"><p class=\"muted\" style=\"margin:0\">No such account here.</p></section>";
         return Ok((
             StatusCode::NOT_FOUND,
-            Html(shell(&host, &data.domain, None, body)),
+            Html(shell(&host, &data.domain, &look(&data, &host).await?, body)),
         )
             .into_response());
     };
     let e = entry(&data, &source).await?;
-    let theme = theme(&data, &host).await?;
+    let look = look(&data, &host).await?;
     Ok(Html(shell(
         &host,
         &data.domain,
-        theme,
+        &look,
         &profile_body(&e, followers),
     ))
     .into_response())
@@ -405,7 +405,7 @@ pub async fn post_page(
         let body = "<section class=\"card\"><p class=\"muted\" style=\"margin:0\">No such post here.</p></section>";
         return Ok((
             StatusCode::NOT_FOUND,
-            Html(shell(&host, &data.domain, None, body)),
+            Html(shell(&host, &data.domain, &look(&data, &host).await?, body)),
         )
             .into_response());
     };
@@ -434,8 +434,8 @@ for (const r of DATA.replies) {{ r.reply = null; document.getElementById('replie
             ""
         },
     );
-    let theme = theme(&data, &host).await?;
-    Ok(Html(shell(&host, &data.domain, theme, &body)).into_response())
+    let look = look(&data, &host).await?;
+    Ok(Html(shell(&host, &data.domain, &look, &body)).into_response())
 }
 
 fn profile_body(e: &Entry, followers: bool) -> String {
@@ -563,7 +563,7 @@ fn esc(s: &str) -> String {
 fn render(
     host: &str,
     domain: &str,
-    theme: Option<&str>,
+    look: &Look,
     accounts: &[Entry],
     subdomains: &[(String, Option<String>)],
 ) -> String {
@@ -603,27 +603,42 @@ fn render(
         }
         body.push_str("</ul></section>");
     }
-    shell(host, domain, theme, &body)
+    shell(host, domain, look, &body)
 }
 
 /// The page around `body`: top bar, development warning, headline.
-/// A subdomain's look: Radica's colours for a mirrored Radica.
-async fn theme(data: &Ctx, host: &str) -> Result<Option<&'static str>, Error> {
-    let Some(sub) = host
-        .strip_suffix(data.domain.as_str())
-        .and_then(|h| h.strip_suffix('.'))
-    else {
-        return Ok(None);
-    };
-    let kind = data
-        .db
-        .source(sub)
-        .await?
-        .and_then(|s| s.kind().map(str::to_owned));
-    Ok((kind.as_deref() == Some(clover_extract::kinds::RADICA_LOG)).then_some("radica"))
+/// What every page around its body shows besides the host.
+#[derive(Default)]
+struct Look {
+    /// Radica's colours on a mirrored Radica's subdomain.
+    theme: Option<&'static str>,
+    /// The portal on the visitor's own Freenet node, if the bridge has one.
+    portal: Option<String>,
 }
 
-fn shell(host: &str, domain: &str, theme: Option<&str>, body: &str) -> String {
+async fn look(data: &Ctx, host: &str) -> Result<Look, Error> {
+    let portal = data.portal.is_some().then(|| {
+        let a = crate::portal::addresses(&data.inbox_key.verifying_key());
+        format!("http://127.0.0.1:7509{}", a.app_path)
+    });
+    let sub = host
+        .strip_suffix(data.domain.as_str())
+        .and_then(|h| h.strip_suffix('.'));
+    let kind = match sub {
+        Some(sub) => data
+            .db
+            .source(sub)
+            .await?
+            .and_then(|s| s.kind().map(str::to_owned)),
+        None => None,
+    };
+    Ok(Look {
+        theme: (kind.as_deref() == Some(clover_extract::kinds::RADICA_LOG)).then_some("radica"),
+        portal,
+    })
+}
+
+fn shell(host: &str, domain: &str, look: &Look, body: &str) -> String {
     let context = if host == domain {
         String::new()
     } else {
@@ -649,14 +664,24 @@ fn shell(host: &str, domain: &str, theme: Option<&str>, body: &str) -> String {
 {dev}
 <div class="hero"><h1>{headline}</h1><p>{tagline}</p></div>
 {body}
-<p class="muted">Powered by <a href="https://github.com/free-network/fedlink">fedlink</a>.</p>
+<p class="muted">Powered by <a href="https://github.com/free-network/fedlink">fedlink</a>.{portal}</p>
 </main>
 </body>
 </html>
 "#,
         host = esc(host),
         favicon = fedlink_core::brand::favicon(),
-        theme = theme
+        // Built by the bridge from its own key: base58 only, nothing to escape.
+        portal = look
+            .portal
+            .as_deref()
+            .map(|u| format!(
+                " · <a href=\"{}\">Configure your freenet fediverse connection here</a> (requires freenet)",
+                u
+            ))
+            .unwrap_or_default(),
+        theme = look
+            .theme
             .map(|t| format!(" class=\"theme-{t}\""))
             .unwrap_or_default(),
         css = fedlink_core::brand::CSS,
@@ -698,7 +723,12 @@ mod tests {
         };
         let profile = profile_body(&a, false);
         assert!(profile.contains(r#"src="/media/ref&quot;&gt;&lt;script&gt;""#));
-        let html = render("b", "b", None, &[a], &[("room.b".into(), None)]);
+        let look = Look {
+            theme: None,
+            portal: Some("http://127.0.0.1:7509/v1/contract/web/P/".into()),
+        };
+        let html = render("b", "b", &look, &[a], &[("room.b".into(), None)]);
+        assert!(html.contains(r#"<a href="http://127.0.0.1:7509/v1/contract/web/P/">Configure your freenet fediverse connection here</a> (requires freenet)"#));
         assert!(!html.contains("<script>"));
         assert!(html.contains("<p>hi</p>"));
         assert!(html.contains("https://room.b/"));
