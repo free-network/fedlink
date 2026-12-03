@@ -13,6 +13,7 @@
 //! Payload: the log as JSON. Every write replaces the whole log with
 //! `version + 1`; the contract keeps the highest version.
 
+pub mod brand;
 pub mod portal;
 
 use ed25519_dalek::VerifyingKey;

@@ -397,17 +397,32 @@ impl Portal {
     }
 }
 
+/// Tells the node's shell (our parent frame, if any) `{__freenet_shell__, type, field}`.
+pub fn to_shell(kind: &str, field: &str, value: &str) {
+    let w = window();
+    if let Some(parent) = w.parent().ok().flatten()
+        && !js_sys::Object::is(&parent, &w)
+    {
+        let msg = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&msg, &"__freenet_shell__".into(), &true.into());
+        let _ = js_sys::Reflect::set(&msg, &"type".into(), &kind.into());
+        let _ = js_sys::Reflect::set(&msg, &field.into(), &value.into());
+        // A sandboxed frame cannot know its parent's origin; the shell
+        // checks the sender instead.
+        let _ = parent.post_message(&msg, "*");
+    }
+}
+
 /// Inside the Freenet shell's iframe, the shell navigates for us.
 fn navigate(url: &str) {
     let w = window();
-    let top = w.parent().ok().flatten();
-    let framed = top.as_ref().is_some_and(|p| !js_sys::Object::is(p, &w));
-    if let (true, Some(parent)) = (framed, top) {
-        let msg = js_sys::Object::new();
-        let _ = js_sys::Reflect::set(&msg, &"__freenet_shell__".into(), &true.into());
-        let _ = js_sys::Reflect::set(&msg, &"type".into(), &"navigate".into());
-        let _ = js_sys::Reflect::set(&msg, &"href".into(), &url.into());
-        let _ = parent.post_message(&msg, "*");
+    let framed = w
+        .parent()
+        .ok()
+        .flatten()
+        .is_some_and(|p| !js_sys::Object::is(&p, &w));
+    if framed {
+        to_shell("navigate", "href", url);
     } else {
         let _ = w.location().set_href(url);
     }

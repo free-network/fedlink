@@ -139,9 +139,13 @@ fn render(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>fedlink · {host}</title>
+<link rel="icon" href="{favicon}">
 <style>
 body {{ font: 16px/1.5 system-ui, sans-serif; max-width: 44rem; margin: 2rem auto; padding: 0 1rem; color: #222; }}
-h1 {{ margin-bottom: 0; }}
+h1 {{ margin: 0; }}
+.brand {{ display: flex; align-items: center; gap: .8rem; }}
+.logo {{ width: 56px; height: 56px; flex: none; }}
+.logo svg {{ width: 100%; height: 100%; }}
 .tag {{ font-size: 1.15rem; margin-top: .3rem; }}
 .muted, .crumb {{ color: #666; }}
 .accounts {{ list-style: none; padding: 0; }}
@@ -152,7 +156,7 @@ a {{ color: #2a5db0; }}
 </style>
 </head>
 <body>
-<h1>Feds? No, federation.</h1>
+<div class="brand"><div class="logo" aria-hidden="true">{logo}</div><h1>Feds? No, federation.</h1></div>
 <p class="tag">Give your Freenet presence an ActivityPub (Mastodon-compatible) presence on the internet.</p>
 {body}
 <p class="muted">Powered by <a href="https://github.com/free-network/fedlink">fedlink</a>.</p>
@@ -160,6 +164,8 @@ a {{ color: #2a5db0; }}
 </html>
 "#,
         host = esc(host),
+        favicon = fedlink_core::brand::favicon(),
+        logo = fedlink_core::brand::LOGO_SVG,
     )
 }
 

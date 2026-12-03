@@ -8,6 +8,9 @@ use gloo_net::http::{Request, Response};
 const CSS: &str = r#"
 body { font-family: system-ui, sans-serif; margin: 0; background: #f6f6f4; color: #1d1d1b; }
 main { max-width: 64rem; margin: 0 auto; padding: 1.5rem; }
+.brand { display: flex; align-items: center; gap: .6rem; }
+.logo { width: 40px; height: 40px; flex: none; display: inline-block; }
+.logo svg { width: 100%; height: 100%; display: block; }
 header { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
 h1 { font-size: 1.4rem; margin: 0; }
 code { font-size: .85em; background: #ecebe6; padding: .1em .3em; border-radius: 3px; word-break: break-all; }
@@ -115,7 +118,10 @@ pub fn App() -> Element {
             let s = s.clone();
             rsx! {
                 header {
-                    h1 { "fedlink bridge · {s.domain}" }
+                    h1 { class: "brand",
+                        span { class: "logo", aria_hidden: "true", dangerous_inner_html: fedlink_core::brand::LOGO_SVG }
+                        "fedlink bridge · {s.domain}"
+                    }
                     div { class: "actions",
                         button {
                             onclick: move |_| async move {
@@ -180,6 +186,7 @@ pub fn App() -> Element {
 
     rsx! {
         document::Style { {CSS} }
+        document::Link { rel: "icon", href: fedlink_core::brand::favicon() }
         main { {content} }
     }
 }

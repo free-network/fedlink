@@ -1,3 +1,5 @@
+<img src="crates/fedlink-core/logo.svg" alt="" width="96">
+
 # fedlink
 
 Bridges Freenet sites to the fediverse. A site's posts go out over ActivityPub

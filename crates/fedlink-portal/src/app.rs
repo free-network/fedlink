@@ -10,7 +10,10 @@ use crate::net::{self, Identity, Portal};
 
 const CSS: &str = r#"
 body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; color: #222; }
-h1 { margin-bottom: 0; }
+h1 { margin: 0; }
+.brand { display: flex; align-items: center; gap: .8rem; }
+.logo { width: 56px; height: 56px; flex: none; }
+.logo svg { width: 100%; height: 100%; }
 .tag { font-size: 1.1rem; margin-top: .2rem; }
 .muted { color: #666; }
 .error { color: #b00020; }
@@ -56,6 +59,12 @@ pub fn App() -> Element {
     let mut notice = use_signal(|| None::<String>);
     // Bumped to poll at once (after sending a request).
     let mut poke = use_signal(|| 0u32);
+    // The shell's tab shows its own icon unless told ours.
+    let favicon = use_hook(fedlink_core::brand::favicon);
+    use_hook({
+        let f = favicon.clone();
+        move || net::to_shell("favicon", "href", &f)
+    });
 
     use_future(move || async move {
         let p = match net::open().await {
@@ -195,8 +204,12 @@ pub fn App() -> Element {
 
     rsx! {
         document::Style { {CSS} }
+        document::Link { rel: "icon", href: favicon }
         main {
-            h1 { "Feds? No, federation." }
+            div { class: "brand",
+                div { class: "logo", aria_hidden: "true", dangerous_inner_html: fedlink_core::brand::LOGO_SVG }
+                h1 { "Feds? No, federation." }
+            }
             p { class: "tag", "Give your Freenet presence an ActivityPub (Mastodon-compatible) presence on the internet." }
             if let Some(n) = notice() {
                 p { class: "error", "{n}" }
