@@ -746,6 +746,8 @@ pub struct Persona {
     pub persona: String,
     pub subdomain: Option<String>,
     pub proof: String,
+    /// Why the admin banned it.
+    pub banned: Option<String>,
 }
 
 /// A portal request as stored.
@@ -775,6 +777,7 @@ fn persona_from_row(r: &sqlx::any::AnyRow) -> Result<Persona, sqlx::Error> {
         persona: r.try_get("persona")?,
         subdomain: r.try_get("subdomain")?,
         proof: r.try_get("proof")?,
+        banned: r.try_get("banned")?,
     })
 }
 
@@ -890,17 +893,20 @@ impl Db {
     }
 
     pub async fn persona(&self, persona: &str) -> Result<Option<Persona>> {
-        let row = sqlx::query("SELECT persona, subdomain, proof FROM personas WHERE persona = $1")
-            .bind(persona)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(
+            "SELECT persona, subdomain, proof, banned FROM personas WHERE persona = $1",
+        )
+        .bind(persona)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.as_ref().map(persona_from_row).transpose()?)
     }
 
     pub async fn personas(&self) -> Result<Vec<Persona>> {
-        let rows = sqlx::query("SELECT persona, subdomain, proof FROM personas ORDER BY created")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows =
+            sqlx::query("SELECT persona, subdomain, proof, banned FROM personas ORDER BY created")
+                .fetch_all(&self.pool)
+                .await?;
         Ok(rows
             .iter()
             .map(persona_from_row)
@@ -908,12 +914,23 @@ impl Db {
     }
 
     pub async fn persona_of_subdomain(&self, subdomain: &str) -> Result<Option<Persona>> {
-        let row =
-            sqlx::query("SELECT persona, subdomain, proof FROM personas WHERE subdomain = $1")
-                .bind(subdomain)
-                .fetch_optional(&self.pool)
-                .await?;
+        let row = sqlx::query(
+            "SELECT persona, subdomain, proof, banned FROM personas WHERE subdomain = $1",
+        )
+        .bind(subdomain)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.as_ref().map(persona_from_row).transpose()?)
+    }
+
+    /// Bans (`Some(reason)`) or unbans a persona.
+    pub async fn set_banned(&self, persona: &str, reason: Option<&str>) -> Result<bool> {
+        let r = sqlx::query("UPDATE personas SET banned = $2 WHERE persona = $1")
+            .bind(persona)
+            .bind(reason)
+            .execute(&self.pool)
+            .await?;
+        Ok(r.rows_affected() > 0)
     }
 
     pub async fn set_subdomain(&self, persona: &str, subdomain: &str) -> Result<()> {
@@ -1244,6 +1261,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db.personas().await.unwrap().len(), 1);
+        assert!(!db.set_banned("nobody", Some("x")).await.unwrap());
+        assert!(db.set_banned("p1", Some("spam")).await.unwrap());
+        assert_eq!(
+            db.persona("p1").await.unwrap().unwrap().banned.as_deref(),
+            Some("spam")
+        );
+        db.set_banned("p1", None).await.unwrap();
+        assert_eq!(db.persona("p1").await.unwrap().unwrap().banned, None);
         db.set_subdomain("p1", "ada").await.unwrap();
         assert_eq!(
             db.persona_of_subdomain("ada")

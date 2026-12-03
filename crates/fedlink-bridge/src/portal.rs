@@ -16,7 +16,7 @@ use chrono::Utc;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fedlink_core::admin::SourceConfig;
 use fedlink_core::portal::{
-    Answer, Config, DEVICES, Device, MetaState, Outcome, OwnedAccount, PersonaState, REQUESTS,
+    Answer, BAN, Config, DEVICES, Device, MetaState, Outcome, OwnedAccount, PersonaState, REQUESTS,
     Registration, Request, SUBDOMAIN, Sealed, SignedConfig, SourceSpec, account_entry, meta_params,
     meta_pointer_params, meta_pointer_state, portal_outbox_name, responses_name,
 };
@@ -436,6 +436,9 @@ async fn requests(app: &App) -> Result<()> {
 /// A request refused at once, before the admin sees it: a second subdomain
 /// (subdomains are permanent), or one while another is still waiting.
 async fn refused(app: &App, persona: &str, req: &Request) -> Result<Option<String>> {
+    if let Some(reason) = app.db.persona(persona).await?.and_then(|p| p.banned) {
+        return Ok(Some(format!("you are banned from this bridge: {reason}")));
+    }
     if let Request::ClaimAuthor { handle } = req {
         return Ok(claimable(app, handle).await?.err());
     }
@@ -937,6 +940,7 @@ async fn entries(app: &App, persona: &str) -> Result<Vec<(String, u64, serde_jso
         serde_json::to_value(&state.subdomain)?,
     ));
     out.push((DEVICES.into(), now, serde_json::to_value(&state.devices)?));
+    out.push((BAN.into(), now, serde_json::to_value(&state.banned)?));
     for a in state.accounts {
         out.push((account_entry(&a.name), now, serde_json::to_value(&a)?));
     }
@@ -1025,6 +1029,37 @@ pub async fn refresh_responses(app: &App) -> Result<()> {
     Ok(())
 }
 
+/// Bans a persona (`Some(reason)`, shown on its portal page) or lifts the
+/// ban. A ban refuses its open and future requests and turns its accounts
+/// off; lifting it turns them back on. `false`: no such persona.
+pub async fn ban(app: &App, persona: &str, reason: Option<&str>) -> Result<bool> {
+    if !app.db.set_banned(persona, reason).await? {
+        return Ok(false);
+    }
+    for s in app.db.owned(persona).await? {
+        let mut c = s.config;
+        c.enabled = reason.is_none();
+        app.db.update_source(&c).await?;
+    }
+    if let Some(reason) = reason {
+        let rejected = Outcome::Rejected {
+            reason: format!("you are banned from this bridge: {reason}"),
+        };
+        for r in app.db.requests_of_persona(persona).await? {
+            let open = serde_json::from_str::<Outcome>(&r.outcome).is_ok_and(|o| !o.is_final());
+            if open {
+                app.db
+                    .set_outcome(&r.app_key, &r.id, &serde_json::to_string(&rejected)?)
+                    .await?;
+            }
+        }
+    }
+    app.db.touch_persona(persona).await?;
+    app.sources_changed.notify_one();
+    app.inbox_changed.notify_one();
+    Ok(true)
+}
+
 async fn persona_state(app: &App, persona: &str) -> Result<PersonaState> {
     let me = app.db.persona(persona).await?;
     let mut accounts = Vec::new();
@@ -1055,8 +1090,10 @@ async fn persona_state(app: &App, persona: &str) -> Result<PersonaState> {
         .into_iter()
         .map(|(app_key, name)| Device { app_key, name })
         .collect();
+    let (subdomain, banned) = me.map(|p| (p.subdomain, p.banned)).unwrap_or_default();
     Ok(PersonaState {
-        subdomain: me.and_then(|p| p.subdomain),
+        subdomain,
+        banned,
         accounts,
         devices,
     })

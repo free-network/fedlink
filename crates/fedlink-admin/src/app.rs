@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 use fedlink_core::admin::{
-    ApprovalMode, Decision, PortalSettings, PortalStatus, SourceConfig, SourceStatus, Status,
+    ApprovalMode, Ban, Decision, PortalSettings, PortalStatus, SourceConfig, SourceStatus, Status,
 };
 use fedlink_core::portal::Request as PortalRequestKind;
 use gloo_net::http::{Request, Response};
@@ -64,6 +64,22 @@ async fn decide(app_key: String, id: String, approve: bool) -> Result<(), String
     check(req.map_err(|e| e.to_string())?.send().await)
         .await
         .map(drop)
+}
+
+/// Bans a persona with a reason it is shown, or (`None`) lifts the ban.
+async fn set_ban(persona: String, reason: Option<String>) -> Result<(), String> {
+    let url = format!("/api/portal/personas/{persona}/ban");
+    let resp = match reason {
+        Some(reason) => {
+            Request::post(&url)
+                .json(&Ban { reason })
+                .map_err(|e| e.to_string())?
+                .send()
+                .await
+        }
+        None => Request::delete(&url).send().await,
+    };
+    check(resp).await.map(drop)
 }
 
 async fn sync_now() -> Result<(), String> {
@@ -409,18 +425,82 @@ fn PortalCard(portal: PortalStatus, on_change: EventHandler<Result<(), String>>)
                 details {
                     summary { "{portal.personas.len()} signed-in personas" }
                     ul { class: "list",
-                        for p in portal.personas.iter() {
-                            li {
-                                span {
-                                    code { {p.persona.chars().take(12).collect::<String>()} "…" }
-                                    if let Some(sub) = &p.subdomain { strong { " {sub}" } }
-                                }
-                                span { class: "muted",
-                                    "{p.proof}"
-                                    if !p.accounts.is_empty() { {format!(" · {}", p.accounts.join(", "))} }
-                                }
-                            }
+                        for p in portal.personas.clone() {
+                            PersonaRow { key: "{p.persona}", persona: p, on_change }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A signed-in persona, with banning: the reason is shown on its portal page.
+#[component]
+fn PersonaRow(
+    persona: fedlink_core::admin::PersonaStatus,
+    on_change: EventHandler<Result<(), String>>,
+) -> Element {
+    let mut reason = use_signal(String::new);
+    let mut asking = use_signal(|| false);
+    let mut busy = use_signal(|| false);
+    let p = persona.clone();
+    let key = persona.persona.clone();
+    let send = move |r: Option<String>| {
+        let key = key.clone();
+        async move {
+            busy.set(true);
+            let res = set_ban(key, r).await;
+            if res.is_ok() {
+                asking.set(false);
+                reason.set(String::new());
+            }
+            busy.set(false);
+            on_change.call(res);
+        }
+    };
+    let send2 = send.clone();
+    rsx! {
+        li {
+            span {
+                code { {p.persona.chars().take(12).collect::<String>()} "…" }
+                if let Some(sub) = &p.subdomain { strong { " {sub}" } }
+                if p.banned.is_some() { " " span { class: "badge err", "Banned" } }
+                br {}
+                span { class: "muted",
+                    "{p.proof}"
+                    if !p.accounts.is_empty() { {format!(" · {}", p.accounts.join(", "))} }
+                }
+                if let Some(r) = &p.banned {
+                    br {}
+                    span { class: "muted", "Reason: {r}" }
+                }
+            }
+            if p.banned.is_some() {
+                button {
+                    disabled: busy(),
+                    onclick: move |_| send(None),
+                    if busy() { Spinner {} }
+                    "Lift ban"
+                }
+            } else if !asking() {
+                button { class: "danger", onclick: move |_| asking.set(true), "Ban…" }
+            }
+            if asking() {
+                div { class: "proof",
+                    label { "Reason"
+                        span { class: "hint", "Shown on the persona's fedlink page. Its open requests are refused and its accounts turned off until the ban is lifted." }
+                        input { r#type: "text", value: "{reason}", oninput: move |e| reason.set(e.value()) }
+                    }
+                    div { class: "actions", style: "margin-top: .5rem",
+                        button {
+                            class: "danger",
+                            disabled: busy() || reason().trim().is_empty(),
+                            onclick: move |_| send2(Some(reason().trim().to_owned())),
+                            if busy() { Spinner {} }
+                            "Ban persona"
+                        }
+                        button { onclick: move |_| asking.set(false), "Cancel" }
                     }
                 }
             }

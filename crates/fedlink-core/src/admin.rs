@@ -180,6 +180,15 @@ pub struct PersonaStatus {
     pub proof: String,
     /// Handles of its accounts.
     pub accounts: Vec<String>,
+    /// Why it is banned; `None`: not banned.
+    #[serde(default)]
+    pub banned: Option<String>,
+}
+
+/// `POST /api/portal/personas/:persona/ban`: the reason is shown to the persona.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Ban {
+    pub reason: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

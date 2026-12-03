@@ -5,7 +5,7 @@
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fedlink_core::delegate::{Request as Ask, Response as Reply};
 use fedlink_core::portal::{
-    ACCOUNT_PREFIX, Answer, DEVICES, MetaState, Outcome, PersonaState, REQUESTS, Registration,
+    ACCOUNT_PREFIX, Answer, BAN, DEVICES, MetaState, Outcome, PersonaState, REQUESTS, Registration,
     Request, SUBDOMAIN, Sealed, meta_params, meta_pointer_id, meta_pointer_params, responses_name,
 };
 use fedlink_core::{CONTRACT_WASM, Entry, Log, params, parse_key, read, write};
@@ -417,6 +417,11 @@ impl Portal {
                     .ok()
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
+            } else if e.id == BAN {
+                persona.get_or_insert_default().banned = open(&e)
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .flatten();
             } else if e.id.starts_with(ACCOUNT_PREFIX) {
                 if let Some(a) = open(&e).ok().and_then(|v| serde_json::from_value(v).ok()) {
                     persona.get_or_insert_default().accounts.push(a);

@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use fedlink_core::admin::{
-    AccountStatus, ApprovalMode, Decision, PendingRequest, PersonaStatus, PortalSettings,
+    AccountStatus, ApprovalMode, Ban, Decision, PendingRequest, PersonaStatus, PortalSettings,
     PortalStatus, SourceConfig, SourceStatus, Status,
 };
 use fedlink_core::{contract_key, inbox_name, key_to_string};
@@ -33,6 +33,7 @@ pub fn router(app: Arc<App>, ui: Option<PathBuf>) -> Router {
         .route("/api/sync", post(sync))
         .route("/api/portal/settings", put(portal_settings))
         .route("/api/portal/requests/:app_key/:id", post(decide))
+        .route("/api/portal/personas/:persona/ban", post(ban).delete(unban))
         .with_state(app);
     let api = match ui {
         Some(dir) => api
@@ -154,6 +155,7 @@ async fn portal_status(app: &App) -> anyhow::Result<PortalStatus> {
             subdomain: p.subdomain,
             proof: p.proof,
             accounts,
+            banned: p.banned,
         });
     }
     let listed = |rows: Vec<crate::db::PortalRequest>| {
@@ -243,6 +245,36 @@ async fn decide(
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError(StatusCode::NOT_FOUND, format!("no request {id}")))
+    }
+}
+
+async fn ban(
+    State(app): AppState,
+    Path(persona): Path<String>,
+    Json(b): Json<Ban>,
+) -> Result<StatusCode, ApiError> {
+    let reason = b.reason.trim();
+    if reason.is_empty() || reason.chars().count() > 500 {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a ban needs a reason (1-500 characters): the persona sees it".into(),
+        ));
+    }
+    banned(portal::ban(&app, &persona, Some(reason)).await?, &persona)
+}
+
+async fn unban(State(app): AppState, Path(persona): Path<String>) -> Result<StatusCode, ApiError> {
+    banned(portal::ban(&app, &persona, None).await?, &persona)
+}
+
+fn banned(found: bool, persona: &str) -> Result<StatusCode, ApiError> {
+    if found {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no persona {persona}"),
+        ))
     }
 }
 

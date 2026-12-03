@@ -59,6 +59,8 @@ details summary { cursor: pointer; color: var(--muted); font-size: .9rem; margin
 .dev-warning { background: #fffaeb; border: 2px solid #f79009; border-radius: var(--radius); padding: 1rem 1.25rem; margin: 0 0 1.5rem;
   display: flex; gap: .9rem; align-items: flex-start; color: #7a2e0e; }
 .dev-warning strong { display: block; font-size: 1.15rem; margin-bottom: .2rem; color: #7a2e0e; }
+.dev-warning.banned { background: #fef3f2; border-color: #d92d20; color: var(--danger); }
+.dev-warning.banned strong, .dev-warning.banned .icon { color: var(--danger); }
 .dev-warning .icon { font-size: 1.6rem; line-height: 1; font-weight: 700; color: #dc6803; }
 
 /* An element with a request under way (portal) */

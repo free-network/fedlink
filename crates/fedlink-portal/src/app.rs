@@ -238,6 +238,17 @@ pub fn App() -> Element {
                     .map(action)
             };
             rsx! {
+                if let Some(reason) = state.banned.clone() {
+                    div { class: "dev-warning banned", role: "alert",
+                        span { class: "icon", aria_hidden: "true", "!" }
+                        div {
+                            strong { "You are banned from this bridge" }
+                            "Reason: {reason}"
+                            br {}
+                            span { "Your accounts are turned off and new requests are refused. Ask the bridge's admin if you think this is a mistake." }
+                        }
+                    }
+                } else {
                 match (state.subdomain.clone(), asking) {
                     (None, Some((name, pending))) => rsx! {
                         section { class: "card",
@@ -272,6 +283,7 @@ pub fn App() -> Element {
                     AccountCard { key: "{a.handle}", processing: on_account(&a.handle), account: a, busy, portal, identity, on_send: send }
                 }
                 ClaimAuthor { busy, processing: claiming.clone(), on_send: send }
+                }
                 Devices {
                     devices: state.devices.clone(),
                     me: identity().map(|i| fedlink_core::key_to_string(&i.app().verifying_key())).unwrap_or_default(),

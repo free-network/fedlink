@@ -40,6 +40,8 @@ pub fn portal_outbox_name(account: &str) -> String {
 /// (`Vec<Device>`), and one per account ([`account_entry`], an [`OwnedAccount`]).
 pub const SUBDOMAIN: &str = "subdomain";
 pub const DEVICES: &str = "devices";
+/// The persona's ban: the reason, or null when not banned.
+pub const BAN: &str = "ban";
 pub const ACCOUNT_PREFIX: &str = "account:";
 
 pub fn account_entry(name: &str) -> String {
@@ -318,6 +320,9 @@ pub struct PersonaState {
     /// The persona's linked devices (app keys).
     #[serde(default)]
     pub devices: Vec<Device>,
+    /// Banned by the admin, and why: requests are refused and accounts are off.
+    #[serde(default)]
+    pub banned: Option<String>,
 }
 
 /// A signed-in device of a persona.
