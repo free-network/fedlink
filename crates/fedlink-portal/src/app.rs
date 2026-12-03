@@ -172,6 +172,30 @@ pub fn App() -> Element {
                 (Request::ClaimSubdomain { name }, Some(Outcome::Pending)) => Some((name, true)),
                 _ => None,
             });
+            // Requests not answered yet (or waiting for the admin), per element.
+            let open: Vec<Request> = requests()
+                .into_iter()
+                .filter(|(_, _, o)| matches!(o, None | Some(Outcome::Pending)))
+                .map(|(_, r, _)| r)
+                .collect();
+            let creating = open
+                .iter()
+                .find(|r| matches!(r, Request::CreateAccount { .. }))
+                .map(action);
+            let claiming = open
+                .iter()
+                .find(|r| matches!(r, Request::ClaimAuthor { .. }))
+                .map(action);
+            let on_account = |h: &str| {
+                open.iter()
+                    .find(|r| match r {
+                        Request::UpdateProfile { handle, .. }
+                        | Request::DeleteAccount { handle }
+                        | Request::LinkSources { handle, .. } => handle == h,
+                        _ => false,
+                    })
+                    .map(action)
+            };
             rsx! {
                 match (state.subdomain.clone(), asking) {
                     (None, Some((name, pending))) => rsx! {
@@ -199,14 +223,14 @@ pub fn App() -> Element {
                                 a { class: "button", href: "https://{sub}.{domain}/", target: "_blank", "Public page" }
                             }
                             p { class: "muted", style: "margin-top: 0", "Your subdomain is permanent and cannot be changed." }
-                            CreateAccount { busy, on_send: send }
+                            CreateAccount { busy, processing: creating.clone(), on_send: send }
                         }
                     },
                 }
                 for a in state.accounts.clone() {
-                    AccountCard { key: "{a.handle}", account: a, busy, on_send: send }
+                    AccountCard { key: "{a.handle}", processing: on_account(&a.handle), account: a, busy, on_send: send }
                 }
-                ClaimAuthor { busy, on_send: send }
+                ClaimAuthor { busy, processing: claiming.clone(), on_send: send }
                 if !requests().is_empty() {
                     section { class: "card",
                         div { class: "card-header", h2 { "Your requests" } }
@@ -258,6 +282,29 @@ pub fn App() -> Element {
                 p { class: "alert", role: "alert", "{n}" }
             }
             {body}
+        }
+    }
+}
+
+/// What is under way for an element, as "Processing: …".
+fn action(r: &Request) -> String {
+    match r {
+        Request::ClaimSubdomain { name } => format!("subdomain {name}"),
+        Request::CreateAccount { name, .. } => format!("creating account {name}"),
+        Request::UpdateProfile { .. } => "saving the profile".into(),
+        Request::DeleteAccount { .. } => "deleting the account".into(),
+        Request::LinkSources { .. } => "saving the sources".into(),
+        Request::ClaimAuthor { handle } => format!("claiming {handle}"),
+    }
+}
+
+/// Shown above an element while a request for it is under way.
+#[component]
+fn Processing(action: String) -> Element {
+    rsx! {
+        div { class: "processing", role: "status",
+            Spinner {}
+            "Processing: {action}…"
         }
     }
 }
@@ -411,10 +458,15 @@ fn ClaimSubdomain(domain: String, busy: bool, on_send: EventHandler<Request>) ->
 }
 
 #[component]
-fn CreateAccount(busy: bool, on_send: EventHandler<Request>) -> Element {
+fn CreateAccount(
+    busy: bool,
+    processing: Option<String>,
+    on_send: EventHandler<Request>,
+) -> Element {
     let mut name = use_signal(String::new);
     let mut display = use_signal(String::new);
     rsx! {
+        if let Some(a) = processing.clone() { Processing { action: a } }
         form {
             onsubmit: move |e: FormEvent| {
                 e.prevent_default();
@@ -424,6 +476,7 @@ fn CreateAccount(busy: bool, on_send: EventHandler<Request>) -> Element {
                     summary: None,
                 });
             },
+            fieldset { class: "plain", disabled: processing.is_some(),
             div { class: "form-grid",
                 label { "New account"
                     span { class: "hint", "a-z, 0-9 and _" }
@@ -435,12 +488,13 @@ fn CreateAccount(busy: bool, on_send: EventHandler<Request>) -> Element {
                 }
             }
             div { class: "actions", Submit { busy, label: "Create account", primary: true } }
+            }
         }
     }
 }
 
 #[component]
-fn ClaimAuthor(busy: bool, on_send: EventHandler<Request>) -> Element {
+fn ClaimAuthor(busy: bool, processing: Option<String>, on_send: EventHandler<Request>) -> Element {
     let mut handle = use_signal(String::new);
     rsx! {
         form { class: "card",
@@ -449,17 +503,25 @@ fn ClaimAuthor(busy: bool, on_send: EventHandler<Request>) -> Element {
                 on_send.call(Request::ClaimAuthor { handle: handle().trim().to_owned() });
             },
             div { class: "card-header", h2 { "Claim an author account" } }
+            if let Some(a) = processing.clone() { Processing { action: a } }
+            fieldset { class: "plain", disabled: processing.is_some(),
             label { "Handle"
                 span { class: "hint", "An account the bridge made for you from a River room, a board or a directory. If its key is your persona's, it is yours at once; otherwise you get a text to post from it." }
                 input { r#type: "text", value: "{handle}", placeholder: "@you@room.bridge.example", oninput: move |e| handle.set(e.value()) }
             }
             div { class: "actions", Submit { busy, label: "Claim", primary: false } }
+            }
         }
     }
 }
 
 #[component]
-fn AccountCard(account: OwnedAccount, busy: bool, on_send: EventHandler<Request>) -> Element {
+fn AccountCard(
+    account: OwnedAccount,
+    busy: bool,
+    processing: Option<String>,
+    on_send: EventHandler<Request>,
+) -> Element {
     let a = account.clone();
     let mut display = use_signal(|| a.display_name.clone().unwrap_or_default());
     let mut summary = use_signal(|| a.summary.clone().unwrap_or_default());
@@ -474,6 +536,8 @@ fn AccountCard(account: OwnedAccount, busy: bool, on_send: EventHandler<Request>
     let (h1, h2, h3) = (handle.clone(), handle.clone(), handle.clone());
     rsx! {
         section { class: "card",
+            if let Some(a) = processing.clone() { Processing { action: a } }
+            fieldset { class: "plain", disabled: processing.is_some(),
             div { class: "card-header",
                 div { class: "title",
                     h2 { "{a.handle}" }
@@ -567,6 +631,7 @@ fn AccountCard(account: OwnedAccount, busy: bool, on_send: EventHandler<Request>
                 } else {
                     button { class: "danger", onclick: move |_| confirm.set(true), if a.claimed { "Release" } else { "Delete account" } }
                 }
+            }
             }
         }
     }

@@ -59,6 +59,12 @@ details summary { cursor: pointer; color: var(--muted); font-size: .9rem; margin
 .dev-warning strong { display: block; font-size: 1.15rem; margin-bottom: .2rem; color: #7a2e0e; }
 .dev-warning .icon { font-size: 1.6rem; line-height: 1; font-weight: 700; color: #dc6803; }
 
+/* An element with a request under way (portal) */
+.processing { display: flex; align-items: center; gap: .55rem; color: var(--info); background: #eff4ff; border: 1px solid #c7d7fe;
+  border-radius: 6px; padding: .5rem .8rem; margin: 0 0 .9rem; font-size: .9rem; font-weight: 550; }
+fieldset.plain { border: 0; padding: 0; margin: 0; min-width: 0; }
+fieldset.plain:disabled { opacity: .6; }
+
 /* A claim's proof text (portal) */
 .proof { flex-basis: 100%; background: #f8f9fc; border: 1px dashed var(--border-strong); border-radius: 6px; padding: .8rem 1rem; }
 .proof-text { display: inline-block; font-size: 1rem; padding: .35rem .6rem; user-select: all; }
