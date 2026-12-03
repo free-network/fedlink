@@ -12,6 +12,15 @@ pub const HEADLINE: &str = "fedlink: Feds? No, federation!";
 pub const TAGLINE: &str =
     "Give your Freenet presence an ActivityPub (Mastodon-compatible) presence on the internet.";
 
+/// A bridge someone runs for development: its accounts cannot federate.
+pub fn is_dev_domain(domain: &str) -> bool {
+    domain == "localhost" || domain.ends_with(".localhost")
+}
+
+/// The warning a development bridge's pages carry.
+pub const DEV_WARNING_TITLE: &str = "Development instance: not a public fedlink bridge";
+pub const DEV_WARNING: &str = "This is someone's development bridge (its domain is localhost). Accounts made here cannot federate with the fediverse and may disappear at any time. Do not rely on it.";
+
 /// The logo as a `data:` URL, for favicons.
 pub fn favicon() -> String {
     let mut out = String::from("data:image/svg+xml,");
@@ -31,6 +40,12 @@ pub fn favicon() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dev_domains() {
+        assert!(super::is_dev_domain("localhost") && super::is_dev_domain("ada.localhost"));
+        assert!(!super::is_dev_domain("bridge.example.org"));
+    }
+
     #[test]
     fn favicon_is_a_plain_data_url() {
         let f = super::favicon();

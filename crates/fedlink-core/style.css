@@ -53,6 +53,12 @@ pre { font: .8rem/1.5 ui-monospace, "SF Mono", Menlo, monospace; background: #0f
 .list li:first-child { border-top: 0; }
 details summary { cursor: pointer; color: var(--muted); font-size: .9rem; margin-top: .5rem; }
 
+/* A development bridge's warning: big, before everything else. */
+.dev-warning { background: #fffaeb; border: 2px solid #f79009; border-radius: var(--radius); padding: 1rem 1.25rem; margin: 0 0 1.5rem;
+  display: flex; gap: .9rem; align-items: flex-start; color: #7a2e0e; }
+.dev-warning strong { display: block; font-size: 1.15rem; margin-bottom: .2rem; color: #7a2e0e; }
+.dev-warning .icon { font-size: 1.6rem; line-height: 1; font-weight: 700; color: #dc6803; }
+
 /* Alerts and badges */
 .error, .alert { color: var(--danger); }
 .alert { background: #fef3f2; border: 1px solid #fecdca; border-radius: 6px; padding: .6rem .9rem; margin: 0 0 1rem; font-size: .92rem; }

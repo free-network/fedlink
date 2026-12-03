@@ -236,6 +236,12 @@ pub fn App() -> Element {
             span { class: "who", "{domain}" }
         }
         main { class: "page",
+            if brand::is_dev_domain(&domain) {
+                div { class: "dev-warning", role: "alert",
+                    span { class: "icon", aria_hidden: "true", "!" }
+                    div { strong { {brand::DEV_WARNING_TITLE} } {brand::DEV_WARNING} }
+                }
+            }
             div { class: "hero",
                 h1 { {brand::HEADLINE} }
                 p { {brand::TAGLINE} }

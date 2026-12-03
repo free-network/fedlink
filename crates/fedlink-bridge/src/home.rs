@@ -145,6 +145,7 @@ fn render(
 <body>
 <header class="topbar"><span class="logo" aria-hidden="true">{logo}</span><span class="product">fedlink</span>{context}</header>
 <main class="page">
+{dev}
 <div class="hero"><h1>{headline}</h1><p>{tagline}</p></div>
 {body}
 <p class="muted">Powered by <a href="https://github.com/free-network/fedlink">fedlink</a>.</p>
@@ -158,6 +159,15 @@ fn render(
         logo = fedlink_core::brand::LOGO_SVG,
         headline = fedlink_core::brand::HEADLINE,
         tagline = fedlink_core::brand::TAGLINE,
+        dev = if fedlink_core::brand::is_dev_domain(domain) {
+            format!(
+                r#"<div class="dev-warning" role="alert"><span class="icon" aria-hidden="true">!</span><div><strong>{}</strong>{}</div></div>"#,
+                fedlink_core::brand::DEV_WARNING_TITLE,
+                fedlink_core::brand::DEV_WARNING
+            )
+        } else {
+            String::new()
+        },
     )
 }
 
