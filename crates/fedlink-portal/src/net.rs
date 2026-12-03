@@ -400,6 +400,80 @@ impl Portal {
     }
 }
 
+/// The sources an account would post from, as the bridge will read them.
+#[derive(Clone, Default, PartialEq)]
+pub struct Sources {
+    pub site: Option<String>,
+    pub feed_path: Option<String>,
+    pub owner_key: Option<String>,
+    pub contract: Option<String>,
+}
+
+impl Portal {
+    /// Reads every source from the network with the bridge's own code
+    /// (`fedlink_extract`): what each holds, or why it does not work.
+    pub async fn test_sources(&self, s: &Sources) -> Result<Vec<String>, String> {
+        use freenet_stdlib::prelude::ContractInstanceId;
+        use std::str::FromStr;
+        let instance = |id: &str| {
+            ContractInstanceId::from_str(id).map_err(|e| format!("contract id {id}: {e}"))
+        };
+        let found = |what: String, f: fedlink_extract::Found| {
+            let mut line = format!("{what}: {} posts", f.posts);
+            if let Some(n) = f.newest.first() {
+                line.push_str(&format!(", newest \u{201c}{n}\u{201d}"));
+            }
+            line
+        };
+        let mut lines = Vec::new();
+        match (&s.site, &s.feed_path) {
+            (Some(site), Some(path)) => {
+                let state = self
+                    .site
+                    .get(instance(site)?)
+                    .await?
+                    .ok_or(format!("the website {site} is not on the network"))?;
+                let f = fedlink_extract::check_website(&state, path)
+                    .map_err(|e| format!("the website's feed: {e:#}"))?;
+                lines.push(found(format!("Feed {path}"), f));
+            }
+            (Some(_), None) => return Err("give the feed's path inside the website".into()),
+            (None, Some(_)) => return Err("give the website's contract id".into()),
+            (None, None) => {}
+        }
+        if let Some(owner) = &s.owner_key {
+            let state = match parse_key(owner) {
+                Ok(k) => {
+                    let id = *fedlink_core::contract_key(&k, fedlink_core::OUTBOX).id();
+                    self.site.get(id).await?
+                }
+                Err(_) => None,
+            };
+            let f = fedlink_extract::check_outbox(state.as_deref(), owner)
+                .map_err(|e| format!("the outbox: {e:#}"))?;
+            lines.push(if f.posts == 0 {
+                "Outbox: empty so far (your first post creates it)".into()
+            } else {
+                found("Outbox".into(), f)
+            });
+        }
+        if let Some(contract) = &s.contract {
+            let (state, params, code_hash) = self
+                .site
+                .get_contract(instance(contract)?)
+                .await?
+                .ok_or(format!("the contract {contract} is not on the network"))?;
+            let (kind, f) = fedlink_extract::check_contract(contract, &code_hash, &state, &params)
+                .map_err(|e| format!("{e:#}"))?;
+            lines.push(found(kind, f));
+        }
+        if lines.is_empty() {
+            return Err("fill in a source first".into());
+        }
+        Ok(lines)
+    }
+}
+
 /// Tells the node's shell (our parent frame, if any) `{__freenet_shell__, type, field}`.
 pub fn to_shell(kind: &str, field: &str, value: &str) {
     let w = window();

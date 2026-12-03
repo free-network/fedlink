@@ -89,6 +89,11 @@ the bridge publishes a Freenet page where people get accounts themselves:
    per persona, never changed; a second request is refused at once), and create
    accounts on it (`@blog@ada.bridge.example.org`). Each account links a
    website feed, an owner outbox, or one of their single-author contracts.
+   Linking a source has a mandatory test: the portal reads it in the browser
+   with the bridge's own code (`fedlink-extract`: the feed parser and
+   clover-extract), shows what it found, and only then lets it be saved. The
+   bridge reads it again before linking (it does the same for sources the
+   admin adds).
 3. They can claim an author account the bridge made on an extractor
    subdomain. If the author's key is the persona's own (Radica, asocial), the
    claim goes through at once. Otherwise the portal shows a proof text to post

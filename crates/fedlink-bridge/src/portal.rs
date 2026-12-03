@@ -664,7 +664,7 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
 
 /// What a test of an account's sources found.
 #[derive(Default)]
-struct Tested {
+pub struct Tested {
     website: Option<fedlink_extract::Found>,
     outbox: Option<fedlink_extract::Found>,
     contract: Option<(String, fedlink_extract::Found)>,
@@ -693,7 +693,7 @@ impl Tested {
 /// Reads every source of `c` from the network, as the bridge will: a
 /// website's feed, an owner's outbox, a single-author contract. The reason
 /// if one fails.
-async fn test_sources(app: &App, c: &SourceConfig) -> Result<Result<Tested, String>> {
+pub async fn test_sources(app: &App, c: &SourceConfig) -> Result<Result<Tested, String>> {
     use std::str::FromStr;
     let mut t = Tested::default();
     let instance =

@@ -37,6 +37,46 @@ impl Site {
         Self::default()
     }
 
+    /// A contract's state, parameters and code hash (base58); `None` if the
+    /// network does not have it.
+    pub async fn get_contract(
+        &self,
+        id: ContractInstanceId,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>, String)>, String> {
+        let answer = self
+            .node
+            .request(ClientRequest::ContractOp(ContractRequest::Get {
+                key: id,
+                return_contract_code: true,
+                subscribe: false,
+                blocking_subscribe: false,
+            }))
+            .await;
+        match answer {
+            Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+                key,
+                contract: Some(contract),
+                state,
+            })) if *key.id() == id => Ok(Some((
+                state.to_vec(),
+                contract.params().into_bytes(),
+                key.encoded_code_hash(),
+            ))),
+            Ok(HostResponse::ContractResponse(ContractResponse::NotFound { .. })) => Ok(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::RequestError(RequestError::ContractError(
+                        ContractError::MissingContract { .. }
+                    ))
+                ) =>
+            {
+                Ok(None)
+            }
+            other => Err(unexpected("GET", other)),
+        }
+    }
+
     /// A contract's state; `None` if the network does not have it.
     pub async fn get(&self, id: ContractInstanceId) -> Result<Option<Vec<u8>>, String> {
         let answer = self

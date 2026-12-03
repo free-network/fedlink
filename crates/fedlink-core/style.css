@@ -65,6 +65,12 @@ details summary { cursor: pointer; color: var(--muted); font-size: .9rem; margin
 fieldset.plain { border: 0; padding: 0; margin: 0; min-width: 0; }
 fieldset.plain:disabled { opacity: .6; }
 
+/* A source test's result (portal) */
+.test { border-radius: 6px; padding: .6rem .9rem; margin: 1rem 0 0; font-size: .9rem; }
+.test ul { margin: .3rem 0 0; padding-left: 1.2rem; }
+.test.ok { background: #ecfdf3; border: 1px solid #abefc6; color: #05603a; }
+.test.err { background: #fef3f2; border: 1px solid #fecdca; color: var(--danger); }
+
 /* A claim's proof text (portal) */
 .proof { flex-basis: 100%; background: #f8f9fc; border: 1px dashed var(--border-strong); border-radius: 6px; padding: .8rem 1rem; }
 .proof-text { display: inline-block; font-size: 1rem; padding: .35rem .6rem; user-select: all; }

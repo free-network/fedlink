@@ -15,6 +15,9 @@ Crates:
   `source.domain`; `ap::account_host` / `ap::account_name` map between the two.
 - `fedlink-cli` (`fedlink`), `fedlink-admin` (Dioxus), `fedlink-site` (browser
   widget, Rust API, and the `FedlinkSite` TS API in `js.rs`), `fedlink-delegate` (owner key on the node).
+- `fedlink-extract` (AGPL): reading sources (website feeds, outboxes,
+  clover-extract contracts) and the extractor-kind allowlists, shared by the
+  bridge and the portal so both test a source the same way.
 - Portal (AGPL, uses viso-auth): `fedlink-portal` (Dioxus page the bridge
   publishes), `fedlink-meta-contract` (registrations), `fedlink-bridge/src/portal.rs`
   (publishing, requests). Protocol types: `fedlink_core::portal`.

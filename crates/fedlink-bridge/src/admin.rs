@@ -224,11 +224,27 @@ fn check(config: &SourceConfig) -> Result<(), ApiError> {
     }
 }
 
+/// A website feed or owner outbox must read before it is saved (a
+/// multi-user contract is read by its first sync).
+async fn test(app: &App, config: &SourceConfig) -> Result<(), ApiError> {
+    if config.contract.is_some() || !config.enabled {
+        return Ok(());
+    }
+    match portal::test_sources(app, config).await? {
+        Ok(_) => Ok(()),
+        Err(reason) => Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("testing the sources: {reason}"),
+        )),
+    }
+}
+
 async fn create(
     State(app): AppState,
     Json(config): Json<SourceConfig>,
 ) -> Result<StatusCode, ApiError> {
     check(&config)?;
+    test(&app, &config).await?;
     if app.db.source(&config.name).await?.is_some() {
         return Err(ApiError(
             StatusCode::CONFLICT,
@@ -256,6 +272,7 @@ async fn update(
         ));
     }
     check(&config)?;
+    test(&app, &config).await?;
     if !app.db.update_source(&config).await? {
         return Err(ApiError(StatusCode::NOT_FOUND, format!("no source {name}")));
     }

@@ -228,7 +228,7 @@ pub fn App() -> Element {
                     },
                 }
                 for a in state.accounts.clone() {
-                    AccountCard { key: "{a.handle}", processing: on_account(&a.handle), account: a, busy, on_send: send }
+                    AccountCard { key: "{a.handle}", processing: on_account(&a.handle), account: a, busy, portal, on_send: send }
                 }
                 ClaimAuthor { busy, processing: claiming.clone(), on_send: send }
                 if !requests().is_empty() {
@@ -538,6 +538,7 @@ fn AccountCard(
     account: OwnedAccount,
     busy: bool,
     processing: Option<String>,
+    portal: Signal<Option<Rc<Portal>>>,
     on_send: EventHandler<Request>,
 ) -> Element {
     let a = account.clone();
@@ -549,6 +550,26 @@ fn AccountCard(
     let mut owner = use_signal(|| a.owner_key.clone().unwrap_or_default());
     let mut contract = use_signal(|| a.contract.clone().unwrap_or_default());
     let mut kind = use_signal(|| SourceKind::of(&a));
+    // The sources as they would be sent: only the chosen kind's fields.
+    let chosen = move || {
+        let k = kind();
+        net::Sources {
+            site: opt(site()).filter(|_| k.website()),
+            feed_path: opt(feed()).filter(|_| k.website()),
+            owner_key: opt(owner()).filter(|_| k.outbox()),
+            contract: opt(contract()).filter(|_| k == SourceKind::Contract),
+        }
+    };
+    // The last test: of which sources, and what it found (or why it failed).
+    let mut tested = use_signal(|| None::<(net::Sources, Result<Vec<String>, String>)>);
+    let mut testing = use_signal(|| false);
+    // Saving needs a passing test of exactly what is filled in now.
+    let passed = move || {
+        tested
+            .read()
+            .as_ref()
+            .is_some_and(|(s, r)| *s == chosen() && r.is_ok())
+    };
     let mut confirm = use_signal(|| false);
     let handle = a.handle.clone();
     let (h1, h2, h3) = (handle.clone(), handle.clone(), handle.clone());
@@ -595,14 +616,16 @@ fn AccountCard(
                 form {
                     onsubmit: move |e: FormEvent| {
                         e.prevent_default();
-                        // Only the chosen kind's fields are sent.
-                        let k = kind();
+                        if !passed() {
+                            return;
+                        }
+                        let s = chosen();
                         on_send.call(Request::LinkSources {
                             handle: h2.clone(),
-                            site: opt(site()).filter(|_| k.website()),
-                            feed_path: opt(feed()).filter(|_| k.website()),
-                            owner_key: opt(owner()).filter(|_| k.outbox()),
-                            contract: opt(contract()).filter(|_| k == SourceKind::Contract),
+                            site: s.site,
+                            feed_path: s.feed_path,
+                            owner_key: s.owner_key,
+                            contract: s.contract,
                         });
                     },
                     h3 { "Sources" }
@@ -639,7 +662,45 @@ fn AccountCard(
                         span { class: "hint", "A Freebird or Radica feed, a Pixie album, a website" }
                         input { r#type: "text", value: "{contract}", disabled: kind() != SourceKind::Contract, oninput: move |e| contract.set(e.value()) }
                     }
-                    div { class: "actions", Submit { busy, label: "Save sources", primary: false } }
+                    if let Some((s, result)) = tested() {
+                        if s == chosen() {
+                            match result {
+                                Ok(lines) => rsx! {
+                                    div { class: "test ok", role: "status",
+                                        strong { "Test passed" }
+                                        ul { for l in lines { li { "{l}" } } }
+                                    }
+                                },
+                                Err(e) => rsx! {
+                                    div { class: "test err", role: "alert", strong { "Test failed: " } "{e}" }
+                                },
+                            }
+                        }
+                    }
+                    div { class: "actions",
+                        button {
+                            r#type: "button",
+                            disabled: testing() || busy,
+                            onclick: move |_| async move {
+                                let Some(p) = portal() else { return };
+                                testing.set(true);
+                                let s = chosen();
+                                let result = p.test_sources(&s).await;
+                                tested.set(Some((s, result)));
+                                testing.set(false);
+                            },
+                            if testing() { Spinner {} }
+                            "Test sources"
+                        }
+                        button { class: "primary", r#type: "submit", disabled: busy || !passed(),
+                            title: if passed() { "" } else { "Test the sources first" },
+                            if busy { Spinner {} }
+                            "Save sources"
+                        }
+                        if !passed() {
+                            span { class: "muted", "Saving needs a passing test of these sources." }
+                        }
+                    }
                 }
             }
             div { class: "actions", style: "margin-top: 1.25rem",
