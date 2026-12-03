@@ -4,28 +4,10 @@
 use std::rc::Rc;
 
 use dioxus::prelude::*;
+use fedlink_core::brand;
 use fedlink_core::portal::{Config, Outcome, OwnedAccount, PersonaState, Request};
 
 use crate::net::{self, Identity, Portal};
-
-const CSS: &str = r#"
-body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 2rem auto; padding: 0 1rem; color: #222; }
-h1 { margin: 0; }
-.brand { display: flex; align-items: center; gap: .8rem; }
-.logo { width: 56px; height: 56px; flex: none; }
-.logo svg { width: 100%; height: 100%; }
-.tag { font-size: 1.1rem; margin-top: .2rem; }
-.muted { color: #666; }
-.error { color: #b00020; }
-.card { border: 1px solid #ddd; border-radius: 6px; padding: .8rem 1rem; margin: 1rem 0; }
-.row { display: flex; justify-content: space-between; gap: 1rem; align-items: baseline; flex-wrap: wrap; }
-label { display: block; margin: .4rem 0; }
-input[type=text], textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: .35rem; }
-button { font: inherit; padding: .3rem .8rem; margin-right: .4rem; cursor: pointer; }
-button.primary { background: #2a5db0; color: white; border: 1px solid #2a5db0; border-radius: 4px; }
-ul.requests { padding-left: 1.2rem; }
-@media (prefers-color-scheme: dark) { body { background: #161616; color: #ddd; } .card { border-color: #333; } .muted { color: #999; } }
-"#;
 
 #[derive(Clone, PartialEq)]
 enum Phase {
@@ -49,6 +31,11 @@ async fn sleep(ms: i32) {
 }
 
 #[component]
+fn Spinner() -> Element {
+    rsx! { span { class: "spinner", aria_hidden: "true" } }
+}
+
+#[component]
 pub fn App() -> Element {
     let mut phase = use_signal(|| Phase::Loading("Connecting to your node…"));
     let mut portal = use_signal(|| None::<Rc<Portal>>);
@@ -57,10 +44,12 @@ pub fn App() -> Element {
     let mut me = use_signal(|| None::<PersonaState>);
     let mut requests = use_signal(Requests::new);
     let mut notice = use_signal(|| None::<String>);
+    // A request is being written to the node.
+    let mut sending = use_signal(|| false);
     // Bumped to poll at once (after sending a request).
     let mut poke = use_signal(|| 0u32);
     // The shell's tab shows its own icon unless told ours.
-    let favicon = use_hook(fedlink_core::brand::favicon);
+    let favicon = use_hook(brand::favicon);
     use_hook({
         let f = favicon.clone();
         move || net::to_shell("favicon", "href", &f)
@@ -128,10 +117,12 @@ pub fn App() -> Element {
         let (Some(p), Some(id)) = (portal(), identity()) else {
             return;
         };
+        sending.set(true);
         match p.send(&id, &r).await {
             Ok(_) => notice.set(None),
             Err(e) => notice.set(Some(e)),
         }
+        sending.set(false);
         poke += 1;
     };
 
@@ -140,16 +131,22 @@ pub fn App() -> Element {
         .map(|c| c.domain)
         .or_else(|| portal().map(|p| p.instance.domain.clone()))
         .unwrap_or_default();
+    let busy = sending();
     let body = match phase() {
-        Phase::Loading(what) => rsx! { p { class: "muted", "{what}" } },
-        Phase::Failed(e) => rsx! { p { class: "error", "{e}" } },
+        Phase::Loading(what) => rsx! {
+            div { class: "loading", span { class: "spinner big", aria_hidden: "true" } "{what}" }
+        },
+        Phase::Failed(e) => rsx! { p { class: "alert", role: "alert", "{e}" } },
         Phase::SignedOut => rsx! {
-            div { class: "card",
-                p { "Sign in with your Viso persona. A verified badge (GitHub, Google or a Freenet ghostkey) is needed to get accounts here." }
+            section { class: "card",
+                div { class: "card-header", h2 { "Sign in" } }
+                p { style: "margin-top: 0", "Sign in with your Viso persona. A verified badge (GitHub, Google or a Freenet ghostkey) is needed to get accounts here." }
                 button {
                     class: "primary",
                     onclick: move |_| async move {
-                        if let Some(p) = portal() && let Err(e) = p.sign_in().await {
+                        if let Some(p) = portal()
+                            && let Err(e) = p.sign_in().await
+                        {
                             notice.set(Some(e));
                         }
                     },
@@ -158,41 +155,46 @@ pub fn App() -> Element {
             }
         },
         Phase::NoBadge => rsx! {
-            div { class: "card",
-                p { "Your Viso persona has no verified badge yet. Get one in Viso (GitHub, Google or ghostkey), then reload this page." }
+            section { class: "card",
+                div { class: "card-header",
+                    h2 { "A badge is needed" }
+                    span { class: "badge warn", "No badge" }
+                }
+                p { style: "margin-top: 0", "Your Viso persona has no verified badge yet. Get one in Viso (GitHub, Google or ghostkey), then reload this page." }
                 SignOut { portal, phase }
             }
         },
         Phase::Ready => {
             let state = me().unwrap_or_default();
             rsx! {
-                if let Some(c) = config() {
-                    p { class: "muted",
-                        if c.approvals { "New subdomains and accounts are approved by the bridge's admin." } else { "Requests are carried out at once." }
-                    }
-                }
                 match state.subdomain.clone() {
-                    None => rsx! { ClaimSubdomain { domain: domain.clone(), on_send: send } },
+                    None => rsx! { ClaimSubdomain { domain: domain.clone(), busy, on_send: send } },
                     Some(sub) => rsx! {
-                        div { class: "card",
-                            div { class: "row",
-                                strong { "{sub}.{domain}" }
-                                a { href: "https://{sub}.{domain}/", target: "_blank", "public page" }
+                        section { class: "card",
+                            div { class: "card-header",
+                                div { class: "title",
+                                    h2 { "{sub}.{domain}" }
+                                    span { class: "badge ok", "Your subdomain" }
+                                }
+                                a { class: "button", href: "https://{sub}.{domain}/", target: "_blank", "Public page" }
                             }
-                            CreateAccount { on_send: send }
+                            CreateAccount { busy, on_send: send }
                         }
                     },
                 }
                 for a in state.accounts.clone() {
-                    AccountCard { key: "{a.handle}", account: a, on_send: send }
+                    AccountCard { key: "{a.handle}", account: a, busy, on_send: send }
                 }
-                ClaimAuthor { on_send: send }
+                ClaimAuthor { busy, on_send: send }
                 if !requests().is_empty() {
-                    div { class: "card",
-                        strong { "Your requests" }
-                        ul { class: "requests",
+                    section { class: "card",
+                        div { class: "card-header", h2 { "Your requests" } }
+                        ul { class: "list",
                             for (id, r, o) in requests() {
-                                li { key: "{id}", {describe(&r)} " · " span { class: "muted", {outcome(&o)} } }
+                                li { key: "{id}",
+                                    span { {describe(&r)} }
+                                    OutcomeBadge { outcome: o }
+                                }
                             }
                         }
                     }
@@ -203,16 +205,27 @@ pub fn App() -> Element {
     };
 
     rsx! {
-        document::Style { {CSS} }
+        document::Style { {brand::CSS} }
         document::Link { rel: "icon", href: favicon }
-        main {
-            div { class: "brand",
-                div { class: "logo", aria_hidden: "true", dangerous_inner_html: fedlink_core::brand::LOGO_SVG }
-                h1 { "Feds? No, federation." }
+        header { class: "topbar",
+            span { class: "logo", aria_hidden: "true", dangerous_inner_html: brand::LOGO_SVG }
+            span { class: "product", "fedlink" }
+            span { class: "context", "Portal" }
+            span { class: "spacer" }
+            span { class: "who", "{domain}" }
+        }
+        main { class: "page",
+            div { class: "hero",
+                h1 { {brand::HEADLINE} }
+                p { {brand::TAGLINE} }
+                if let Some(c) = config() {
+                    p { class: "muted",
+                        if c.approvals { "New subdomains and accounts are approved by the bridge's admin." } else { "Requests are carried out at once." }
+                    }
+                }
             }
-            p { class: "tag", "Give your Freenet presence an ActivityPub (Mastodon-compatible) presence on the internet." }
             if let Some(n) = notice() {
-                p { class: "error", "{n}" }
+                p { class: "alert", role: "alert", "{n}" }
             }
             {body}
         }
@@ -221,22 +234,31 @@ pub fn App() -> Element {
 
 fn describe(r: &Request) -> String {
     match r {
-        Request::ClaimSubdomain { name } => format!("subdomain {name}"),
-        Request::CreateAccount { name, .. } => format!("new account {name}"),
-        Request::UpdateProfile { handle, .. } => format!("profile of {handle}"),
-        Request::DeleteAccount { handle } => format!("delete {handle}"),
-        Request::LinkSources { handle, .. } => format!("sources of {handle}"),
-        Request::ClaimAuthor { handle } => format!("claim {handle}"),
+        Request::ClaimSubdomain { name } => format!("Subdomain {name}"),
+        Request::CreateAccount { name, .. } => format!("New account {name}"),
+        Request::UpdateProfile { handle, .. } => format!("Profile of {handle}"),
+        Request::DeleteAccount { handle } => format!("Delete {handle}"),
+        Request::LinkSources { handle, .. } => format!("Sources of {handle}"),
+        Request::ClaimAuthor { handle } => format!("Claim {handle}"),
     }
 }
 
-fn outcome(o: &Option<Outcome>) -> String {
-    match o {
-        None => "sent, waiting for the bridge".into(),
-        Some(Outcome::Pending) => "waiting for the admin".into(),
-        Some(Outcome::Done { detail }) => format!("done: {detail}"),
-        Some(Outcome::Rejected { reason }) => format!("rejected: {reason}"),
-        Some(Outcome::Failed { error }) => format!("failed: {error}"),
+#[component]
+fn OutcomeBadge(outcome: Option<Outcome>) -> Element {
+    match outcome {
+        None => rsx! { span { class: "badge info", Spinner {} "Sent, waiting for the bridge" } },
+        Some(Outcome::Pending) => {
+            rsx! { span { class: "badge warn", Spinner {} "Waiting for the admin" } }
+        }
+        Some(Outcome::Done { detail }) => {
+            rsx! { span { class: "badge ok", title: "{detail}", "Done: {detail}" } }
+        }
+        Some(Outcome::Rejected { reason }) => {
+            rsx! { span { class: "badge err", title: "{reason}", "Rejected: {reason}" } }
+        }
+        Some(Outcome::Failed { error }) => {
+            rsx! { span { class: "badge err", title: "{error}", "Failed: {error}" } }
+        }
     }
 }
 
@@ -260,8 +282,19 @@ fn SignOut(portal: Signal<Option<Rc<Portal>>>, phase: Signal<Phase>) -> Element 
     }
 }
 
+/// The submit button of a request form.
 #[component]
-fn ClaimSubdomain(domain: String, on_send: EventHandler<Request>) -> Element {
+fn Submit(busy: bool, label: &'static str, primary: bool) -> Element {
+    rsx! {
+        button { class: if primary { "primary" } else { "" }, r#type: "submit", disabled: busy,
+            if busy { Spinner {} }
+            "{label}"
+        }
+    }
+}
+
+#[component]
+fn ClaimSubdomain(domain: String, busy: bool, on_send: EventHandler<Request>) -> Element {
     let mut name = use_signal(String::new);
     rsx! {
         form { class: "card",
@@ -269,16 +302,18 @@ fn ClaimSubdomain(domain: String, on_send: EventHandler<Request>) -> Element {
                 e.prevent_default();
                 on_send.call(Request::ClaimSubdomain { name: name().trim().to_owned() });
             },
-            label { "Choose your subdomain (a-z, 0-9, _): your accounts will be @name@" strong { "{name}.{domain}" }
+            div { class: "card-header", h2 { "Choose your subdomain" } }
+            label { "Subdomain"
+                span { class: "hint", "a-z, 0-9 and _. Your accounts will be @name@" strong { "{name}.{domain}" } }
                 input { r#type: "text", value: "{name}", oninput: move |e| name.set(e.value()) }
             }
-            button { class: "primary", r#type: "submit", "Ask for it" }
+            div { class: "actions", Submit { busy, label: "Request subdomain", primary: true } }
         }
     }
 }
 
 #[component]
-fn CreateAccount(on_send: EventHandler<Request>) -> Element {
+fn CreateAccount(busy: bool, on_send: EventHandler<Request>) -> Element {
     let mut name = use_signal(String::new);
     let mut display = use_signal(String::new);
     rsx! {
@@ -291,19 +326,23 @@ fn CreateAccount(on_send: EventHandler<Request>) -> Element {
                     summary: None,
                 });
             },
-            label { "New account name (a-z, 0-9, _)"
-                input { r#type: "text", value: "{name}", oninput: move |e| name.set(e.value()) }
+            div { class: "form-grid",
+                label { "New account"
+                    span { class: "hint", "a-z, 0-9 and _" }
+                    input { r#type: "text", value: "{name}", oninput: move |e| name.set(e.value()) }
+                }
+                label { "Display name"
+                    span { class: "hint", "Shown on its profile" }
+                    input { r#type: "text", value: "{display}", oninput: move |e| display.set(e.value()) }
+                }
             }
-            label { "Display name"
-                input { r#type: "text", value: "{display}", oninput: move |e| display.set(e.value()) }
-            }
-            button { class: "primary", r#type: "submit", "Create account" }
+            div { class: "actions", Submit { busy, label: "Create account", primary: true } }
         }
     }
 }
 
 #[component]
-fn ClaimAuthor(on_send: EventHandler<Request>) -> Element {
+fn ClaimAuthor(busy: bool, on_send: EventHandler<Request>) -> Element {
     let mut handle = use_signal(String::new);
     rsx! {
         form { class: "card",
@@ -311,16 +350,18 @@ fn ClaimAuthor(on_send: EventHandler<Request>) -> Element {
                 e.prevent_default();
                 on_send.call(Request::ClaimAuthor { handle: handle().trim().to_owned() });
             },
-            label { "Is an account the bridge made from a Freenet contract (a River room, a feed, …) yours? Claim it by handle:"
+            div { class: "card-header", h2 { "Claim an author account" } }
+            label { "Handle"
+                span { class: "hint", "An account the bridge made for you from a River room, a board or a directory" }
                 input { r#type: "text", value: "{handle}", placeholder: "@you@room.bridge.example", oninput: move |e| handle.set(e.value()) }
             }
-            button { r#type: "submit", "Claim" }
+            div { class: "actions", Submit { busy, label: "Claim", primary: false } }
         }
     }
 }
 
 #[component]
-fn AccountCard(account: OwnedAccount, on_send: EventHandler<Request>) -> Element {
+fn AccountCard(account: OwnedAccount, busy: bool, on_send: EventHandler<Request>) -> Element {
     let a = account.clone();
     let mut display = use_signal(|| a.display_name.clone().unwrap_or_default());
     let mut summary = use_signal(|| a.summary.clone().unwrap_or_default());
@@ -333,10 +374,23 @@ fn AccountCard(account: OwnedAccount, on_send: EventHandler<Request>) -> Element
     let handle = a.handle.clone();
     let (h1, h2, h3) = (handle.clone(), handle.clone(), handle.clone());
     rsx! {
-        div { class: "card",
-            div { class: "row",
-                strong { "{a.handle}" }
-                span { class: "muted", "{a.posts} posts · {a.followers} followers" if a.claimed { " · claimed" } }
+        section { class: "card",
+            div { class: "card-header",
+                div { class: "title",
+                    h2 { "{a.handle}" }
+                    if a.claimed {
+                        span { class: "badge info", "Claimed" }
+                    } else if a.enabled {
+                        span { class: "badge ok", "Enabled" }
+                    } else {
+                        span { class: "badge neutral", "Disabled" }
+                    }
+                    if let Some(k) = &a.kind { span { class: "badge info", "{k}" } }
+                }
+            }
+            div { class: "stats",
+                div { class: "stat", span { class: "n", "{a.posts}" } span { class: "l", "Posts" } }
+                div { class: "stat", span { class: "n", "{a.followers}" } span { class: "l", "Followers" } }
             }
             form {
                 onsubmit: move |e: FormEvent| {
@@ -348,12 +402,13 @@ fn AccountCard(account: OwnedAccount, on_send: EventHandler<Request>) -> Element
                         enabled: enabled(),
                     });
                 },
+                h3 { "Profile" }
                 label { "Display name" input { r#type: "text", value: "{display}", oninput: move |e| display.set(e.value()) } }
-                label { "Profile text (HTML)" textarea { rows: 2, value: "{summary}", oninput: move |e| summary.set(e.value()) } }
+                label { "Profile text" span { class: "hint", "HTML" } textarea { rows: 2, value: "{summary}", oninput: move |e| summary.set(e.value()) } }
                 if !a.claimed {
-                    label { input { r#type: "checkbox", checked: enabled(), onchange: move |e| enabled.set(e.checked()) } " Enabled" }
+                    label { class: "check", input { r#type: "checkbox", checked: enabled(), onchange: move |e| enabled.set(e.checked()) } "Enabled" }
                 }
-                button { r#type: "submit", "Save profile" }
+                div { class: "actions", Submit { busy, label: "Save profile", primary: false } }
             }
             if !a.claimed {
                 form {
@@ -367,25 +422,29 @@ fn AccountCard(account: OwnedAccount, on_send: EventHandler<Request>) -> Element
                             contract: opt(contract()),
                         });
                     },
-                    label { "Freenet website (contract id)" input { r#type: "text", value: "{site}", oninput: move |e| site.set(e.value()) } }
-                    label { "Feed path inside the website" input { r#type: "text", value: "{feed}", placeholder: "feed.xml", oninput: move |e| feed.set(e.value()) } }
-                    label { "Owner public key (posts from its outbox)" input { r#type: "text", value: "{owner}", oninput: move |e| owner.set(e.value()) } }
-                    p { class: "muted", "Or instead of those:" }
-                    label {
-                        "A Freenet contract of yours to extract: a Freebird or Radica feed, a Pixie album, a website"
-                        if let Some(k) = &a.kind { span { class: "muted", " (now: {k})" } }
+                    h3 { "Sources" }
+                    div { class: "form-grid",
+                        label { "Freenet website" span { class: "hint", "Contract instance id" } input { r#type: "text", value: "{site}", oninput: move |e| site.set(e.value()) } }
+                        label { "Feed path" span { class: "hint", "Inside the website" } input { r#type: "text", value: "{feed}", placeholder: "feed.xml", oninput: move |e| feed.set(e.value()) } }
+                    }
+                    label { "Owner public key" span { class: "hint", "Posts from its outbox" } input { r#type: "text", value: "{owner}", oninput: move |e| owner.set(e.value()) } }
+                    label { "Or a contract of yours to extract"
+                        span { class: "hint", "A Freebird or Radica feed, a Pixie album, a website" }
                         input { r#type: "text", value: "{contract}", oninput: move |e| contract.set(e.value()) }
                     }
-                    button { r#type: "submit", "Save sources" }
+                    div { class: "actions", Submit { busy, label: "Save sources", primary: false } }
                 }
             }
-            if confirm() {
-                button { onclick: move |_| on_send.call(Request::DeleteAccount { handle: h3.clone() }),
-                    if a.claimed { "Really release it" } else { "Really delete it" }
+            div { class: "actions", style: "margin-top: 1.25rem",
+                if confirm() {
+                    button { class: "danger", disabled: busy, onclick: move |_| on_send.call(Request::DeleteAccount { handle: h3.clone() }),
+                        if busy { Spinner {} }
+                        if a.claimed { "Really release it" } else { "Really delete it" }
+                    }
+                    button { onclick: move |_| confirm.set(false), "Keep" }
+                } else {
+                    button { class: "danger", onclick: move |_| confirm.set(true), if a.claimed { "Release" } else { "Delete account" } }
                 }
-                button { onclick: move |_| confirm.set(false), "Keep" }
-            } else {
-                button { onclick: move |_| confirm.set(true), if a.claimed { "Release" } else { "Delete" } }
             }
         }
     }

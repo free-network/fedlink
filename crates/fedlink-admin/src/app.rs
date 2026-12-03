@@ -5,32 +5,6 @@ use fedlink_core::admin::{
 use fedlink_core::portal::Request as PortalRequestKind;
 use gloo_net::http::{Request, Response};
 
-const CSS: &str = r#"
-body { font-family: system-ui, sans-serif; margin: 0; background: #f6f6f4; color: #1d1d1b; }
-main { max-width: 64rem; margin: 0 auto; padding: 1.5rem; }
-.brand { display: flex; align-items: center; gap: .6rem; }
-.logo { width: 40px; height: 40px; flex: none; display: inline-block; }
-.logo svg { width: 100%; height: 100%; display: block; }
-header { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
-h1 { font-size: 1.4rem; margin: 0; }
-code { font-size: .85em; background: #ecebe6; padding: .1em .3em; border-radius: 3px; word-break: break-all; }
-pre { background: #ecebe6; padding: .6rem; border-radius: 4px; white-space: pre-wrap; word-break: break-all; font-size: .8rem; }
-.card { background: #fff; border: 1px solid #deddd6; border-radius: 6px; padding: 1rem; margin: 1rem 0; }
-.row { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; flex-wrap: wrap; }
-.muted { color: #6b6a63; font-size: .9rem; }
-.error { color: #a4161a; }
-.stats span { margin-right: 1rem; }
-.accounts { margin: .3rem 0 0; padding-left: 1.2rem; }
-.pending { margin: .3rem 0; }
-button { font: inherit; padding: .35rem .8rem; border: 1px solid #b9b8af; border-radius: 4px; background: #fff; cursor: pointer; }
-button.primary { background: #2b4c7e; border-color: #2b4c7e; color: #fff; }
-button.danger { color: #a4161a; }
-form label { display: block; margin: .6rem 0; }
-form input[type=text], form textarea, form select { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: .35rem; }
-.actions { display: flex; gap: .5rem; margin-top: .8rem; }
-"#;
-
-/// An error body from the API, or a transport failure.
 async fn check(resp: Result<Response, gloo_net::Error>) -> Result<Response, String> {
     let resp = resp.map_err(|e| e.to_string())?;
     if resp.ok() {
@@ -106,28 +80,44 @@ struct Editing {
 }
 
 #[component]
+fn Spinner() -> Element {
+    rsx! { span { class: "spinner", aria_hidden: "true" } }
+}
+
+#[component]
 pub fn App() -> Element {
     let mut status = use_resource(load);
     let mut editing = use_signal(|| None::<Editing>);
     let mut notice = use_signal(|| None::<String>);
+    let mut syncing = use_signal(|| false);
+    let domain = match &*status.read() {
+        Some(Ok(s)) => s.domain.clone(),
+        _ => String::new(),
+    };
 
     let content = match &*status.read() {
-        None => rsx! { p { class: "muted", "Loading…" } },
-        Some(Err(e)) => rsx! { p { class: "error", "Cannot reach the bridge: {e}" } },
+        None => {
+            rsx! { div { class: "loading", span { class: "spinner big", aria_hidden: "true" } "Loading the bridge…" } }
+        }
+        Some(Err(e)) => rsx! { p { class: "alert", "Cannot reach the bridge: {e}" } },
         Some(Ok(s)) => {
             let s = s.clone();
             rsx! {
-                header {
-                    h1 { class: "brand",
-                        span { class: "logo", aria_hidden: "true", dangerous_inner_html: fedlink_core::brand::LOGO_SVG }
-                        "fedlink bridge · {s.domain}"
+                div { class: "page-header",
+                    div {
+                        h1 { "Sources" }
+                        p { "Inbox key " code { "{s.bridge_key}" } }
                     }
                     div { class: "actions",
                         button {
+                            disabled: syncing(),
                             onclick: move |_| async move {
+                                syncing.set(true);
                                 notice.set(sync_now().await.err());
                                 status.restart();
+                                syncing.set(false);
                             },
+                            if syncing() { Spinner {} }
                             "Sync now"
                         }
                         button {
@@ -140,9 +130,8 @@ pub fn App() -> Element {
                         }
                     }
                 }
-                p { class: "muted", "Inbox key: " code { "{s.bridge_key}" } }
                 if let Some(n) = notice() {
-                    p { class: "error", "{n}" }
+                    p { class: "alert", role: "alert", "{n}" }
                 }
                 if let Some(e) = editing() {
                     SourceForm {
@@ -166,7 +155,9 @@ pub fn App() -> Element {
                     }
                 }
                 if s.sources.is_empty() {
-                    p { class: "muted", "No sources yet. Add a Freenet site with a feed, an owner outbox, or any contract to extract." }
+                    div { class: "card",
+                        p { class: "muted", "No sources yet. Add a Freenet site with a feed, an owner outbox, or a multi-user contract to extract." }
+                    }
                 }
                 for source in s.sources.clone() {
                     SourceCard {
@@ -185,9 +176,16 @@ pub fn App() -> Element {
     };
 
     rsx! {
-        document::Style { {CSS} }
+        document::Style { {fedlink_core::brand::CSS} }
         document::Link { rel: "icon", href: fedlink_core::brand::favicon() }
-        main { {content} }
+        header { class: "topbar",
+            span { class: "logo", aria_hidden: "true", dangerous_inner_html: fedlink_core::brand::LOGO_SVG }
+            span { class: "product", "fedlink" }
+            span { class: "context", "Bridge admin" }
+            span { class: "spacer" }
+            span { class: "who", "{domain}" }
+        }
+        main { class: "page", {content} }
     }
 }
 
@@ -199,10 +197,11 @@ fn SourceCard(
     on_delete: EventHandler<String>,
 ) -> Element {
     let mut confirm = use_signal(|| false);
+    let mut deleting = use_signal(|| false);
     let mut show_embed = use_signal(|| false);
     let c = source.config.clone();
     let last_sync = source.last_sync.map(ago).unwrap_or_else(|| "never".into());
-    // An extracted contract's replies land in its accounts' inboxes; the group's is shown.
+    // An extracted index's replies land in its accounts' inboxes; the group's is shown.
     let account = if c.contract.is_some() {
         format!("{0}.{0}", c.name)
     } else {
@@ -213,70 +212,88 @@ fn SourceCard(
          <script type=\"module\">import init from \"./fedlink/fedlink_site.js\"; init();</script>"
     );
     rsx! {
-        div { class: "card",
-            div { class: "row",
-                div {
-                    strong { "{source.handle}" }
-                    if let Some(d) = &c.display_name {
-                        span { class: "muted", " · {d}" }
+        section { class: "card",
+            div { class: "card-header",
+                div { class: "title",
+                    h2 { "{source.handle}" }
+                    if c.enabled {
+                        span { class: "badge ok", "Enabled" }
+                    } else {
+                        span { class: "badge neutral", "Disabled" }
                     }
-                    if !c.enabled {
-                        span { class: "muted", " · disabled" }
+                    if source.last_error.is_some() {
+                        span { class: "badge err", "Sync error" }
+                    }
+                    if let Some(k) = &source.kind {
+                        span { class: "badge info", "{k}" }
                     }
                 }
-                span { class: "muted", "synced {last_sync}" }
+                span { class: "muted", "Synced {last_sync}" }
+            }
+            if let Some(d) = &c.display_name {
+                p { class: "muted", style: "margin: 0 0 .5rem", "{d}" }
             }
             if let Some(e) = &source.last_error {
-                p { class: "error", "{e}" }
+                p { class: "alert", "{e}" }
             }
-            p { class: "stats muted",
-                span { "{source.posts} posts" }
-                span { "{source.followers} followers" }
-                span { "{source.following} following" }
-                span { "{source.inbox} in inbox" }
+            div { class: "stats",
+                div { class: "stat", span { class: "n", "{source.posts}" } span { class: "l", "Posts" } }
+                div { class: "stat", span { class: "n", "{source.followers}" } span { class: "l", "Followers" } }
+                div { class: "stat", span { class: "n", "{source.following}" } span { class: "l", "Following" } }
+                div { class: "stat", span { class: "n", "{source.inbox}" } span { class: "l", "In inbox" } }
             }
-            if let Some(site) = &c.site {
-                p { class: "muted", "Site " code { "{site}" } " · feed " code { {c.feed_path.clone().unwrap_or_default()} } }
-            }
-            if let Some(owner) = &c.owner_key {
-                p { class: "muted", "Owner outbox " code { "{owner}" } }
-            }
-            if let Some(contract) = &c.contract {
-                p { class: "muted",
-                    "Extracted contract " code { "{contract}" } " · "
-                    {source.kind.clone().unwrap_or_else(|| "kind not known yet".into())}
-                    if c.kind.is_none() && source.kind.is_some() { " (detected)" }
+            dl { class: "meta",
+                if let Some(site) = &c.site {
+                    dt { "Website" } dd { code { "{site}" } }
+                    dt { "Feed" } dd { code { {c.feed_path.clone().unwrap_or_default()} } }
                 }
-                if source.accounts.len() > 1 {
-                    details {
-                        summary { class: "muted", "{source.accounts.len() - 1} author accounts" }
-                        ul { class: "accounts",
-                            for a in source.accounts.iter().filter(|a| a.author.is_some()) {
-                                li {
+                if let Some(owner) = &c.owner_key {
+                    dt { "Owner outbox" } dd { code { "{owner}" } }
+                }
+                if let Some(contract) = &c.contract {
+                    dt { "Contract" }
+                    dd {
+                        code { "{contract}" }
+                        if c.kind.is_none() && source.kind.is_some() { span { class: "muted", " (kind detected)" } }
+                    }
+                }
+                dt { "Inbox shard" } dd { code { "{source.inbox_id}" } }
+            }
+            if source.accounts.len() > 1 {
+                details {
+                    summary { "{source.accounts.len() - 1} author accounts" }
+                    ul { class: "list",
+                        for a in source.accounts.iter().filter(|a| a.author.is_some()) {
+                            li {
+                                span {
                                     strong { "{a.handle}" }
                                     if let Some(d) = &a.display_name { span { class: "muted", " · {d}" } }
-                                    span { class: "muted", " · {a.posts} posts · {a.followers} followers" }
                                 }
+                                span { class: "muted", "{a.posts} posts · {a.followers} followers" }
                             }
                         }
                     }
                 }
             }
-            p { class: "muted", "Inbox shard " code { "{source.inbox_id}" } }
             if show_embed() {
                 p { class: "muted", "Show replies on the site: copy the widget files to " code { "fedlink/" } " and add" }
                 pre { "{embed}" }
             }
-            div { class: "actions",
+            div { class: "actions", style: "margin-top: 1rem",
                 button { onclick: move |_| on_edit.call(c.clone()), "Edit" }
-                button { onclick: move |_| show_embed.toggle(), if show_embed() { "Hide widget" } else { "Widget" } }
+                button { onclick: move |_| show_embed.toggle(), if show_embed() { "Hide widget" } else { "Widget code" } }
                 if confirm() {
                     button {
                         class: "danger",
+                        disabled: deleting(),
                         onclick: {
                             let name = source.config.name.clone();
-                            move |_| on_delete.call(name.clone())
+                            move |_| {
+                                deleting.set(true);
+                                on_delete.call(name.clone())
+                            }
                         },
+                        if deleting() { Spinner {} }
                         "Really delete {source.handle}"
                     }
                     button { onclick: move |_| confirm.set(false), "Keep" }
@@ -291,9 +308,9 @@ fn SourceCard(
 /// What a portal request asks for, in a few words.
 fn describe(r: &PortalRequestKind) -> String {
     match r {
-        PortalRequestKind::ClaimSubdomain { name } => format!("subdomain {name}"),
-        PortalRequestKind::CreateAccount { name, .. } => format!("account {name}"),
-        PortalRequestKind::ClaimAuthor { handle } => format!("claim {handle}"),
+        PortalRequestKind::ClaimSubdomain { name } => format!("Subdomain {name}"),
+        PortalRequestKind::CreateAccount { name, .. } => format!("Account {name}"),
+        PortalRequestKind::ClaimAuthor { handle } => format!("Claim {handle}"),
         other => format!("{other:?}"),
     }
 }
@@ -302,79 +319,116 @@ fn describe(r: &PortalRequestKind) -> String {
 fn requester(r: &fedlink_core::admin::PendingRequest) -> String {
     let short: String = r.persona.chars().take(8).collect();
     match &r.subdomain {
-        Some(sub) => format!(" · {sub} · {short}… · {}", ago(r.at)),
-        None => format!(" · {short}… · {}", ago(r.at)),
+        Some(sub) => format!("{sub} · persona {short}… · {}", ago(r.at)),
+        None => format!("persona {short}… · {}", ago(r.at)),
     }
 }
 
 #[component]
 fn PortalCard(portal: PortalStatus, on_change: EventHandler<Result<(), String>>) -> Element {
     let auto = portal.settings.auto_approve;
+    let mut saving = use_signal(|| false);
     rsx! {
-        div { class: "card",
-            div { class: "row",
-                strong { "Portal" }
-                a { href: "{portal.url}", target: "_blank", "open on your node" }
+        section { class: "card",
+            div { class: "card-header",
+                div { class: "title",
+                    h2 { "Portal" }
+                    if portal.pending.is_empty() {
+                        span { class: "badge neutral", "No requests waiting" }
+                    } else {
+                        span { class: "badge warn", "{portal.pending.len()} waiting" }
+                    }
+                }
+                a { class: "button", href: "{portal.url}", target: "_blank", "Open on your node" }
             }
-            p { class: "muted", "Badge holders sign in with Viso and ask for a subdomain and accounts. Meta contract " code { "{portal.meta}" } }
-            label {
+            p { class: "muted", style: "margin: 0",
+                "Badge holders sign in with Viso and ask for a subdomain and accounts. Meta contract "
+                code { "{portal.meta}" }
+            }
+            label { class: "check field",
                 input {
                     r#type: "checkbox",
                     checked: auto,
-                    onchange: move |e| async move { on_change.call(set_auto_approve(e.checked()).await) },
+                    disabled: saving(),
+                    onchange: move |e| async move {
+                        saving.set(true);
+                        on_change.call(set_auto_approve(e.checked()).await);
+                        saving.set(false);
+                    },
                 }
-                " Approve requests automatically"
+                "Approve requests automatically"
+                if saving() { Spinner {} }
             }
-            if portal.pending.is_empty() {
-                p { class: "muted", "No requests waiting." }
-            } else {
+            if !portal.pending.is_empty() {
                 h3 { "Waiting for you" }
-                for r in portal.pending.clone() {
-                    div { class: "row pending",
-                        span {
-                            strong { {describe(&r.request)} }
-                            span { class: "muted", {requester(&r)} }
-                        }
-                        span { class: "actions",
-                            button {
-                                class: "primary",
-                                onclick: {
-                                    let (k, i) = (r.app_key.clone(), r.id.clone());
-                                    move |_| {
-                                        let (k, i) = (k.clone(), i.clone());
-                                        async move { on_change.call(decide(k, i, true).await) }
-                                    }
-                                },
-                                "Approve"
-                            }
-                            button {
-                                class: "danger",
-                                onclick: {
-                                    let (k, i) = (r.app_key.clone(), r.id.clone());
-                                    move |_| {
-                                        let (k, i) = (k.clone(), i.clone());
-                                        async move { on_change.call(decide(k, i, false).await) }
-                                    }
-                                },
-                                "Reject"
-                            }
-                        }
+                ul { class: "list",
+                    for r in portal.pending.clone() {
+                        PendingRow { key: "{r.app_key}{r.id}", request: r, on_change }
                     }
                 }
             }
             if !portal.personas.is_empty() {
                 details {
-                    summary { class: "muted", "{portal.personas.len()} signed-in personas" }
-                    ul { class: "accounts",
+                    summary { "{portal.personas.len()} signed-in personas" }
+                    ul { class: "list",
                         for p in portal.personas.iter() {
                             li {
-                                code { {p.persona.chars().take(12).collect::<String>()} "…" }
-                                span { class: "muted", " · {p.proof}" }
-                                if let Some(sub) = &p.subdomain { span { " · {sub}" } }
-                                if !p.accounts.is_empty() { span { class: "muted", {format!(" · {}", p.accounts.join(", "))} } }
+                                span {
+                                    code { {p.persona.chars().take(12).collect::<String>()} "…" }
+                                    if let Some(sub) = &p.subdomain { strong { " {sub}" } }
+                                }
+                                span { class: "muted",
+                                    "{p.proof}"
+                                    if !p.accounts.is_empty() { {format!(" · {}", p.accounts.join(", "))} }
+                                }
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn PendingRow(
+    request: fedlink_core::admin::PendingRequest,
+    on_change: EventHandler<Result<(), String>>,
+) -> Element {
+    // Which decision is under way, if any.
+    let mut deciding = use_signal(|| None::<bool>);
+    let r = request.clone();
+    let decide_with = move |approve: bool| {
+        let (k, i) = (r.app_key.clone(), r.id.clone());
+        async move {
+            deciding.set(Some(approve));
+            on_change.call(decide(k, i, approve).await);
+            deciding.set(None);
+        }
+    };
+    let approve = decide_with.clone();
+    let reject = decide_with;
+    rsx! {
+        li {
+            span {
+                strong { {describe(&request.request)} }
+                br {}
+                span { class: "muted", {requester(&request)} }
+            }
+            span { class: "actions",
+                button {
+                    class: "primary",
+                    disabled: deciding().is_some(),
+                    onclick: move |_| approve(true),
+                    if deciding() == Some(true) { Spinner {} }
+                    "Approve"
+                }
+                button {
+                    class: "danger",
+                    disabled: deciding().is_some(),
+                    onclick: move |_| reject(false),
+                    if deciding() == Some(false) { Spinner {} }
+                    "Reject"
                 }
             }
         }
@@ -400,6 +454,7 @@ fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>)
     let mut kind = use_signal(|| initial.kind.clone().unwrap_or_default());
     let mut enabled = use_signal(|| initial.enabled);
     let mut error = use_signal(|| None::<String>);
+    let mut saving = use_signal(|| false);
     let new = editing.new;
 
     let submit = move |e: FormEvent| async move {
@@ -422,7 +477,10 @@ fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>)
             error.set(Some(p));
             return;
         }
-        match save(config, new).await {
+        saving.set(true);
+        let result = save(config, new).await;
+        saving.set(false);
+        match result {
             Ok(()) => on_done.call(true),
             Err(e) => error.set(Some(e)),
         }
@@ -430,61 +488,79 @@ fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>)
 
     rsx! {
         form { class: "card", onsubmit: submit,
-            h2 { if new { "New source" } else { "Edit {initial.name}" } }
-            label { "Account name (a-z, 0-9, _)"
-                input { r#type: "text", value: "{name}", disabled: !new, oninput: move |e| name.set(e.value()) }
+            div { class: "card-header",
+                h2 { if new { "New source" } else { "Edit {initial.name}" } }
             }
-            label { "Display name"
-                input { r#type: "text", value: "{display_name}", oninput: move |e| display_name.set(e.value()) }
+            div { class: "form-grid",
+                label { "Account name"
+                    span { class: "hint", "a-z, 0-9 and _; fixed once created" }
+                    input { r#type: "text", value: "{name}", disabled: !new, oninput: move |e| name.set(e.value()) }
+                }
+                label { "Display name"
+                    span { class: "hint", "Shown on profiles" }
+                    input { r#type: "text", value: "{display_name}", oninput: move |e| display_name.set(e.value()) }
+                }
             }
-            label { "Profile text (HTML)"
+            label { "Profile text"
+                span { class: "hint", "HTML" }
                 textarea { rows: 3, value: "{summary}", oninput: move |e| summary.set(e.value()) }
             }
             label { "Source type"
                 select {
                     onchange: move |e| extracted.set(e.value() == "extracted"),
                     option { value: "feed", selected: !extracted(), "Website feed and/or owner outbox" }
-                    option { value: "extracted", selected: extracted(), "Extracted contract (an account per author)" }
+                    option { value: "extracted", selected: extracted(), "Extracted multi-user contract (an account per author)" }
                 }
             }
             if extracted() {
-                label { "Contract (instance id): a River room, Freebird feed, Calliope board, website, …"
-                    input { r#type: "text", value: "{contract}", oninput: move |e| contract.set(e.value()) }
-                }
-                label { "Kind"
-                    select {
-                        onchange: move |e| kind.set(e.value()),
-                        option { value: "", selected: kind().is_empty(), "Detect" }
-                        for k in kinds {
-                            option { value: "{k}", selected: kind() == k, "{k}" }
+                div { class: "form-grid",
+                    label { "Contract"
+                        span { class: "hint", "Instance id of a River room, a Calliope board or thread, a directory" }
+                        input { r#type: "text", value: "{contract}", oninput: move |e| contract.set(e.value()) }
+                    }
+                    label { "Kind"
+                        span { class: "hint", "Detected unless set" }
+                        select {
+                            onchange: move |e| kind.set(e.value()),
+                            option { value: "", selected: kind().is_empty(), "Detect" }
+                            for k in kinds {
+                                option { value: "{k}", selected: kind() == k, "{k}" }
+                            }
                         }
                     }
                 }
                 p { class: "muted",
-                    "A multi-user contract (a River room, a Calliope board or thread, a directory) gets the extractor subdomain {name}.domain: "
-                    "an account per author, plus @{name}@{name}.domain boosting them all. Subdomains need wildcard DNS and TLS. "
-                    "Single-author contracts (feeds, profiles, websites) belong to their owners: they link them to an account on their user subdomain in the portal."
+                    "Gets the extractor subdomain {name}.domain: an account per author, plus @{name}@{name}.domain boosting them all. "
+                    "Subdomains need wildcard DNS and TLS. Single-author contracts belong to their owners, who link them in the portal."
                 }
             } else {
-                label { "Freenet website (contract id)"
-                    input { r#type: "text", value: "{site}", oninput: move |e| site.set(e.value()) }
+                div { class: "form-grid",
+                    label { "Freenet website"
+                        span { class: "hint", "Contract instance id" }
+                        input { r#type: "text", value: "{site}", oninput: move |e| site.set(e.value()) }
+                    }
+                    label { "Feed path"
+                        span { class: "hint", "RSS, Atom or JSON Feed inside the website" }
+                        input { r#type: "text", value: "{feed_path}", placeholder: "feed.xml", oninput: move |e| feed_path.set(e.value()) }
+                    }
                 }
-                label { "Feed path inside the website (RSS, Atom or JSON Feed)"
-                    input { r#type: "text", value: "{feed_path}", placeholder: "feed.xml", oninput: move |e| feed_path.set(e.value()) }
-                }
-                label { "Owner public key (reads their outbox: posts, follows, deletes)"
+                label { "Owner public key"
+                    span { class: "hint", "Reads their outbox: posts, follows, deletes" }
                     input { r#type: "text", value: "{owner_key}", oninput: move |e| owner_key.set(e.value()) }
                 }
             }
-            label {
+            label { class: "check",
                 input { r#type: "checkbox", checked: enabled(), onchange: move |e| enabled.set(e.checked()) }
-                " Enabled"
+                "Enabled"
             }
             if let Some(e) = error() {
-                p { class: "error", "{e}" }
+                p { class: "alert", role: "alert", style: "margin-top: 1rem", "{e}" }
             }
             div { class: "actions",
-                button { class: "primary", r#type: "submit", "Save" }
+                button { class: "primary", r#type: "submit", disabled: saving(),
+                    if saving() { Spinner {} }
+                    "Save"
+                }
                 button { r#type: "button", onclick: move |_| on_done.call(false), "Cancel" }
             }
         }

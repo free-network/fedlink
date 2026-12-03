@@ -89,49 +89,49 @@ fn render(
     subdomains: &[(String, Option<String>)],
 ) -> String {
     let mut body = String::new();
-    if host != domain {
-        body.push_str(&format!(
-            "<p class=\"crumb\"><a href=\"https://{0}/\">{0}</a> / {1}</p>",
-            esc(domain),
-            esc(host)
-        ));
-    }
     if accounts.is_empty() && subdomains.is_empty() {
-        body.push_str("<p class=\"muted\">No accounts here yet.</p>");
+        body.push_str("<section class=\"card\"><p class=\"muted\" style=\"margin:0\">No accounts here yet.</p></section>");
     }
     if !accounts.is_empty() {
-        body.push_str("<h2>Accounts</h2><p class=\"muted\">Search a handle in Mastodon or any fediverse app to follow it.</p><ul class=\"accounts\">");
+        body.push_str("<section class=\"card\"><div class=\"card-header\"><h2>Accounts</h2><span class=\"muted\">Search a handle in Mastodon or any fediverse app to follow it</span></div><ul class=\"list\">");
         for a in accounts {
             body.push_str(&format!(
-                "<li><strong>{}</strong>{}<div class=\"muted\">{} posts · {} followers</div>{}</li>",
+                "<li><span><strong>{}</strong>{}{}</span><span class=\"muted\">{} posts · {} followers</span></li>",
                 esc(&a.handle),
                 a.name
                     .as_deref()
-                    .map(|n| format!(" · {}", esc(n)))
+                    .map(|n| format!(" <span class=\"muted\">· {}</span>", esc(n)))
+                    .unwrap_or_default(),
+                a.summary
+                    .as_deref()
+                    .map(|s| format!("<div class=\"muted\">{}</div>", ammonia::clean(s)))
                     .unwrap_or_default(),
                 a.posts,
                 a.followers,
-                a.summary
-                    .as_deref()
-                    .map(|s| format!("<div class=\"summary\">{}</div>", ammonia::clean(s)))
-                    .unwrap_or_default(),
             ));
         }
-        body.push_str("</ul>");
+        body.push_str("</ul></section>");
     }
     if !subdomains.is_empty() {
-        body.push_str("<h2>Subdomains</h2><ul class=\"accounts\">");
+        body.push_str("<section class=\"card\"><div class=\"card-header\"><h2>Subdomains</h2></div><ul class=\"list\">");
         for (sub, name) in subdomains {
             body.push_str(&format!(
-                "<li><a href=\"https://{0}/\">{0}</a>{1}</li>",
+                "<li><a href=\"https://{0}/\">{0}</a><span class=\"muted\">{1}</span></li>",
                 esc(sub),
-                name.as_deref()
-                    .map(|n| format!(" · {}", esc(n)))
-                    .unwrap_or_default()
+                name.as_deref().map(esc).unwrap_or_default()
             ));
         }
-        body.push_str("</ul>");
+        body.push_str("</ul></section>");
     }
+    let context = if host == domain {
+        String::new()
+    } else {
+        format!(
+            "<span class=\"context\"><a href=\"https://{0}/\" style=\"color:inherit\">{0}</a> / {1}</span>",
+            esc(domain),
+            esc(host)
+        )
+    };
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -140,32 +140,24 @@ fn render(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>fedlink · {host}</title>
 <link rel="icon" href="{favicon}">
-<style>
-body {{ font: 16px/1.5 system-ui, sans-serif; max-width: 44rem; margin: 2rem auto; padding: 0 1rem; color: #222; }}
-h1 {{ margin: 0; }}
-.brand {{ display: flex; align-items: center; gap: .8rem; }}
-.logo {{ width: 56px; height: 56px; flex: none; }}
-.logo svg {{ width: 100%; height: 100%; }}
-.tag {{ font-size: 1.15rem; margin-top: .3rem; }}
-.muted, .crumb {{ color: #666; }}
-.accounts {{ list-style: none; padding: 0; }}
-.accounts li {{ border: 1px solid #ddd; border-radius: 6px; padding: .6rem .8rem; margin: .5rem 0; }}
-.summary {{ margin-top: .3rem; }}
-a {{ color: #2a5db0; }}
-@media (prefers-color-scheme: dark) {{ body {{ background: #161616; color: #ddd; }} .accounts li {{ border-color: #333; }} .muted, .crumb {{ color: #999; }} a {{ color: #7aa7f0; }} }}
-</style>
+<style>{css}</style>
 </head>
 <body>
-<div class="brand"><div class="logo" aria-hidden="true">{logo}</div><h1>Feds? No, federation.</h1></div>
-<p class="tag">Give your Freenet presence an ActivityPub (Mastodon-compatible) presence on the internet.</p>
+<header class="topbar"><span class="logo" aria-hidden="true">{logo}</span><span class="product">fedlink</span>{context}</header>
+<main class="page">
+<div class="hero"><h1>{headline}</h1><p>{tagline}</p></div>
 {body}
 <p class="muted">Powered by <a href="https://github.com/free-network/fedlink">fedlink</a>.</p>
+</main>
 </body>
 </html>
 "#,
         host = esc(host),
         favicon = fedlink_core::brand::favicon(),
+        css = fedlink_core::brand::CSS,
         logo = fedlink_core::brand::LOGO_SVG,
+        headline = fedlink_core::brand::HEADLINE,
+        tagline = fedlink_core::brand::TAGLINE,
     )
 }
 
@@ -186,6 +178,6 @@ mod tests {
         assert!(!html.contains("<script>"));
         assert!(html.contains("<p>hi</p>"));
         assert!(html.contains("https://room.b/"));
-        assert!(html.contains("Feds? No, federation."));
+        assert!(html.contains("fedlink: Feds? No, federation!"));
     }
 }

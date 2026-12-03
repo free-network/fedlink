@@ -4,6 +4,14 @@
 /// The logo as SVG markup; its ink turns light in a dark color scheme.
 pub const LOGO_SVG: &str = include_str!("../logo.svg");
 
+/// The stylesheet the admin UI, the portal and the homepage share.
+pub const CSS: &str = include_str!("../style.css");
+
+/// The headline and the line under it.
+pub const HEADLINE: &str = "fedlink: Feds? No, federation!";
+pub const TAGLINE: &str =
+    "Give your Freenet presence an ActivityPub (Mastodon-compatible) presence on the internet.";
+
 /// The logo as a `data:` URL, for favicons.
 pub fn favicon() -> String {
     let mut out = String::from("data:image/svg+xml,");
