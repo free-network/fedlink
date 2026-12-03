@@ -93,6 +93,8 @@ async fn sync_now() -> Result<(), String> {
 struct Editing {
     config: SourceConfig,
     new: bool,
+    /// A multi-user contract on its own subdomain (`SubdomainForm`).
+    multi: bool,
 }
 
 #[component]
@@ -137,12 +139,21 @@ pub fn App() -> Element {
                             "Sync now"
                         }
                         button {
+                            onclick: move |_| editing.set(Some(Editing {
+                                config: SourceConfig { enabled: true, ..Default::default() },
+                                new: true,
+                                multi: true,
+                            })),
+                            "Add multi-user subdomain"
+                        }
+                        button {
                             class: "primary",
                             onclick: move |_| editing.set(Some(Editing {
                                 config: SourceConfig { enabled: true, ..Default::default() },
                                 new: true,
+                                multi: false,
                             })),
-                            "Add source"
+                            "Add account"
                         }
                     }
                 }
@@ -150,15 +161,28 @@ pub fn App() -> Element {
                     p { class: "alert", role: "alert", "{n}" }
                 }
                 if let Some(e) = editing() {
-                    SourceForm {
-                        editing: e,
-                        kinds: s.kinds.clone(),
-                        on_done: move |saved: bool| {
-                            editing.set(None);
-                            if saved {
-                                status.restart();
-                            }
-                        },
+                    if e.multi {
+                        SubdomainForm {
+                            editing: e,
+                            kinds: s.index_kinds.clone(),
+                            domain: s.domain.clone(),
+                            on_done: move |saved: bool| {
+                                editing.set(None);
+                                if saved {
+                                    status.restart();
+                                }
+                            },
+                        }
+                    } else {
+                        SourceForm {
+                            editing: e,
+                            on_done: move |saved: bool| {
+                                editing.set(None);
+                                if saved {
+                                    status.restart();
+                                }
+                            },
+                        }
                     }
                 }
                 if let Some(portal) = s.portal.clone() {
@@ -172,7 +196,7 @@ pub fn App() -> Element {
                 }
                 if s.sources.is_empty() {
                     div { class: "card",
-                        p { class: "muted", "No sources yet. Add a Freenet site with a feed, an owner outbox, or a multi-user contract to extract." }
+                        p { class: "muted", "No sources yet. Add an account (a Freenet site with a feed, or an owner outbox), or a multi-user subdomain for a contract with many authors." }
                     }
                 }
                 for source in s.sources.clone() {
@@ -180,7 +204,10 @@ pub fn App() -> Element {
                         key: "{source.config.name}",
                         bridge_key: s.bridge_key.clone(),
                         source: source.clone(),
-                        on_edit: move |config: SourceConfig| editing.set(Some(Editing { config, new: false })),
+                        on_edit: move |config: SourceConfig| {
+                            let multi = config.contract.is_some();
+                            editing.set(Some(Editing { config, new: false, multi }))
+                        },
                         on_delete: move |name: String| async move {
                             notice.set(remove(name).await.err());
                             status.restart();
@@ -571,7 +598,7 @@ fn opt(s: String) -> Option<String> {
 }
 
 #[component]
-fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>) -> Element {
+fn SourceForm(editing: Editing, on_done: EventHandler<bool>) -> Element {
     let initial = editing.config.clone();
     let mut name = use_signal(|| initial.name.clone());
     let mut display_name = use_signal(|| initial.display_name.clone().unwrap_or_default());
@@ -579,9 +606,6 @@ fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>)
     let mut site = use_signal(|| initial.site.clone().unwrap_or_default());
     let mut feed_path = use_signal(|| initial.feed_path.clone().unwrap_or_default());
     let mut owner_key = use_signal(|| initial.owner_key.clone().unwrap_or_default());
-    let mut extracted = use_signal(|| initial.contract.is_some());
-    let mut contract = use_signal(|| initial.contract.clone().unwrap_or_default());
-    let mut kind = use_signal(|| initial.kind.clone().unwrap_or_default());
     let mut enabled = use_signal(|| initial.enabled);
     let mut error = use_signal(|| None::<String>);
     let mut saving = use_signal(|| false);
@@ -589,17 +613,15 @@ fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>)
 
     let submit = move |e: FormEvent| async move {
         e.prevent_default();
-        // Only the chosen type's fields are sent.
-        let (feed, ext) = (!extracted(), extracted());
         let config = SourceConfig {
             name: name().trim().to_owned(),
             display_name: opt(display_name()),
             summary: opt(summary()),
-            site: opt(site()).filter(|_| feed),
-            feed_path: opt(feed_path()).filter(|_| feed),
-            owner_key: opt(owner_key()).filter(|_| feed),
-            contract: opt(contract()).filter(|_| ext),
-            kind: opt(kind()).filter(|_| ext),
+            site: opt(site()),
+            feed_path: opt(feed_path()),
+            owner_key: opt(owner_key()),
+            contract: None,
+            kind: None,
             // Portal accounts only: not the admin's.
             portal_outbox: false,
             enabled: enabled(),
@@ -621,7 +643,7 @@ fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>)
     rsx! {
         form { class: "card", onsubmit: submit,
             div { class: "card-header",
-                h2 { if new { "New source" } else { "Edit {initial.name}" } }
+                h2 { if new { "New account" } else { "Edit {initial.name}" } }
             }
             div { class: "form-grid",
                 label { "Account name"
@@ -637,35 +659,6 @@ fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>)
                 span { class: "hint", "HTML" }
                 textarea { rows: 3, value: "{summary}", oninput: move |e| summary.set(e.value()) }
             }
-            label { "Source type"
-                select {
-                    onchange: move |e| extracted.set(e.value() == "extracted"),
-                    option { value: "feed", selected: !extracted(), "Website feed and/or owner outbox" }
-                    option { value: "extracted", selected: extracted(), "Extracted multi-user contract (an account per author)" }
-                }
-            }
-            if extracted() {
-                div { class: "form-grid",
-                    label { "Contract"
-                        span { class: "hint", "Instance id of a River room, a Calliope board or thread, a directory" }
-                        input { r#type: "text", value: "{contract}", oninput: move |e| contract.set(e.value()) }
-                    }
-                    label { "Kind"
-                        span { class: "hint", "Detected unless set" }
-                        select {
-                            onchange: move |e| kind.set(e.value()),
-                            option { value: "", selected: kind().is_empty(), "Detect" }
-                            for k in kinds {
-                                option { value: "{k}", selected: kind() == k, "{k}" }
-                            }
-                        }
-                    }
-                }
-                p { class: "muted",
-                    "Gets the extractor subdomain {name}.domain: an account per author, plus @{name}@{name}.domain boosting them all. "
-                    "Subdomains need wildcard DNS and TLS. Single-author contracts belong to their owners, who link them in the portal."
-                }
-            } else {
                 div { class: "form-grid",
                     label { "Freenet website"
                         span { class: "hint", "Contract instance id" }
@@ -680,7 +673,6 @@ fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>)
                     span { class: "hint", "Reads their outbox: posts, follows, deletes" }
                     input { r#type: "text", value: "{owner_key}", oninput: move |e| owner_key.set(e.value()) }
                 }
-            }
             label { class: "check",
                 input { r#type: "checkbox", checked: enabled(), onchange: move |e| enabled.set(e.checked()) }
                 "Enabled"
@@ -692,6 +684,123 @@ fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>)
                 button { class: "primary", r#type: "submit", disabled: saving(),
                     if saving() { Spinner {} }
                     "Save"
+                }
+                button { r#type: "button", onclick: move |_| on_done.call(false), "Cancel" }
+            }
+        }
+    }
+}
+
+/// A multi-user contract (a room, a board, a directory) bridged on its own
+/// subdomain: an account per author, and the group account boosting them.
+#[component]
+fn SubdomainForm(
+    editing: Editing,
+    kinds: Vec<String>,
+    domain: String,
+    on_done: EventHandler<bool>,
+) -> Element {
+    let initial = editing.config.clone();
+    let new = editing.new;
+    let mut name = use_signal(|| initial.name.clone());
+    let mut display_name = use_signal(|| initial.display_name.clone().unwrap_or_default());
+    let mut summary = use_signal(|| initial.summary.clone().unwrap_or_default());
+    let mut contract = use_signal(|| initial.contract.clone().unwrap_or_default());
+    let mut kind = use_signal(|| initial.kind.clone().unwrap_or_default());
+    let mut enabled = use_signal(|| initial.enabled);
+    let mut error = use_signal(|| None::<String>);
+    let mut saving = use_signal(|| false);
+
+    let submit = move |e: FormEvent| async move {
+        e.prevent_default();
+        if opt(contract()).is_none() {
+            error.set(Some("the contract id is missing".into()));
+            return;
+        }
+        let config = SourceConfig {
+            name: name().trim().to_owned(),
+            display_name: opt(display_name()),
+            summary: opt(summary()),
+            contract: opt(contract()),
+            kind: opt(kind()),
+            enabled: enabled(),
+            ..Default::default()
+        };
+        if let Some(p) = config.problem() {
+            error.set(Some(p));
+            return;
+        }
+        saving.set(true);
+        error.set(None);
+        let result = save(config, new).await;
+        saving.set(false);
+        match result {
+            Ok(()) => on_done.call(true),
+            Err(e) => error.set(Some(e)),
+        }
+    };
+    let sub = if name().trim().is_empty() {
+        "name".to_owned()
+    } else {
+        name().trim().to_owned()
+    };
+
+    rsx! {
+        form { class: "card", onsubmit: submit,
+            div { class: "card-header",
+                h2 { if new { "New multi-user subdomain" } else { "Edit {initial.name}.{domain}" } }
+            }
+            p { class: "muted", style: "margin-top: 0",
+                "Bridges a contract with many authors on its own subdomain: an account per author as they appear, "
+                "and @{sub}@{sub}.{domain} boosting them all. Needs wildcard DNS and TLS for *.{domain}."
+            }
+            fieldset { class: "plain", disabled: saving(),
+                div { class: "form-grid",
+                    label { "Subdomain"
+                        span { class: "hint", "a-z, 0-9 and _; becomes {sub}.{domain}; fixed once created" }
+                        input { r#type: "text", value: "{name}", disabled: !new, oninput: move |e| name.set(e.value()) }
+                    }
+                    label { "Contract"
+                        span { class: "hint", "Instance id of a River room, Calliope board or thread, directory or index" }
+                        input { r#type: "text", value: "{contract}", disabled: !new, oninput: move |e| contract.set(e.value()) }
+                    }
+                }
+                label { "Kind"
+                    span { class: "hint", "Detected from the contract unless set; only multi-user kinds" }
+                    select {
+                        disabled: !new,
+                        onchange: move |e| kind.set(e.value()),
+                        option { value: "", selected: kind().is_empty(), "Detect" }
+                        for k in kinds {
+                            option { value: "{k}", selected: kind() == k, "{k}" }
+                        }
+                    }
+                }
+                div { class: "form-grid",
+                    label { "Group account name"
+                        span { class: "hint", "Display name of @{sub}@{sub}.{domain}" }
+                        input { r#type: "text", value: "{display_name}", oninput: move |e| display_name.set(e.value()) }
+                    }
+                    label { "Group profile text"
+                        span { class: "hint", "HTML" }
+                        input { r#type: "text", value: "{summary}", oninput: move |e| summary.set(e.value()) }
+                    }
+                }
+                label { class: "check",
+                    input { r#type: "checkbox", checked: enabled(), onchange: move |e| enabled.set(e.checked()) }
+                    "Enabled"
+                }
+            }
+            if saving() && new {
+                div { class: "processing", style: "margin-top: 1rem", Spinner {} "Processing: checking the contract and creating {sub}.{domain}…" }
+            }
+            if let Some(e) = error() {
+                p { class: "alert", role: "alert", style: "margin-top: 1rem", "{e}" }
+            }
+            div { class: "actions",
+                button { class: "primary", r#type: "submit", disabled: saving(),
+                    if saving() { Spinner {} }
+                    if new { "Create subdomain" } else { "Save" }
                 }
                 button { r#type: "button", onclick: move |_| on_done.call(false), "Cancel" }
             }

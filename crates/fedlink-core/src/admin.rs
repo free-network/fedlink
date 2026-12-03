@@ -127,6 +127,9 @@ pub struct Status {
     /// Extractor kinds a contract can be read as.
     #[serde(default)]
     pub kinds: Vec<String>,
+    /// The multi-user ones: bridged on a subdomain, an account per author.
+    #[serde(default)]
+    pub index_kinds: Vec<String>,
     /// Set when the bridge publishes a portal.
     #[serde(default)]
     pub portal: Option<PortalStatus>,

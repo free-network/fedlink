@@ -196,6 +196,35 @@ async fn post_all(
 ///
 /// ponytail: Atlas and Delta pointers are not resolved, only their known code
 /// hashes; the admin picks the kind for newer ones.
+/// The kind of a contract an admin bridges on its own subdomain (`kind`:
+/// as set, else detected), or why it cannot be: not on the network, or a
+/// single author's (its owner links that in the portal).
+pub async fn check_multi_user(
+    data: &App,
+    contract: &str,
+    kind: Option<&str>,
+) -> Result<std::result::Result<String, String>> {
+    let Ok(id) = ContractInstanceId::from_str(contract) else {
+        return Ok(Err(format!("{contract} is not a contract id")));
+    };
+    let Some((state, _, code_hash)) = data.node.get_contract(id).await? else {
+        return Ok(Err(format!(
+            "the contract {contract} is not on the network"
+        )));
+    };
+    let kind = match kind {
+        Some(k) => k.to_owned(),
+        None => detect(data, contract, &code_hash, &state).await?,
+    };
+    Ok(if is_index(&kind) {
+        Ok(kind)
+    } else {
+        Err(format!(
+            "{kind} has a single author: its owner links it to an account in the portal"
+        ))
+    })
+}
+
 async fn detect(data: &App, id: &str, code_hash: &str, state: &[u8]) -> Result<String> {
     let kind = classify(id, code_hash, state, &Resolved::default(), || Ok(None))?;
     if kind != Kind::Unknown {

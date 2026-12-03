@@ -130,6 +130,10 @@ async fn status(State(app): AppState) -> Result<Json<Status>, ApiError> {
         bridge_key: key_to_string(&bridge),
         sources,
         kinds: extract::kinds(),
+        index_kinds: extract::kinds()
+            .into_iter()
+            .filter(|k| extract::is_index(k))
+            .collect(),
         portal: match &app.portal {
             Some(_) => Some(portal_status(&app).await?),
             None => None,
@@ -285,6 +289,22 @@ fn check(config: &SourceConfig) -> Result<(), ApiError> {
     }
 }
 
+/// A contract the admin bridges gets the subdomain `name`: it must be free
+/// (no persona's) and the contract a multi-user one.
+async fn multi_user(app: &App, config: &SourceConfig) -> Result<(), ApiError> {
+    if app.db.persona_of_subdomain(&config.name).await?.is_some() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("{} is a portal user's subdomain", config.name),
+        ));
+    }
+    let contract = config.contract.as_deref().unwrap_or_default();
+    match extract::check_multi_user(app, contract, config.kind.as_deref()).await? {
+        Ok(_) => Ok(()),
+        Err(e) => Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, e)),
+    }
+}
+
 /// A website feed or owner outbox must read before it is saved (a
 /// multi-user contract is read by its first sync).
 async fn test(app: &App, config: &SourceConfig) -> Result<(), ApiError> {
@@ -306,6 +326,9 @@ async fn create(
 ) -> Result<StatusCode, ApiError> {
     check(&config)?;
     test(&app, &config).await?;
+    if config.contract.is_some() {
+        multi_user(&app, &config).await?;
+    }
     if app.db.source(&config.name).await?.is_some() {
         return Err(ApiError(
             StatusCode::CONFLICT,
