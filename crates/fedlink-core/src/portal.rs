@@ -9,8 +9,10 @@
 //! * A registered app key writes its requests to its own shard
 //!   [`REQUESTS`]; the bridge answers in [`responses_name`]. Both logs hold
 //!   [`Sealed`] entries, encrypted between the app key and the bridge key
-//!   (X25519 of the two ed25519 keys). A response's entry id is its request's;
-//!   the entry [`STATE`] is the persona's current [`PersonaState`].
+//!   (X25519 of the two ed25519 keys). Every app key of a persona gets the
+//!   same answers: an [`Answer`] per request of any of them (entry id = the
+//!   request's), and the entry [`STATE`], the persona's [`PersonaState`]. So
+//!   signing in again shows the same subdomain, accounts and requests.
 //!
 //! Credentials are opaque here: `viso-auth` (AGPL) parses and checks them in
 //! the contract, the bridge and the portal.
@@ -224,6 +226,13 @@ impl Outcome {
     pub fn is_final(&self) -> bool {
         !matches!(self, Outcome::Pending)
     }
+}
+
+/// A request of the persona (from any of its app keys) and what became of it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Answer {
+    pub request: Request,
+    pub outcome: Outcome,
 }
 
 /// The persona as the bridge sees it: the [`STATE`] response entry.

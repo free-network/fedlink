@@ -15,8 +15,9 @@ use chrono::Utc;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fedlink_core::admin::SourceConfig;
 use fedlink_core::portal::{
-    Config, MetaState, Outcome, OwnedAccount, PersonaState, REQUESTS, Registration, Request, STATE,
-    Sealed, SignedConfig, meta_params, meta_pointer_params, meta_pointer_state, responses_name,
+    Answer, Config, MetaState, Outcome, OwnedAccount, PersonaState, REQUESTS, Registration,
+    Request, STATE, Sealed, SignedConfig, meta_params, meta_pointer_params, meta_pointer_state,
+    responses_name,
 };
 use fedlink_core::{Entry, Log, contract_key, key_to_string, parse_key};
 use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
@@ -400,9 +401,10 @@ pub async fn execute(app: &App, persona: &str, req: &Request) -> Result<Outcome>
     })
 }
 
-type Answer = Result<String, String>;
+/// What a request came to: a detail, or why it was refused.
+type Verdict = Result<String, String>;
 
-async fn run(app: &App, persona: &str, req: &Request) -> Result<Answer> {
+async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
     let db = &app.db;
     let domain = &app.domain;
     let me = db.persona(persona).await?.context("unknown persona")?;
@@ -581,9 +583,16 @@ pub async fn publish_responses(app: &App) -> Result<()> {
         let vk = parse_key(&app_key)?;
         let key = &app.inbox_key;
         let mut log = Log::<Sealed>::default();
-        for r in app.db.requests_of(&app_key).await? {
-            let outcome: Outcome = serde_json::from_str(&r.outcome)?;
-            let item = Sealed::seal(&outcome, key, &vk, fedlink_core::node::random());
+        // Every request of the persona, whichever app key sent it.
+        for r in app.db.requests_of_persona(&persona).await? {
+            let Ok(request) = serde_json::from_str::<Request>(&r.request) else {
+                continue; // unreadable when it came in
+            };
+            let answer = Answer {
+                request,
+                outcome: serde_json::from_str(&r.outcome)?,
+            };
+            let item = Sealed::seal(&answer, key, &vk, fedlink_core::node::random());
             log.entries.push(Entry {
                 id: r.id,
                 at: r.at as u64,

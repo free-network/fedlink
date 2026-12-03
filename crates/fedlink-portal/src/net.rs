@@ -3,10 +3,10 @@
 //! request and response logs (`fedlink_core::portal`).
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use fedlink_core::delegate::{Request as Ask, Response as Answer};
+use fedlink_core::delegate::{Request as Ask, Response as Reply};
 use fedlink_core::portal::{
-    MetaState, Outcome, PersonaState, REQUESTS, Registration, Request, STATE, Sealed, meta_params,
-    meta_pointer_id, meta_pointer_params, responses_name,
+    Answer, MetaState, Outcome, PersonaState, REQUESTS, Registration, Request, STATE, Sealed,
+    meta_params, meta_pointer_id, meta_pointer_params, responses_name,
 };
 use fedlink_core::{CONTRACT_WASM, Entry, Log, params, parse_key, read, write};
 use fedlink_meta_contract::MetaDelta;
@@ -109,8 +109,8 @@ pub async fn open() -> Result<Portal, String> {
 impl Portal {
     async fn stored(&self) -> Result<Option<Stored>, String> {
         match self.site.ask(&Ask::Load).await? {
-            Answer::Value { value: Some(v) } => Ok(serde_json::from_slice(&v).ok()),
-            Answer::Value { value: None } => Ok(None),
+            Reply::Value { value: Some(v) } => Ok(serde_json::from_slice(&v).ok()),
+            Reply::Value { value: None } => Ok(None),
             other => Err(format!("unexpected answer {other:?}")),
         }
     }
@@ -118,7 +118,7 @@ impl Portal {
     async fn store(&self, s: Option<&Stored>) -> Result<(), String> {
         let value = s.map(|s| serde_json::to_vec(s).expect("serializes"));
         match self.site.ask(&Ask::Store { value }).await? {
-            Answer::Value { .. } => Ok(()),
+            Reply::Value { .. } => Ok(()),
             other => Err(format!("could not save the sign-in: {other:?}")),
         }
     }
@@ -351,8 +351,9 @@ impl Portal {
         Ok(entry)
     }
 
-    /// The persona as the bridge sees it, and every request with its outcome
-    /// (`None`: not answered yet), newest first.
+    /// The persona as the bridge sees it, and every request of the persona
+    /// (from any of its sign-ins) with its outcome (`None`: not answered yet),
+    /// newest first.
     pub async fn status(
         &self,
         id: &Identity,
@@ -373,27 +374,29 @@ impl Portal {
         let (_, responses) =
             read::<Sealed>(&state, &self.bridge, &name).map_err(|e| e.to_string())?;
         let mut persona = None;
-        let mut outcomes = std::collections::HashMap::new();
+        let mut list = Vec::new();
         for e in responses.entries {
             if e.id == STATE {
                 persona = e.item.open::<PersonaState>(&app, &self.bridge).ok();
-            } else if let Ok(o) = e.item.open::<Outcome>(&app, &self.bridge) {
-                outcomes.insert(e.id, o);
+            } else if let Ok(a) = e.item.open::<Answer>(&app, &self.bridge) {
+                list.push((e.at, e.id, a.request, Some(a.outcome)));
             }
         }
+        // This sign-in's requests the bridge has not answered yet. Both ends
+        // derive the same key: the page reads its own requests too.
         let (_, log) = self.request_log(&app).await?;
-        let mut requests: Vec<_> = log
-            .entries
-            .into_iter()
-            .filter_map(|e| {
-                // Both ends derive the same key: the page reads its own requests too.
-                let r = e.item.open::<Request>(&app, &self.bridge).ok()?;
-                let o = outcomes.remove(&e.id);
-                Some((e.id, r, o))
-            })
-            .collect();
-        requests.reverse();
-        Ok((persona, requests))
+        for e in log.entries {
+            if !list.iter().any(|(_, id, ..)| *id == e.id)
+                && let Ok(r) = e.item.open::<Request>(&app, &self.bridge)
+            {
+                list.push((e.at, e.id, r, None));
+            }
+        }
+        list.sort_by_key(|e| std::cmp::Reverse(e.0));
+        Ok((
+            persona,
+            list.into_iter().map(|(_, id, r, o)| (id, r, o)).collect(),
+        ))
     }
 }
 

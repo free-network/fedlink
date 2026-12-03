@@ -887,10 +887,10 @@ impl Db {
         Ok(row.as_ref().map(request_from_row).transpose()?)
     }
 
-    /// Requests of one app key, oldest first.
-    pub async fn requests_of(&self, app_key: &str) -> Result<Vec<PortalRequest>> {
-        let rows = sqlx::query("SELECT * FROM requests WHERE app_key = $1 ORDER BY at, id")
-            .bind(app_key)
+    /// Requests of every app key of a persona, oldest first.
+    pub async fn requests_of_persona(&self, persona: &str) -> Result<Vec<PortalRequest>> {
+        let rows = sqlx::query("SELECT * FROM requests WHERE persona = $1 ORDER BY at, id")
+            .bind(persona)
             .fetch_all(&self.pool)
             .await?;
         Ok(rows
