@@ -140,15 +140,35 @@ pub struct PortalStatus {
     /// Instance id of the meta contract.
     pub meta: String,
     pub settings: PortalSettings,
+    /// Whether the bridge has an LLM for [`ApprovalMode::Llm`].
+    #[serde(default)]
+    pub moderation_available: bool,
     pub personas: Vec<PersonaStatus>,
     /// Requests waiting for a decision, oldest first.
     pub pending: Vec<PendingRequest>,
+    /// Requests automatic moderation declined and that were appealed.
+    #[serde(default)]
+    pub appeals: Vec<PendingRequest>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct PortalSettings {
-    /// Carry out account requests without asking the admin.
-    pub auto_approve: bool,
+    /// How new subdomains and accounts are approved.
+    pub mode: ApprovalMode,
+}
+
+/// Who approves a new subdomain or account.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// The admin, every time.
+    #[default]
+    Manual,
+    /// An LLM checks names and profile text for profanity and inconsiderate
+    /// language: what passes is carried out, the rest can be appealed to the admin.
+    Llm,
+    /// Everything, at once.
+    Allow,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -172,6 +192,15 @@ pub struct PendingRequest {
     pub request: crate::portal::Request,
     /// Unix seconds.
     pub at: i64,
+    /// An appeal: why moderation declined it (or found no verdict), and
+    /// the persona's reasons.
+    #[serde(default)]
+    pub moderation: Option<String>,
+    #[serde(default)]
+    pub appeal: Option<String>,
+    /// Appealed by the bridge itself: moderation reached no verdict.
+    #[serde(default)]
+    pub by_system: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

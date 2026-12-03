@@ -6,6 +6,7 @@ mod ap;
 mod db;
 mod extract;
 mod home;
+mod moderation;
 mod portal;
 mod probe;
 mod sync;
@@ -65,6 +66,9 @@ struct Config {
     /// The portal page (output of `nix build .#fedlink-portal`): published on
     /// Freenet with the meta contract, so badge holders can ask for accounts.
     portal: Option<PathBuf>,
+    /// Automatic moderation of portal requests (`OPENAI_API_KEY` from the
+    /// environment): needed for the admin's "LLM" approval mode.
+    moderation: Option<moderation::Config>,
     /// Allow plain-http actors and webfinger (local testing only).
     #[serde(default)]
     debug: bool,
@@ -101,6 +105,8 @@ pub struct App {
     pub inbox_changed: Notify,
     /// The portal's built files, if the bridge publishes a portal.
     pub portal: Option<PathBuf>,
+    /// Automatic moderation, when `[moderation]` is configured.
+    pub moderator: Option<moderation::Moderator>,
     /// What each device's response shard last held (`portal::refresh_responses`).
     pub responses: tokio::sync::Mutex<std::collections::HashMap<String, portal::Written>>,
 }
@@ -139,6 +145,10 @@ async fn main() -> Result<()> {
         inbox_changed: Notify::new(),
         portal: config.portal.clone(),
         responses: Default::default(),
+        moderator: match &config.moderation {
+            Some(m) => Some(moderation::Moderator::new(m).context("[moderation]")?),
+            None => None,
+        },
     });
 
     let federation = FederationConfig::builder()

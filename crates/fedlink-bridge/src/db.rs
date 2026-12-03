@@ -947,6 +947,18 @@ impl Db {
             .collect::<Result<_, _>>()?)
     }
 
+    /// Requests appealed after automatic moderation, oldest first.
+    pub async fn appealed_requests(&self) -> Result<Vec<PortalRequest>> {
+        let rows = sqlx::query("SELECT * FROM requests WHERE outcome LIKE $1 ORDER BY at, id")
+            .bind(r#"{"status":"appealed"%"#)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(request_from_row)
+            .collect::<Result<_, _>>()?)
+    }
+
     /// Claims waiting for their proof post.
     pub async fn awaiting_proof(&self) -> Result<Vec<PortalRequest>> {
         let rows = sqlx::query("SELECT * FROM requests WHERE outcome LIKE $1 ORDER BY at, id")

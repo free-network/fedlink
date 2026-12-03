@@ -15,8 +15,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use fedlink_core::admin::{
-    AccountStatus, Decision, PendingRequest, PersonaStatus, PortalSettings, PortalStatus,
-    SourceConfig, SourceStatus, Status,
+    AccountStatus, ApprovalMode, Decision, PendingRequest, PersonaStatus, PortalSettings,
+    PortalStatus, SourceConfig, SourceStatus, Status,
 };
 use fedlink_core::{contract_key, inbox_name, key_to_string};
 use tower_http::services::{ServeDir, ServeFile};
@@ -156,29 +156,50 @@ async fn portal_status(app: &App) -> anyhow::Result<PortalStatus> {
             accounts,
         });
     }
-    let mut pending = Vec::new();
-    for r in app.db.pending_requests().await? {
-        // A request of an older protocol version: nothing to decide on.
-        let Ok(request) = serde_json::from_str(&r.request) else {
-            continue;
-        };
-        pending.push(PendingRequest {
-            subdomain: subdomains.get(&r.persona).cloned().flatten(),
-            request,
-            app_key: r.app_key,
-            id: r.id,
-            persona: r.persona,
-            at: r.at,
-        });
-    }
+    let listed = |rows: Vec<crate::db::PortalRequest>| {
+        rows.into_iter()
+            .filter_map(|r| {
+                // A request of an older protocol version: nothing to decide on.
+                let request = serde_json::from_str(&r.request).ok()?;
+                let (moderation, appeal, by_system) =
+                    match serde_json::from_str::<fedlink_core::portal::Outcome>(&r.outcome) {
+                        Ok(fedlink_core::portal::Outcome::Appealed {
+                            reason,
+                            appeal,
+                            by_system,
+                        }) => (
+                            Some(reason),
+                            Some(appeal).filter(|a| !a.is_empty()),
+                            by_system,
+                        ),
+                        _ => (None, None, false),
+                    };
+                Some(PendingRequest {
+                    subdomain: subdomains.get(&r.persona).cloned().flatten(),
+                    request,
+                    app_key: r.app_key,
+                    id: r.id,
+                    persona: r.persona,
+                    at: r.at,
+                    moderation,
+                    appeal,
+                    by_system,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let pending = listed(app.db.pending_requests().await?);
+    let appeals = listed(app.db.appealed_requests().await?);
     Ok(PortalStatus {
         url: format!("http://127.0.0.1:7509{}", a.app_path),
         meta: a.meta.to_string(),
         settings: PortalSettings {
-            auto_approve: portal::auto_approve(&app.db).await?,
+            mode: portal::approval_mode(&app.db).await?,
         },
+        moderation_available: app.moderator.is_some(),
         personas,
         pending,
+        appeals,
     })
 }
 
@@ -192,9 +213,13 @@ async fn portal_settings(
             "no portal configured".into(),
         ));
     }
-    app.db
-        .set_setting("auto_approve", if s.auto_approve { "1" } else { "0" })
-        .await?;
+    if s.mode == ApprovalMode::Llm && app.moderator.is_none() {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "LLM moderation needs [moderation] in fedlink.toml and OPENAI_API_KEY".into(),
+        ));
+    }
+    portal::set_approval_mode(&app.db, s.mode).await?;
     // The portal shows whether requests wait: a new config for the meta contract.
     let version: i64 = app
         .db

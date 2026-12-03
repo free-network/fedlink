@@ -29,6 +29,10 @@ fedlink-meta-contract = { path = "../fedlink-meta-contract", default-features = 
 ciborium = "0.2"
 freenet-migrate = { version = "0.8", default-features = false }
 bs58.workspace = true
+# Automatic moderation of names and profile text: an OpenAI(-compatible)
+# model through swiftide, answering in a JSON schema.
+swiftide = { version = "0.34.1", features = ["openai"] }
+schemars = "1"
 tar = "0.4"
 xz2 = "0.1"
 blake3 = "1"

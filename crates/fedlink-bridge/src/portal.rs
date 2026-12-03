@@ -27,6 +27,7 @@ use tracing::{info, warn};
 use viso_auth::{POH_ISSUERS, Proof};
 
 use crate::{App, ap, db};
+use fedlink_core::admin::ApprovalMode;
 
 /// The meta contract code; rebuilt on purpose only (scripts/build-meta-wasm.sh).
 const META_WASM: &[u8] = include_bytes!("../../fedlink-meta-contract/fedlink_meta_contract.wasm");
@@ -87,8 +88,99 @@ pub async fn watched(app: &App) -> Result<Vec<ContractInstanceId>> {
     Ok(ids)
 }
 
-pub async fn auto_approve(db: &db::Db) -> Result<bool> {
-    Ok(db.setting("auto_approve").await?.as_deref() == Some("1"))
+/// How new subdomains and accounts are approved. (An earlier bridge's
+/// on/off switch reads as allow/manual.)
+pub async fn approval_mode(db: &db::Db) -> Result<ApprovalMode> {
+    Ok(match db.setting("approval_mode").await?.as_deref() {
+        Some(m) => serde_json::from_value(serde_json::Value::from(m)).unwrap_or_default(),
+        None if db.setting("auto_approve").await?.as_deref() == Some("1") => ApprovalMode::Allow,
+        None => ApprovalMode::Manual,
+    })
+}
+
+pub async fn set_approval_mode(db: &db::Db, mode: ApprovalMode) -> Result<()> {
+    let v = serde_json::to_value(mode)?;
+    db.set_setting("approval_mode", v.as_str().unwrap_or("manual"))
+        .await
+}
+
+/// The fields of a request moderation reads; `None` for requests it does not.
+fn moderated_fields(r: &Request) -> Option<Vec<(&'static str, String)>> {
+    match r {
+        Request::ClaimSubdomain { name } => Some(vec![("subdomain name", name.clone())]),
+        Request::CreateAccount {
+            name,
+            display_name,
+            summary,
+            ..
+        } => Some(
+            [
+                ("account name", Some(name.clone())),
+                ("display name", display_name.clone()),
+                ("profile text", summary.clone()),
+            ]
+            .into_iter()
+            .filter_map(|(l, v)| Some((l, v?)))
+            .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// What becomes of a request that needs approval, by the approval mode.
+async fn approve(app: &App, persona: &str, req: &Request) -> Result<Outcome> {
+    match approval_mode(&app.db).await? {
+        ApprovalMode::Allow => execute(app, persona, req).await,
+        ApprovalMode::Manual => Ok(Outcome::Pending),
+        ApprovalMode::Llm => {
+            let (Some(m), Some(fields)) = (&app.moderator, moderated_fields(req)) else {
+                // No model configured: the admin decides.
+                return Ok(Outcome::Pending);
+            };
+            let fields: Vec<(&str, &str)> = fields.iter().map(|(l, v)| (*l, v.as_str())).collect();
+            Ok(match m.check(&fields).await {
+                Some(v) if v.ok => execute(app, persona, req).await?,
+                Some(v) => Outcome::Moderated { reason: v.reason },
+                // No verdict: appealed by the bridge itself, for the admin.
+                None => Outcome::Appealed {
+                    reason: "automatic moderation reached no verdict".into(),
+                    appeal: String::new(),
+                    by_system: true,
+                },
+            })
+        }
+    }
+}
+
+/// An appeal of a request moderation declined: it goes to the admin.
+async fn appeal(app: &App, persona: &str, request: &str, text: &str) -> Result<Outcome> {
+    for r in app.db.requests_of_persona(persona).await? {
+        if r.id != request {
+            continue;
+        }
+        return Ok(match serde_json::from_str::<Outcome>(&r.outcome) {
+            Ok(Outcome::Moderated { reason }) => {
+                let appealed = Outcome::Appealed {
+                    reason,
+                    appeal: text.trim().chars().take(1000).collect(),
+                    by_system: false,
+                };
+                app.db
+                    .set_outcome(&r.app_key, &r.id, &serde_json::to_string(&appealed)?)
+                    .await?;
+                app.db.touch_persona(persona).await?;
+                Outcome::Done {
+                    detail: "appealed: the admin will look at it".into(),
+                }
+            }
+            _ => Outcome::Rejected {
+                reason: "only a request automatic moderation declined can be appealed".into(),
+            },
+        });
+    }
+    Ok(Outcome::Rejected {
+        reason: "no such request".into(),
+    })
 }
 
 /// Publishes what changed, reads new registrations and requests.
@@ -136,7 +228,7 @@ async fn publish(app: &App, dir: &Path) -> Result<()> {
     let config = Config {
         version: counter(db, "config_version").await? as u64,
         domain: app.domain.clone(),
-        approvals: !auto_approve(db).await?,
+        approvals: approval_mode(db).await? != ApprovalMode::Allow,
     };
     let meta_hash = blake3::hash(META_WASM).to_hex().to_string();
     let published = format!("{meta_hash}:{}", config.version);
@@ -287,7 +379,6 @@ async fn registrations(app: &App) -> Result<()> {
 
 /// Reads every app key's request shard and handles what is new.
 async fn requests(app: &App) -> Result<()> {
-    let auto = auto_approve(&app.db).await?;
     for (app_key, persona, _) in app.db.app_keys().await? {
         let vk = parse_key(&app_key)?;
         let log = match app.node.read_log::<Sealed>(&vk, REQUESTS).await {
@@ -315,8 +406,10 @@ async fn requests(app: &App) -> Result<()> {
                         o
                     } else if let Request::ClaimAuthor { handle } = &req {
                         claim(app, &persona, handle).await?
-                    } else if needs_approval(&req) && !auto {
-                        Outcome::Pending
+                    } else if let Request::Appeal { request, text } = &req {
+                        appeal(app, &persona, request, text).await?
+                    } else if needs_approval(&req) {
+                        approve(app, &persona, &req).await?
                     } else {
                         execute(app, &persona, &req).await?
                     };
@@ -687,8 +780,8 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
         // Claims are carried out by `claim` and `check_proofs`, devices by
         // `device_request`: never approved.
         Request::ClaimAuthor { .. } => Err("a claim needs its proof".into()),
-        Request::NameDevice { .. } | Request::UnlinkDevice { .. } => {
-            Err("handled with the device".into())
+        Request::NameDevice { .. } | Request::UnlinkDevice { .. } | Request::Appeal { .. } => {
+            Err("handled where it comes in".into())
         }
     })
 }

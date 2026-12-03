@@ -244,6 +244,12 @@ pub enum Request {
     UnlinkDevice {
         app_key: String,
     },
+    /// Asks the admin to look again at a request automatic moderation
+    /// declined (`request`: its id), with the persona's reasons.
+    Appeal {
+        request: String,
+        text: String,
+    },
     /// Take over the account the bridge made for an author of an extracted
     /// contract. Done at once when the author key is the persona's own, else
     /// once a proof text the bridge hands out is posted from that account.
@@ -262,6 +268,19 @@ pub enum Outcome {
     AwaitingProof {
         text: String,
     },
+    /// Declined by automatic moderation: final unless appealed ([`Request::Appeal`]).
+    Moderated {
+        reason: String,
+    },
+    /// Waiting for the admin, who sees why: moderation's `reason` and the
+    /// persona's `appeal`. `by_system`: moderation reached no verdict, so the
+    /// bridge appealed by itself.
+    Appealed {
+        reason: String,
+        appeal: String,
+        #[serde(default)]
+        by_system: bool,
+    },
     Done {
         detail: String,
     },
@@ -276,7 +295,10 @@ pub enum Outcome {
 impl Outcome {
     /// Whether the request is finished.
     pub fn is_final(&self) -> bool {
-        !matches!(self, Outcome::Pending | Outcome::AwaitingProof { .. })
+        !matches!(
+            self,
+            Outcome::Pending | Outcome::AwaitingProof { .. } | Outcome::Appealed { .. }
+        )
     }
 }
 
