@@ -91,8 +91,19 @@ pub async fn auto_approve(db: &db::Db) -> Result<bool> {
     Ok(db.setting("auto_approve").await?.as_deref() == Some("1"))
 }
 
+/// The shape of what response shards hold ([`PersonaState`], [`Answer`]).
+/// Raise it when that changes: every shard is then written again.
+const RESPONSES_FORMAT: &str = "2";
+
 /// Publishes what changed, reads new registrations and requests.
 pub async fn sync(app: &App, dir: &Path) -> Result<()> {
+    if app.db.setting("responses_format").await?.as_deref() != Some(RESPONSES_FORMAT) {
+        app.db.touch_all_responses().await?;
+        app.db
+            .set_setting("responses_format", RESPONSES_FORMAT)
+            .await?;
+        app.inbox_changed.notify_one();
+    }
     publish(app, dir).await?;
     registrations(app).await?;
     requests(app).await

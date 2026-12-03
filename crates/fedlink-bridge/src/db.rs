@@ -971,6 +971,14 @@ impl Db {
             .collect::<Result<_, _>>()?)
     }
 
+    /// Marks every response shard out of date.
+    pub async fn touch_all_responses(&self) -> Result<()> {
+        sqlx::query("UPDATE app_keys SET response_change = response_change + 1")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Marks the response shards of a persona's app keys out of date.
     pub async fn touch_persona(&self, persona: &str) -> Result<()> {
         sqlx::query("UPDATE app_keys SET response_change = response_change + 1 WHERE persona = $1")
