@@ -114,10 +114,14 @@ pub fn App() -> Element {
                             )
                             .await;
                     }
-                    // The bridge has not answered this device yet: maybe its
-                    // node missed the registration. Send it again now and then.
-                    if state.is_none() && round % 10 == 0 {
+                    // The bridge has not answered this device yet, or a
+                    // request: maybe its node missed the update. Put it again
+                    // now and then (every 10 rounds: 30 s while waiting).
+                    if state.is_none() && round.is_multiple_of(10) {
                         let _ = p.register(&id, true).await;
+                    }
+                    if round % 10 == 5 && list.iter().any(|(_, _, o)| o.is_none()) {
+                        let _ = p.resend_requests(&id).await;
                     }
                     me.set(state);
                     requests.set(list);

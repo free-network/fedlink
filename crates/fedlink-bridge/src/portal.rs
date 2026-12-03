@@ -8,7 +8,9 @@
 
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use activitypub_federation::http_signatures::generate_actor_keypair;
 use anyhow::{Context, Result};
@@ -175,6 +177,28 @@ async fn appeal(app: &App, persona: &str, request: &str, text: &str) -> Result<O
     })
 }
 
+/// How often the portal reads registrations and requests unprompted: the
+/// node may miss an update to the meta contract or a request log.
+const POLL: Duration = Duration::from_secs(30);
+
+/// Handles the portal apart from the source sync, which may take minutes:
+/// whenever a watched contract changes, and every [`POLL`].
+///
+/// ponytail: every round reads every app key's request log; batch or watch
+/// per log if app keys grow into the thousands.
+pub async fn portal_loop(app: Arc<App>, dir: PathBuf) {
+    loop {
+        if let Err(e) = sync(&app, &dir).await {
+            warn!("portal: {e:#}");
+        }
+        app.inbox_changed.notify_one();
+        tokio::select! {
+            _ = tokio::time::sleep(POLL) => {}
+            _ = app.portal_now.notified() => {}
+        }
+    }
+}
+
 /// Publishes what changed, reads new registrations and requests.
 pub async fn sync(app: &App, dir: &Path) -> Result<()> {
     publish(app, dir).await?;
@@ -206,7 +230,7 @@ async fn publish(app: &App, dir: &Path) -> Result<()> {
     if db.setting("portal_hash").await?.as_deref() != Some(hash.as_str()) {
         let version = counter(db, "portal_version").await? + 1;
         let state = web_state(key, version as u32, &archive)?;
-        app.node
+        app.portal_node
             .put(WEB_WASM, web_params(&key.verifying_key()), state)
             .await?;
         db.set_setting("portal_version", &version.to_string())
@@ -233,7 +257,7 @@ async fn publish(app: &App, dir: &Path) -> Result<()> {
             config: SignedConfig::sign(config, key, &a.meta_params),
             registrations,
         };
-        app.node
+        app.portal_node
             .put(
                 META_WASM,
                 a.meta_params.clone(),
@@ -250,7 +274,7 @@ async fn publish(app: &App, dir: &Path) -> Result<()> {
     if db.setting("pointer_hash").await?.as_deref() != Some(meta_hash.as_str()) {
         let version = counter(db, "pointer_version").await? + 1;
         let state = meta_pointer_state(key, version as u32, *blake3::hash(META_WASM).as_bytes());
-        app.node
+        app.portal_node
             .put(
                 POINTER_WASM,
                 meta_pointer_params(&key.verifying_key()),
@@ -336,7 +360,7 @@ fn web_state(key: &SigningKey, version: u32, archive: &[u8]) -> Result<Vec<u8>> 
 /// Records the app keys registered in the meta contract, each checked again here.
 async fn registrations(app: &App) -> Result<()> {
     let a = addresses(&app.inbox_key.verifying_key());
-    let Some(state) = app.node.get(a.meta).await? else {
+    let Some(state) = app.portal_node.get(a.meta).await? else {
         return Ok(());
     };
     let meta: MetaState = serde_json::from_slice(&state)?;
@@ -375,7 +399,7 @@ async fn registrations(app: &App) -> Result<()> {
 async fn requests(app: &App) -> Result<()> {
     for (app_key, persona, _) in app.db.app_keys().await? {
         let vk = parse_key(&app_key)?;
-        let log = match app.node.read_log::<Sealed>(&vk, REQUESTS).await {
+        let log = match app.portal_node.read_log::<Sealed>(&vk, REQUESTS).await {
             Ok((_, log)) => log,
             Err(e) => {
                 warn!(app_key, "reading requests: {e}");
@@ -1019,7 +1043,7 @@ pub async fn refresh_responses(app: &App) -> Result<()> {
         let shard = responses_name(&vk);
         let version = Utc::now().timestamp_millis() as u64;
         let bytes = fedlink_core::write(&log, &app.inbox_key, &shard, version)?;
-        app.node
+        app.portal_node
             .put(
                 fedlink_core::CONTRACT_WASM,
                 fedlink_core::params(&app.inbox_key.verifying_key(), &shard),

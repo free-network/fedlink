@@ -101,6 +101,9 @@ fn default_poll() -> u64 {
 pub struct App {
     pub db: db::Db,
     pub node: Node,
+    /// The portal's own connection: its requests never queue behind a slow
+    /// source read on `node`.
+    pub portal_node: Node,
     pub domain: String,
     /// Signs every account's inbox shard.
     pub inbox_key: SigningKey,
@@ -108,6 +111,8 @@ pub struct App {
     pub sync_now: Notify,
     /// Makes the watcher resubscribe.
     pub sources_changed: Notify,
+    /// Wakes the portal loop (`portal::portal_loop`).
+    pub portal_now: Notify,
     /// Wakes the inbox publisher (and the portal's responses).
     pub inbox_changed: Notify,
     /// The portal's built files, if the bridge publishes a portal.
@@ -136,6 +141,7 @@ impl App {
             .expect("not poisoned")
             .insert("*".into());
         self.sync_now.notify_one();
+        self.portal_now.notify_one();
     }
 
     /// Wakes the sync loop for the sources that read contract `id`.
@@ -143,6 +149,7 @@ impl App {
         self.feed_cache.lock().expect("not poisoned").remove(id);
         self.changed.lock().expect("not poisoned").insert(id.into());
         self.sync_now.notify_one();
+        self.portal_now.notify_one();
     }
 }
 
@@ -186,6 +193,8 @@ async fn main() -> Result<()> {
     let app = Arc::new(App {
         db,
         node: Node::new(config.node.clone(), Duration::from_secs(120)),
+        portal_node: Node::new(config.node.clone(), Duration::from_secs(120)),
+        portal_now: Notify::new(),
         domain: config.domain.clone(),
         inbox_key,
         sync_now: Notify::new(),
@@ -213,7 +222,8 @@ async fn main() -> Result<()> {
     tokio::spawn(sync::run(federation.to_request_data(), poll));
     tokio::spawn(sync::watch(app.clone(), poll));
     tokio::spawn(sync::publish_inboxes(app.clone()));
-    if app.portal.is_some() {
+    if let Some(dir) = &app.portal {
+        tokio::spawn(portal::portal_loop(app.clone(), dir.clone()));
         tokio::spawn(portal::proof_loop(app.clone()));
     }
 

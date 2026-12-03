@@ -308,7 +308,8 @@ impl Portal {
 
     /// Registers this app key with the meta contract, after making sure its
     /// request log exists (so the bridge can subscribe to it at once).
-    /// `again`: send it even if this node's copy has it already (an update the
+    /// `again`: also put the whole meta state with it, which the network
+    /// passes on even when this node's copy has it already (an update the
     /// bridge's node missed; the contract drops repeats).
     pub async fn register(&self, id: &Identity, again: bool) -> Result<(), String> {
         let app = id.app();
@@ -342,13 +343,41 @@ impl Portal {
         {
             return Ok(());
         }
+        let registration = Registration::new(credential, &app, &params);
+        if again {
+            let mut meta = meta;
+            if !meta
+                .registrations
+                .iter()
+                .any(|r| r.credential == registration.credential)
+            {
+                meta.registrations.push(registration.clone());
+            }
+            let state = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
+            self.site.put_again(*key.id(), state).await?;
+            return Ok(());
+        }
         let delta = MetaDelta {
             config: None,
-            registrations: vec![Registration::new(credential, &app, &params)],
+            registrations: vec![registration],
         };
         self.site
             .update(key, serde_json::to_vec(&delta).map_err(|e| e.to_string())?)
             .await
+    }
+
+    /// Puts this sign-in's request log again, as this node holds it: for
+    /// requests the bridge's node missed (a PUT goes on to the network even
+    /// when nothing changes here).
+    pub async fn resend_requests(&self, id: &Identity) -> Result<(), String> {
+        let app = id.app();
+        let requests = *fedlink_core::contract_key(&app.verifying_key(), REQUESTS).id();
+        if let Some(state) = self.site.get(requests).await? {
+            self.site
+                .put(CONTRACT_WASM, params(&app.verifying_key(), REQUESTS), state)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn request_log(&self, app: &SigningKey) -> Result<(u64, Log<Sealed>), String> {

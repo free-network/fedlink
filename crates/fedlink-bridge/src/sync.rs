@@ -73,10 +73,7 @@ pub async fn run(data: Ctx, every: Duration) {
                 Err(e) => warn!("dropping unused media: {e:#}"),
             }
         }
-        if let Some(dir) = &data.portal {
-            if let Err(e) = portal::sync(&data, dir).await {
-                warn!("portal: {e:#}");
-            }
+        if data.portal.is_some() {
             // Post and follower counts may have moved: devices hear of it.
             data.inbox_changed.notify_one();
         }

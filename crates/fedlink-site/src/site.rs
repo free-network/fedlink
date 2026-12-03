@@ -43,6 +43,20 @@ impl Site {
         &self,
         id: ContractInstanceId,
     ) -> Result<Option<(Vec<u8>, Vec<u8>, String)>, String> {
+        Ok(self.get_with_code(id).await?.map(|(contract, state)| {
+            (
+                state,
+                contract.params().into_bytes(),
+                contract.key().encoded_code_hash(),
+            )
+        }))
+    }
+
+    /// A contract with its code, and its state.
+    async fn get_with_code(
+        &self,
+        id: ContractInstanceId,
+    ) -> Result<Option<(ContractContainer, Vec<u8>)>, String> {
         let answer = self
             .node
             .request(ClientRequest::ContractOp(ContractRequest::Get {
@@ -57,11 +71,7 @@ impl Site {
                 key,
                 contract: Some(contract),
                 state,
-            })) if *key.id() == id => Ok(Some((
-                state.to_vec(),
-                contract.params().into_bytes(),
-                key.encoded_code_hash(),
-            ))),
+            })) if *key.id() == id => Ok(Some((contract, state.to_vec()))),
             Ok(HostResponse::ContractResponse(ContractResponse::NotFound { .. })) => Ok(None),
             Err(e)
                 if matches!(
@@ -75,6 +85,19 @@ impl Site {
             }
             other => Err(unexpected("GET", other)),
         }
+    }
+
+    /// Puts `state` into contract `id` again, with the code the network has
+    /// for it. A PUT goes on to the network even when this node's copy holds
+    /// the state already; an UPDATE that changes nothing here goes no
+    /// further, so a peer that missed it never hears of it. False: no such
+    /// contract.
+    pub async fn put_again(&self, id: ContractInstanceId, state: Vec<u8>) -> Result<bool, String> {
+        let Some((contract, _)) = self.get_with_code(id).await? else {
+            return Ok(false);
+        };
+        self.put_container(contract, state).await?;
+        Ok(true)
     }
 
     /// Subscribes to a contract: [`Site::changes`] yields its id when it changes.
@@ -323,12 +346,25 @@ impl Site {
     /// Stores `state` in the contract with `code` and `params`, creating it if needed.
     pub async fn put(&self, code: &[u8], params: Vec<u8>, state: Vec<u8>) -> Result<(), String> {
         let code = Arc::new(ContractCode::from(code.to_vec()));
+        self.put_container(
+            ContractContainer::from(ContractWasmAPIVersion::V1(WrappedContract::new(
+                code,
+                Parameters::from(params),
+            ))),
+            state,
+        )
+        .await
+    }
+
+    async fn put_container(
+        &self,
+        contract: ContractContainer,
+        state: Vec<u8>,
+    ) -> Result<(), String> {
         let answer = self
             .node
             .request(ClientRequest::ContractOp(ContractRequest::Put {
-                contract: ContractContainer::from(ContractWasmAPIVersion::V1(
-                    WrappedContract::new(code, Parameters::from(params)),
-                )),
+                contract,
                 state: WrappedState::new(state),
                 related_contracts: Default::default(),
                 subscribe: false,
