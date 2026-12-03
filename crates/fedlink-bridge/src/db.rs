@@ -94,7 +94,7 @@ pub struct RemoteActor {
     pub fetched_at: i64,
 }
 
-const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, contract, kind, enabled, private_key, public_key, last_sync, last_error, detected_kind, parent, author, persona";
+const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, contract, kind, enabled, private_key, public_key, last_sync, last_error, detected_kind, parent, author, persona, portal_outbox";
 
 fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
     Ok(Source {
@@ -107,6 +107,7 @@ fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
             owner_key: r.try_get("owner_key")?,
             contract: r.try_get("contract")?,
             kind: r.try_get("kind")?,
+            portal_outbox: r.try_get::<i64, _>("portal_outbox")? != 0,
             enabled: r.try_get::<i64, _>("enabled")? != 0,
         },
         private_key: r.try_get("private_key")?,
@@ -278,7 +279,7 @@ impl Db {
     /// Returns whether the source exists.
     pub async fn update_source(&self, c: &SourceConfig) -> Result<bool> {
         let done = sqlx::query(
-            "UPDATE sources SET display_name = $2, summary = $3, site = $4, feed_path = $5, owner_key = $6, enabled = $7, contract = $8, kind = $9
+            "UPDATE sources SET display_name = $2, summary = $3, site = $4, feed_path = $5, owner_key = $6, enabled = $7, contract = $8, kind = $9, portal_outbox = $10
              WHERE name = $1 AND parent IS NULL",
         )
         .bind(&c.name)
@@ -290,6 +291,7 @@ impl Db {
         .bind(c.enabled as i64)
         .bind(&c.contract)
         .bind(&c.kind)
+        .bind(c.portal_outbox as i64)
         .execute(&self.pool)
         .await?;
         // An extracted contract's accounts follow its switch.
@@ -770,10 +772,56 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
-    /// (app key, persona, registration JSON) of every registered app key.
+    /// Every registration JSON, unlinked devices' too (a new meta contract
+    /// carries them all over: the contract cannot forget one anyway).
+    pub async fn registrations(&self) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT registration FROM app_keys ORDER BY app_key")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| r.try_get("registration"))
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// The persona's linked devices: (app key, name).
+    pub async fn devices(&self, persona: &str) -> Result<Vec<(String, Option<String>)>> {
+        let rows = sqlx::query(
+            "SELECT app_key, device FROM app_keys WHERE persona = $1 AND unlinked = 0 ORDER BY app_key",
+        )
+        .bind(persona)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Ok((r.try_get("app_key")?, r.try_get("device")?)))
+            .collect::<Result<_, sqlx::Error>>()?)
+    }
+
+    pub async fn name_device(&self, app_key: &str, name: &str) -> Result<()> {
+        sqlx::query("UPDATE app_keys SET device = $2 WHERE app_key = $1")
+            .bind(app_key)
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Unlinks one of `persona`'s devices. Returns whether it was one.
+    pub async fn unlink(&self, persona: &str, app_key: &str) -> Result<bool> {
+        let done =
+            sqlx::query("UPDATE app_keys SET unlinked = 1 WHERE app_key = $1 AND persona = $2")
+                .bind(app_key)
+                .bind(persona)
+                .execute(&self.pool)
+                .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// (app key, persona, registration JSON) of every linked device.
     pub async fn app_keys(&self) -> Result<Vec<(String, String, String)>> {
         let rows =
-            sqlx::query("SELECT app_key, persona, registration FROM app_keys ORDER BY app_key")
+            sqlx::query("SELECT app_key, persona, registration FROM app_keys WHERE unlinked = 0 ORDER BY app_key")
                 .fetch_all(&self.pool)
                 .await?;
         Ok(rows
@@ -934,7 +982,7 @@ impl Db {
 
     /// (app key, persona, version written, change to write) of out-of-date response shards.
     pub async fn dirty_responses(&self) -> Result<Vec<(String, String, i64, i64)>> {
-        let rows = sqlx::query("SELECT app_key, persona, response_version, response_change FROM app_keys WHERE response_change > response_published")
+        let rows = sqlx::query("SELECT app_key, persona, response_version, response_change FROM app_keys WHERE response_change > response_published AND unlinked = 0")
             .fetch_all(&self.pool)
             .await?;
         Ok(rows
@@ -1170,6 +1218,28 @@ mod tests {
             .await
             .unwrap();
         assert!(db.awaiting_proof().await.unwrap().is_empty());
+
+        db.name_device("app2", "phone").await.unwrap();
+        assert_eq!(
+            db.devices("p1").await.unwrap(),
+            vec![("app1".into(), None), ("app2".into(), Some("phone".into()))]
+        );
+        assert!(
+            !db.unlink("p2", "app2").await.unwrap(),
+            "only the persona's own"
+        );
+        assert!(db.unlink("p1", "app2").await.unwrap());
+        assert_eq!(db.devices("p1").await.unwrap().len(), 1);
+        assert_eq!(
+            db.app_keys().await.unwrap().len(),
+            2,
+            "unlinked devices are left out"
+        );
+        assert_eq!(
+            db.registrations().await.unwrap().len(),
+            3,
+            "their registrations are kept"
+        );
 
         db.set_setting("auto_approve", "1").await.unwrap();
         db.set_setting("auto_approve", "0").await.unwrap();

@@ -184,43 +184,67 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
         }
     }
 
+    // Outboxes: the owner key's, and what the persona's devices write in the
+    // portal (ids prefixed by the device, so two devices' entries differ).
+    let mut outboxes: Vec<(String, Result<Log<Command>>)> = Vec::new();
     if let Some(owner) = &s.config.owner_key {
-        match outbox(data, owner).await {
-            Ok(log) => {
-                for entry in log.entries {
-                    let (target, undo) = match entry.item {
-                        Command::Post {
-                            content,
-                            in_reply_to,
-                        } => {
-                            wanted.push(Wanted {
-                                post: entry.id,
-                                content,
-                                url: None,
-                                in_reply_to,
-                                published: entry.at as i64,
-                                sensitive: false,
-                            });
-                            continue;
-                        }
-                        Command::Delete { post } => {
-                            retracted.push(post);
-                            continue;
-                        }
-                        Command::Follow { actor } => (actor, false),
-                        Command::Unfollow { actor } => (actor, true),
-                    };
-                    if data.db.command_done(name, &entry.id).await? {
-                        continue;
-                    }
-                    // A failed (un)follow is retried on the next sync.
-                    match follow(data, &actor, &target, undo).await {
-                        Ok(()) => data.db.mark_command_done(name, &entry.id).await?,
-                        Err(e) => problems.push(format!("(un)follow {target}: {e:#}")),
-                    }
-                }
+        outboxes.push((String::new(), outbox(data, owner).await));
+    }
+    if let (true, Some(persona)) = (s.config.portal_outbox, &s.persona) {
+        let shard = fedlink_core::portal::portal_outbox_name(name);
+        for (app_key, _) in data.db.devices(persona).await? {
+            let log = match parse_key(&app_key) {
+                Ok(k) => data
+                    .node
+                    .read_log::<Command>(&k, &shard)
+                    .await
+                    .map(|l| l.1)
+                    .map_err(Into::into),
+                Err(e) => Err(e.into()),
+            };
+            outboxes.push((format!("{}:", &app_key[..8.min(app_key.len())]), log));
+        }
+    }
+    for (prefix, log) in outboxes {
+        let log = match log {
+            Ok(log) => log,
+            Err(e) => {
+                problems.push(format!("outbox: {e:#}"));
+                continue;
             }
-            Err(e) => problems.push(format!("outbox: {e:#}")),
+        };
+        for entry in log.entries {
+            let id = format!("{prefix}{}", entry.id);
+            let (target, undo) = match entry.item {
+                Command::Post {
+                    content,
+                    in_reply_to,
+                } => {
+                    wanted.push(Wanted {
+                        post: id,
+                        content,
+                        url: None,
+                        in_reply_to,
+                        published: entry.at as i64,
+                        sensitive: false,
+                    });
+                    continue;
+                }
+                Command::Delete { post } => {
+                    retracted.push(format!("{prefix}{post}"));
+                    continue;
+                }
+                Command::Follow { actor } => (actor, false),
+                Command::Unfollow { actor } => (actor, true),
+            };
+            if data.db.command_done(name, &id).await? {
+                continue;
+            }
+            // A failed (un)follow is retried on the next sync.
+            match follow(data, &actor, &target, undo).await {
+                Ok(()) => data.db.mark_command_done(name, &id).await?,
+                Err(e) => problems.push(format!("(un)follow {target}: {e:#}")),
+            }
         }
     }
 

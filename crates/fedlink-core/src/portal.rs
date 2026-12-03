@@ -26,6 +26,13 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub const META_APP_ID: &[u8] = b"fedlink.meta";
 /// Shard of an app key's requests, signed by the app key.
 pub const REQUESTS: &str = "fedlink/requests";
+
+/// Shard of the posts a device writes in the portal for account `account`
+/// (stored name, `user.sub`), signed by its app key: an outbox
+/// (`Log<Command>`) like an owner's.
+pub fn portal_outbox_name(account: &str) -> String {
+    format!("fedlink/outbox/{account}")
+}
 /// Response entry holding the persona's [`PersonaState`].
 pub const STATE: &str = "state";
 /// Domain tags of the signatures in the meta contract.
@@ -197,6 +204,18 @@ pub enum Request {
         owner_key: Option<String>,
         #[serde(default)]
         contract: Option<String>,
+        /// Posts written in the portal by the persona's devices.
+        #[serde(default)]
+        portal: bool,
+    },
+    /// Names the sending device (shown in the device list).
+    NameDevice {
+        name: String,
+    },
+    /// Stops a device of the persona (by app key, base58): its requests and
+    /// its posts are ignored from then on. May be the sending device.
+    UnlinkDevice {
+        app_key: String,
     },
     /// Take over the account the bridge made for an author of an extracted
     /// contract. Done at once when the author key is the persona's own, else
@@ -246,11 +265,25 @@ pub struct Answer {
 pub struct PersonaState {
     pub subdomain: Option<String>,
     pub accounts: Vec<OwnedAccount>,
+    /// The persona's linked devices (app keys).
+    #[serde(default)]
+    pub devices: Vec<Device>,
+}
+
+/// A signed-in device of a persona.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Device {
+    /// Its app key (base58).
+    pub app_key: String,
+    pub name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct OwnedAccount {
     pub handle: String,
+    /// The account's stored name (`user.sub`): its portal outbox shard's name.
+    #[serde(default)]
+    pub name: String,
     pub display_name: Option<String>,
     pub summary: Option<String>,
     pub site: Option<String>,
@@ -261,6 +294,9 @@ pub struct OwnedAccount {
     pub contract: Option<String>,
     #[serde(default)]
     pub kind: Option<String>,
+    /// Posts written in the portal.
+    #[serde(default)]
+    pub portal: bool,
     pub enabled: bool,
     /// Claimed from an extracted contract (profile only).
     pub claimed: bool,

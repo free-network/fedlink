@@ -16,9 +16,9 @@ use chrono::Utc;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fedlink_core::admin::SourceConfig;
 use fedlink_core::portal::{
-    Answer, Config, MetaState, Outcome, OwnedAccount, PersonaState, REQUESTS, Registration,
+    Answer, Config, Device, MetaState, Outcome, OwnedAccount, PersonaState, REQUESTS, Registration,
     Request, STATE, Sealed, SignedConfig, meta_params, meta_pointer_params, meta_pointer_state,
-    responses_name,
+    portal_outbox_name, responses_name,
 };
 use fedlink_core::{Entry, Log, contract_key, key_to_string, parse_key};
 use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
@@ -74,6 +74,15 @@ pub async fn watched(app: &App) -> Result<Vec<ContractInstanceId>> {
     let mut ids = vec![addresses(&app.inbox_key.verifying_key()).meta];
     for (app_key, ..) in app.db.app_keys().await? {
         ids.push(*contract_key(&parse_key(&app_key)?, REQUESTS).id());
+    }
+    // What devices write in the portal for the accounts that post it.
+    for s in app.db.sources().await? {
+        if let (true, Some(persona)) = (s.config.portal_outbox, &s.persona) {
+            for (app_key, _) in app.db.devices(persona).await? {
+                let shard = portal_outbox_name(&s.config.name);
+                ids.push(*contract_key(&parse_key(&app_key)?, &shard).id());
+            }
+        }
     }
     Ok(ids)
 }
@@ -133,7 +142,7 @@ async fn publish(app: &App, dir: &Path) -> Result<()> {
     let published = format!("{meta_hash}:{}", config.version);
     if db.setting("meta_published").await?.as_deref() != Some(published.as_str()) {
         let mut registrations = Vec::new();
-        for (_, _, r) in db.app_keys().await? {
+        for r in db.registrations().await? {
             registrations.push(serde_json::from_str::<Registration>(&r)?);
         }
         let state = MetaState {
@@ -302,6 +311,8 @@ async fn requests(app: &App) -> Result<()> {
                 Ok(req) => {
                     let outcome = if let Some(reason) = refused(app, &persona, &req).await? {
                         Outcome::Rejected { reason }
+                    } else if let Some(o) = device_request(app, &persona, &app_key, &req).await? {
+                        o
                     } else if let Request::ClaimAuthor { handle } = &req {
                         claim(app, &persona, handle).await?
                     } else if needs_approval(&req) && !auto {
@@ -355,6 +366,48 @@ async fn refused(app: &App, persona: &str, req: &Request) -> Result<Option<Strin
         }
     }
     Ok(None)
+}
+
+/// Naming the sending device, or unlinking one of the persona's devices.
+/// `None` for any other request.
+async fn device_request(
+    app: &App,
+    persona: &str,
+    app_key: &str,
+    req: &Request,
+) -> Result<Option<Outcome>> {
+    Ok(match req {
+        Request::NameDevice { name } => {
+            let name = name.trim();
+            Some(if name.is_empty() || name.chars().count() > 40 {
+                Outcome::Rejected {
+                    reason: "a device name is 1-40 characters".into(),
+                }
+            } else {
+                app.db.name_device(app_key, name).await?;
+                app.db.touch_persona(persona).await?;
+                Outcome::Done {
+                    detail: format!("this device is {name}"),
+                }
+            })
+        }
+        Request::UnlinkDevice { app_key: target } => {
+            Some(if app.db.unlink(persona, target).await? {
+                // Its posts and requests stop now; the others hear of it.
+                app.db.touch_persona(persona).await?;
+                app.sources_changed.notify_one();
+                app.sync_now.notify_one();
+                Outcome::Done {
+                    detail: "unlinked".into(),
+                }
+            } else {
+                Outcome::Rejected {
+                    reason: "not one of your devices".into(),
+                }
+            })
+        }
+        _ => None,
+    })
 }
 
 /// Requests that give the persona a new name. (A claim needs a proof instead.)
@@ -622,6 +675,7 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
             feed_path,
             owner_key,
             contract,
+            portal,
         } => {
             let s = match owned(app, persona, handle).await? {
                 Ok(s) => s,
@@ -637,6 +691,7 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
             c.feed_path = feed_path.clone();
             c.owner_key = owner_key.clone();
             c.contract = contract.clone();
+            c.portal_outbox = *portal;
             c.kind = None;
             // The same checks as the admin's, on the account's own name.
             let check = SourceConfig {
@@ -657,14 +712,19 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
             db.update_source(&c).await?;
             Ok(format!("{handle}: {}", found.summary()))
         }
-        // Claims are carried out by `claim` and `check_proofs`, never approved.
+        // Claims are carried out by `claim` and `check_proofs`, devices by
+        // `device_request`: never approved.
         Request::ClaimAuthor { .. } => Err("a claim needs its proof".into()),
+        Request::NameDevice { .. } | Request::UnlinkDevice { .. } => {
+            Err("handled with the device".into())
+        }
     })
 }
 
 /// What a test of an account's sources found.
 #[derive(Default)]
 pub struct Tested {
+    portal: bool,
     website: Option<fedlink_extract::Found>,
     outbox: Option<fedlink_extract::Found>,
     contract: Option<(String, fedlink_extract::Found)>,
@@ -673,6 +733,9 @@ pub struct Tested {
 impl Tested {
     fn summary(&self) -> String {
         let mut parts = Vec::new();
+        if self.portal {
+            parts.push("posts written in the portal".to_string());
+        }
         if let Some(f) = &self.website {
             parts.push(format!("feed with {} posts", f.posts));
         }
@@ -695,7 +758,10 @@ impl Tested {
 /// if one fails.
 pub async fn test_sources(app: &App, c: &SourceConfig) -> Result<Result<Tested, String>> {
     use std::str::FromStr;
-    let mut t = Tested::default();
+    let mut t = Tested {
+        portal: c.portal_outbox,
+        ..Default::default()
+    };
     let instance =
         |id: &str| ContractInstanceId::from_str(id).map_err(|e| format!("contract id {id}: {e}"));
     if let (Some(site), Some(path)) = (&c.site, &c.feed_path) {
@@ -812,6 +878,8 @@ async fn persona_state(app: &App, persona: &str) -> Result<PersonaState> {
         let (followers, _, posts, _) = app.db.counts(&s.config.name).await?;
         accounts.push(OwnedAccount {
             handle: ap::handle(&app.domain, &s.config.name),
+            name: s.config.name.clone(),
+            portal: s.config.portal_outbox,
             display_name: s.config.display_name,
             summary: s.config.summary,
             site: s.config.site,
@@ -825,9 +893,17 @@ async fn persona_state(app: &App, persona: &str) -> Result<PersonaState> {
             followers,
         });
     }
+    let devices = app
+        .db
+        .devices(persona)
+        .await?
+        .into_iter()
+        .map(|(app_key, name)| Device { app_key, name })
+        .collect();
     Ok(PersonaState {
         subdomain: me.and_then(|p| p.subdomain),
         accounts,
+        devices,
     })
 }
 

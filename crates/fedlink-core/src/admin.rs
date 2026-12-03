@@ -32,6 +32,10 @@ pub struct SourceConfig {
     /// Extractor kind for `contract` (one of [`Status::kinds`]); unset: detected.
     #[serde(default)]
     pub kind: Option<String>,
+    /// Posts written in the portal by the owning persona's devices
+    /// (`portal::portal_outbox_name`). Portal accounts only.
+    #[serde(default)]
+    pub portal_outbox: bool,
     pub enabled: bool,
 }
 
@@ -55,7 +59,7 @@ impl SourceConfig {
         if self.kind.is_some() {
             return Some("a kind needs a contract".into());
         }
-        if self.site.is_none() && self.owner_key.is_none() {
+        if self.site.is_none() && self.owner_key.is_none() && !self.portal_outbox {
             return Some("set a site, an owner key, both, or a contract".into());
         }
         if let Some(site) = &self.site {
