@@ -67,8 +67,10 @@
           cargoBuildFlags = [ "-p" pname ];
           cargoTestFlags = [ "-p" pname ];
           nativeBuildInputs = [ pkgs.pkg-config ];
-          # lzma-sys (website archives) and libsqlite3-sys link these via pkg-config.
-          buildInputs = [ pkgs.xz pkgs.sqlite ];
+          # Found via pkg-config: lzma-sys (website archives), libsqlite3-sys, and
+          # aws-lc-sys (rustls under async-openai's reqwest; nixpkgs' cargo hook
+          # requires a system AWS-LC).
+          buildInputs = [ pkgs.xz pkgs.sqlite pkgs.aws-lc ];
           meta.mainProgram = pname;
         };
 
