@@ -1,14 +1,19 @@
 //! The bridge's public homepage: on the main domain its accounts and its
 //! subdomains, on a subdomain that subdomain's accounts.
 
+use axum::Json;
+use axum::extract::{Path, Query};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
+use serde::{Deserialize, Serialize};
 
 use crate::ap::{self, Error};
 use crate::{Ctx, db};
 
 /// One account on the page.
 struct Entry {
+    /// The account's name on this host: its profile is `/@{user}`.
+    user: String,
     handle: String,
     name: Option<String>,
     summary: Option<String>,
@@ -70,6 +75,7 @@ pub async fn page(headers: HeaderMap, data: Ctx) -> Result<Response, Error> {
 async fn entry(data: &Ctx, s: &db::Source) -> Result<Entry, Error> {
     let (followers, _, posts, _) = data.db.counts(&s.config.name).await?;
     Ok(Entry {
+        user: ap::account_host(&data.domain, &s.config.name).0,
         handle: ap::handle(&data.domain, &s.config.name),
         name: s.config.display_name.clone(),
         summary: s.config.summary.clone(),
@@ -77,6 +83,222 @@ async fn entry(data: &Ctx, s: &db::Source) -> Result<Entry, Error> {
         followers,
     })
 }
+
+// Profile previews: a page per account (`/@user`) and its followers
+// (`/@user/followers`), filled page by page from the preview API as the
+// visitor scrolls.
+
+/// Items per API page.
+const PAGE: i64 = 20;
+
+#[derive(Deserialize)]
+pub struct Cursor {
+    cursor: Option<String>,
+}
+
+/// One page of the preview API; `next` is the cursor for the page after it.
+#[derive(Serialize)]
+pub struct Page<T> {
+    items: Vec<T>,
+    next: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct PostPreview {
+    /// Sanitized HTML.
+    content: String,
+    url: Option<String>,
+    id: String,
+    /// Unix seconds.
+    published: i64,
+    sensitive: bool,
+}
+
+#[derive(Serialize)]
+pub struct FollowerPreview {
+    actor: String,
+    handle: Option<String>,
+    name: Option<String>,
+}
+
+/// `GET /api/preview/:user/posts`: newest first.
+pub async fn posts_api(
+    Path(user): Path<String>,
+    Query(q): Query<Cursor>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<Json<Page<PostPreview>>, Error> {
+    let source = ap::requested(&data, &headers, &user).await?;
+    // Cursor: "published:ap_id" of the last post shown.
+    let before = q
+        .cursor
+        .as_deref()
+        .and_then(|c| c.split_once(':'))
+        .and_then(|(at, id)| Some((at.parse().ok()?, id)));
+    let posts = data
+        .db
+        .posts_page(&source.config.name, before, PAGE)
+        .await?;
+    let next = (posts.len() as i64 == PAGE)
+        .then(|| posts.last().map(|p| format!("{}:{}", p.published, p.ap_id)))
+        .flatten();
+    Ok(Json(Page {
+        items: posts
+            .into_iter()
+            .map(|p| PostPreview {
+                content: ammonia::clean(&p.content),
+                url: p.url,
+                id: p.ap_id,
+                published: p.published,
+                sensitive: p.sensitive,
+            })
+            .collect(),
+        next,
+    }))
+}
+
+/// `GET /api/preview/:user/followers`: by actor id.
+pub async fn followers_api(
+    Path(user): Path<String>,
+    Query(q): Query<Cursor>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<Json<Page<FollowerPreview>>, Error> {
+    let source = ap::requested(&data, &headers, &user).await?;
+    let rows = data
+        .db
+        .followers_page(&source.config.name, q.cursor.as_deref(), PAGE)
+        .await?;
+    let next = (rows.len() as i64 == PAGE)
+        .then(|| rows.last().map(|r| r.0.clone()))
+        .flatten();
+    Ok(Json(Page {
+        items: rows
+            .into_iter()
+            .map(|(actor, handle, name)| FollowerPreview {
+                actor,
+                handle,
+                name,
+            })
+            .collect(),
+        next,
+    }))
+}
+
+/// `GET /@:user`: the account and its posts.
+pub async fn profile(
+    Path(user): Path<String>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<Response, Error> {
+    profile_page(user, headers, data, false).await
+}
+
+/// `GET /@:user/followers`.
+pub async fn followers(
+    Path(user): Path<String>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<Response, Error> {
+    profile_page(user, headers, data, true).await
+}
+
+async fn profile_page(
+    user: String,
+    headers: HeaderMap,
+    data: Ctx,
+    followers: bool,
+) -> Result<Response, Error> {
+    // The route is `/:user`: profiles are only the "@user" paths.
+    let host = ap::request_host(&headers).to_owned();
+    let found = match user.strip_prefix('@') {
+        Some(u) => ap::requested(&data, &headers, u).await.ok(),
+        None => None,
+    };
+    let Some(source) = found else {
+        let body = "<section class=\"card\"><p class=\"muted\" style=\"margin:0\">No such account here.</p></section>";
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Html(shell(&host, &data.domain, body)),
+        )
+            .into_response());
+    };
+    let e = entry(&data, &source).await?;
+    Ok(Html(shell(&host, &data.domain, &profile_body(&e, followers))).into_response())
+}
+
+fn profile_body(e: &Entry, followers: bool) -> String {
+    let user = esc(&e.user);
+    let (title, api) = if followers {
+        ("Followers", format!("/api/preview/{user}/followers"))
+    } else {
+        ("Posts", format!("/api/preview/{user}/posts"))
+    };
+    let tabs = if followers {
+        format!(
+            "<a href=\"/@{user}\">{} posts</a> · <strong>{} followers</strong>",
+            e.posts, e.followers
+        )
+    } else {
+        format!(
+            "<strong>{} posts</strong> · <a href=\"/@{user}/followers\">{} followers</a>",
+            e.posts, e.followers
+        )
+    };
+    format!(
+        r#"<section class="card"><div class="card-header"><div><h2>{name}</h2><span class="muted">{handle}</span></div><span class="muted">{tabs}</span></div>{summary}<p class="muted" style="margin:.5rem 0 0">Search <strong>{handle}</strong> in Mastodon or any fediverse app to follow it. <a href="/">All accounts</a></p></section>
+<section class="card"><div class="card-header"><h2>{title}</h2></div><ul class="list feed" id="items" data-api="{api}" data-kind="{kind}"></ul><div id="end" class="loading"><span class="spinner"></span>Loading…</div></section>
+<script>{SCROLL_JS}</script>"#,
+        name = e.name.as_deref().map(esc).unwrap_or_else(|| user.clone()),
+        handle = esc(&e.handle),
+        summary = e
+            .summary
+            .as_deref()
+            .map(|s| format!("<div>{}</div>", ammonia::clean(s)))
+            .unwrap_or_default(),
+        kind = if followers { "followers" } else { "posts" },
+    )
+}
+
+/// Fetches the next page when the end of the list comes into view.
+/// Post content is sanitized by the bridge; everything else goes in as text.
+const SCROLL_JS: &str = r#"
+const list = document.getElementById('items'), end = document.getElementById('end');
+let next = null, done = false, busy = false;
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function post(p) {
+  const li = el('li'), body = el('div', 'post');
+  body.innerHTML = p.content;
+  if (p.sensitive) { const d = el('details'); d.append(el('summary', null, 'Sensitive content'), body); li.append(d); } else li.append(body);
+  const meta = el('div', 'muted');
+  const when = new Date(p.published * 1000).toLocaleString();
+  if (p.url) { const a = el('a', null, when); a.href = p.url; a.rel = 'nofollow noopener'; meta.append(a); } else meta.textContent = when;
+  li.append(meta);
+  return li;
+}
+function follower(f) {
+  const li = el('li'), a = el('a', null, f.handle || f.actor);
+  a.href = f.actor; a.rel = 'nofollow noopener';
+  li.append(a);
+  if (f.name) li.append(el('span', 'muted', f.name));
+  return li;
+}
+async function more() {
+  if (done || busy) return;
+  busy = true;
+  try {
+    const r = await fetch(list.dataset.api + (next ? '?cursor=' + encodeURIComponent(next) : ''));
+    if (!r.ok) throw new Error(r.status);
+    const page = await r.json();
+    for (const it of page.items) list.append(list.dataset.kind === 'posts' ? post(it) : follower(it));
+    next = page.next; done = !next;
+  } catch (e) { end.textContent = 'Could not load more.'; busy = false; return; }
+  busy = false;
+  if (done) { end.className = 'muted'; end.textContent = list.children.length ? '' : 'Nothing here yet.'; return; }
+  if (end.getBoundingClientRect().top < innerHeight) more();
+}
+new IntersectionObserver(e => { if (e[0].isIntersecting) more(); }).observe(end);
+"#;
 
 fn esc(s: &str) -> String {
     ammonia::clean_text(s)
@@ -96,7 +318,7 @@ fn render(
         body.push_str("<section class=\"card\"><div class=\"card-header\"><h2>Accounts</h2><span class=\"muted\">Search a handle in Mastodon or any fediverse app to follow it</span></div><ul class=\"list\">");
         for a in accounts {
             body.push_str(&format!(
-                "<li><span><strong>{}</strong>{}{}</span><span class=\"muted\">{} posts · {} followers</span></li>",
+                "<li><span><a href=\"/@{user}\"><strong>{}</strong></a>{}{}</span><span class=\"muted\">{} posts · <a href=\"/@{user}/followers\">{} followers</a></span></li>",
                 esc(&a.handle),
                 a.name
                     .as_deref()
@@ -108,6 +330,7 @@ fn render(
                     .unwrap_or_default(),
                 a.posts,
                 a.followers,
+                user = esc(&a.user),
             ));
         }
         body.push_str("</ul></section>");
@@ -123,6 +346,11 @@ fn render(
         }
         body.push_str("</ul></section>");
     }
+    shell(host, domain, &body)
+}
+
+/// The page around `body`: top bar, development warning, headline.
+fn shell(host: &str, domain: &str, body: &str) -> String {
     let context = if host == domain {
         String::new()
     } else {
@@ -178,6 +406,7 @@ mod tests {
     #[test]
     fn escapes() {
         let a = Entry {
+            user: "a".into(),
             handle: "@a@b".into(),
             name: Some("<script>x</script>".into()),
             summary: Some("<p>hi</p><script>x</script>".into()),

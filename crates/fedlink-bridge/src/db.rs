@@ -380,6 +380,35 @@ impl Db {
             .collect::<Result<_, _>>()?)
     }
 
+    /// Up to `limit` followers (actor id, handle, name) after `after`, by actor id.
+    pub async fn followers_page(
+        &self,
+        name: &str,
+        after: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<(String, Option<String>, Option<String>)>> {
+        let rows = sqlx::query(
+            "SELECT f.actor AS actor, a.handle AS handle, a.name AS name
+             FROM followers f LEFT JOIN actors a ON a.id = f.actor
+             WHERE f.source = $1 AND f.actor > $2 ORDER BY f.actor LIMIT $3",
+        )
+        .bind(name)
+        .bind(after.unwrap_or(""))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.try_get("actor")?,
+                    r.try_get("handle")?,
+                    r.try_get("name")?,
+                ))
+            })
+            .collect::<Result<_, sqlx::Error>>()?)
+    }
+
     pub async fn add_follower(&self, name: &str, actor: &str, inbox: &str) -> Result<()> {
         sqlx::query(
             "INSERT INTO followers (source, actor, inbox) VALUES ($1, $2, $3)
@@ -451,6 +480,30 @@ impl Db {
             .bind(name)
             .fetch_all(&self.pool)
             .await?;
+        Ok(rows.iter().map(post_from_row).collect::<Result<_, _>>()?)
+    }
+
+    /// Up to `limit` live posts, newest first, older than `before`
+    /// (published, ap_id): keyset paging for the public preview.
+    pub async fn posts_page(
+        &self,
+        name: &str,
+        before: Option<(i64, &str)>,
+        limit: i64,
+    ) -> Result<Vec<Post>> {
+        let (at, id) = before.unwrap_or((i64::MAX, ""));
+        let rows = sqlx::query(
+            "SELECT * FROM posts WHERE source = $1 AND deleted = 0
+             AND (published < $2 OR (published = $2 AND ap_id < $3) OR $4 = 0)
+             ORDER BY published DESC, ap_id DESC LIMIT $5",
+        )
+        .bind(name)
+        .bind(at)
+        .bind(id)
+        .bind(before.is_some() as i64)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.iter().map(post_from_row).collect::<Result<_, _>>()?)
     }
 
@@ -1011,6 +1064,50 @@ mod tests {
             enabled: true,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn preview_pages() {
+        let db = db().await;
+        let post = |i: i64| Post {
+            post: format!("p{i}"),
+            ap_id: format!("https://b/p{i}"),
+            content: "x".into(),
+            url: None,
+            in_reply_to: None,
+            published: i / 2, // pairs share a timestamp
+            deleted: false,
+            sensitive: false,
+        };
+        for i in 0..7 {
+            db.upsert_post("pv", &post(i)).await.unwrap();
+        }
+        let mut seen = Vec::new();
+        let mut before: Option<(i64, String)> = None;
+        loop {
+            let page = db
+                .posts_page("pv", before.as_ref().map(|(a, i)| (*a, i.as_str())), 3)
+                .await
+                .unwrap();
+            seen.extend(page.iter().map(|p| p.post.clone()));
+            if page.len() < 3 {
+                break;
+            }
+            let last = page.last().unwrap();
+            before = Some((last.published, last.ap_id.clone()));
+        }
+        assert_eq!(seen, ["p6", "p5", "p4", "p3", "p2", "p1", "p0"]);
+
+        for a in ["https://r/c", "https://r/a", "https://r/b"] {
+            db.add_follower("pv", a, "https://r/inbox").await.unwrap();
+        }
+        let first = db.followers_page("pv", None, 2).await.unwrap();
+        assert_eq!(first.len(), 2);
+        let rest = db.followers_page("pv", Some(&first[1].0), 2).await.unwrap();
+        assert_eq!(
+            rest.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            ["https://r/c"]
+        );
     }
 
     #[tokio::test]

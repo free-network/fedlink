@@ -987,6 +987,13 @@ async fn add_inbound(data: &Ctx, source: &str, ap: &str, entry: Inbound) -> Resu
 pub fn router() -> Router {
     Router::new()
         .route("/", get(crate::home::page))
+        .route("/:user", get(crate::home::profile))
+        .route("/:user/followers", get(crate::home::followers))
+        .route("/api/preview/:user/posts", get(crate::home::posts_api))
+        .route(
+            "/api/preview/:user/followers",
+            get(crate::home::followers_api),
+        )
         .route("/.well-known/webfinger", get(webfinger))
         .route("/users/:name", get(actor))
         .route("/users/:name/inbox", post(inbox))
@@ -1016,7 +1023,11 @@ pub fn request_host(headers: &HeaderMap) -> &str {
 }
 
 /// The enabled account `user` on the host this request was sent to.
-async fn requested(data: &Ctx, headers: &HeaderMap, user: &str) -> Result<db::Source, Error> {
+pub(crate) async fn requested(
+    data: &Ctx,
+    headers: &HeaderMap,
+    user: &str,
+) -> Result<db::Source, Error> {
     let host = request_host(headers);
     let name = account_name(&data.domain, user, host).ok_or_else(|| not_found(user))?;
     enabled_source(data, &name).await
