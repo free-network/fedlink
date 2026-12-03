@@ -366,18 +366,17 @@ impl Portal {
             .await
     }
 
-    /// Puts this sign-in's request log again, as this node holds it: for
-    /// requests the bridge's node missed (a PUT goes on to the network even
-    /// when nothing changes here).
+    /// Writes this sign-in's request log again under the next version: for
+    /// requests the bridge's node missed. The same bytes again would change
+    /// nothing anywhere and go no further; a new version is a change every
+    /// node passes on to its subscribers, the bridge's node among them.
     pub async fn resend_requests(&self, id: &Identity) -> Result<(), String> {
         let app = id.app();
-        let requests = *fedlink_core::contract_key(&app.verifying_key(), REQUESTS).id();
-        if let Some(state) = self.site.get(requests).await? {
-            self.site
-                .put(CONTRACT_WASM, params(&app.verifying_key(), REQUESTS), state)
-                .await?;
-        }
-        Ok(())
+        let (version, log) = self.request_log(&app).await?;
+        let state = write(&log, &app, REQUESTS, version + 1).map_err(|e| e.to_string())?;
+        self.site
+            .put(CONTRACT_WASM, params(&app.verifying_key(), REQUESTS), state)
+            .await
     }
 
     async fn request_log(&self, app: &SigningKey) -> Result<(u64, Log<Sealed>), String> {
