@@ -108,6 +108,23 @@ the bridge publishes a Freenet page where people get accounts themselves:
 New subdomains and accounts wait for the admin. The admin UI lists
 them, and approvals can be switched off there.
 
+Approving new subdomains and accounts has three modes in the admin UI:
+manual (the admin decides each one), LLM moderation, or always allow. With
+LLM moderation an OpenAI(-compatible) model, through
+[swiftide](https://github.com/bosun-ai/swiftide), checks the requested names
+and profile text for profanity and inconsiderate language: what passes is
+approved at once. A declined request can be appealed, and goes to the
+admin's appeal queue with the model's reason and the appeal. When the model
+gives no verdict after three tries, the bridge appeals for the user and
+flags the appeal as its own. To enable it:
+
+```toml
+# fedlink.toml; the key comes from OPENAI_API_KEY
+[moderation]
+model = "gpt-4o-mini"          # default
+# api_base = "http://127.0.0.1:8080/v1"   # any OpenAI-compatible endpoint
+```
+
 How it works: the bridge publishes the page (a web container signed with its
 key), a meta contract and a [freenet-migrate](https://github.com/freenet/freenet-migrate)
 pointer to it, so the meta contract's code can be upgraded. The meta contract

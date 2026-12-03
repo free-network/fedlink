@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 use fedlink_core::admin::{
-    Decision, PortalSettings, PortalStatus, SourceConfig, SourceStatus, Status,
+    ApprovalMode, Decision, PortalSettings, PortalStatus, SourceConfig, SourceStatus, Status,
 };
 use fedlink_core::portal::Request as PortalRequestKind;
 use gloo_net::http::{Request, Response};
@@ -49,8 +49,8 @@ async fn remove(name: String) -> Result<(), String> {
     .map(drop)
 }
 
-async fn set_auto_approve(auto_approve: bool) -> Result<(), String> {
-    let req = Request::put("/api/portal/settings").json(&PortalSettings { auto_approve });
+async fn set_mode(mode: ApprovalMode) -> Result<(), String> {
+    let req = Request::put("/api/portal/settings").json(&PortalSettings { mode });
     check(req.map_err(|e| e.to_string())?.send().await)
         .await
         .map(drop)
@@ -326,7 +326,24 @@ fn requester(r: &fedlink_core::admin::PendingRequest) -> String {
 
 #[component]
 fn PortalCard(portal: PortalStatus, on_change: EventHandler<Result<(), String>>) -> Element {
-    let auto = portal.settings.auto_approve;
+    let mode = portal.settings.mode;
+    let modes = [
+        (
+            ApprovalMode::Manual,
+            "Manual",
+            "You approve every new subdomain and account.",
+        ),
+        (
+            ApprovalMode::Llm,
+            "LLM moderation",
+            "An LLM checks names and profile text for profanity and inconsiderate language. What passes is approved at once; declined requests can be appealed to you.",
+        ),
+        (
+            ApprovalMode::Allow,
+            "Always allow",
+            "Everything is approved at once.",
+        ),
+    ];
     let mut saving = use_signal(|| false);
     rsx! {
         section { class: "card",
@@ -345,19 +362,40 @@ fn PortalCard(portal: PortalStatus, on_change: EventHandler<Result<(), String>>)
                 "Badge holders sign in with Viso and ask for a subdomain and accounts. Meta contract "
                 code { "{portal.meta}" }
             }
-            label { class: "check field",
-                input {
-                    r#type: "checkbox",
-                    checked: auto,
-                    disabled: saving(),
-                    onchange: move |e| async move {
-                        saving.set(true);
-                        on_change.call(set_auto_approve(e.checked()).await);
-                        saving.set(false);
-                    },
+            fieldset { class: "choices",
+                legend { "New subdomains and accounts" if saving() { Spinner {} } }
+                for (m, label, explain) in modes {
+                    label { class: "check",
+                        input {
+                            r#type: "radio",
+                            name: "approval-mode",
+                            checked: mode == m,
+                            disabled: saving() || (m == ApprovalMode::Llm && !portal.moderation_available),
+                            onchange: move |_| async move {
+                                saving.set(true);
+                                on_change.call(set_mode(m).await);
+                                saving.set(false);
+                            },
+                        }
+                        span {
+                            strong { "{label}" }
+                            span { class: "hint",
+                                "{explain}"
+                                if m == ApprovalMode::Llm && !portal.moderation_available {
+                                    " Needs [moderation] in fedlink.toml and OPENAI_API_KEY."
+                                }
+                            }
+                        }
+                    }
                 }
-                "Approve requests automatically"
-                if saving() { Spinner {} }
+            }
+            if !portal.appeals.is_empty() {
+                h3 { "Appeals" }
+                ul { class: "list",
+                    for r in portal.appeals.clone() {
+                        PendingRow { key: "{r.app_key}{r.id}", request: r, on_change }
+                    }
+                }
             }
             if !portal.pending.is_empty() {
                 h3 { "Waiting for you" }
@@ -414,6 +452,18 @@ fn PendingRow(
                 strong { {describe(&request.request)} }
                 br {}
                 span { class: "muted", {requester(&request)} }
+                if let Some(m) = &request.moderation {
+                    br {}
+                    if request.by_system {
+                        span { class: "badge warn", "Appealed by the system" }
+                        " "
+                    }
+                    span { class: "muted", "Moderation: {m}" }
+                }
+                if let Some(a) = &request.appeal {
+                    br {}
+                    span { "Appeal: “{a}”" }
+                }
             }
             span { class: "actions",
                 button {

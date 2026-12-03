@@ -206,13 +206,18 @@ pub fn App() -> Element {
             // A subdomain request still unanswered or waiting for the admin.
             let asking = requests().into_iter().find_map(|(_, r, o)| match (r, o) {
                 (Request::ClaimSubdomain { name }, None) => Some((name, false)),
-                (Request::ClaimSubdomain { name }, Some(Outcome::Pending)) => Some((name, true)),
+                (
+                    Request::ClaimSubdomain { name },
+                    Some(Outcome::Pending | Outcome::Appealed { .. }),
+                ) => Some((name, true)),
                 _ => None,
             });
             // Requests not answered yet (or waiting for the admin), per element.
             let open: Vec<Request> = requests()
                 .into_iter()
-                .filter(|(_, _, o)| matches!(o, None | Some(Outcome::Pending)))
+                .filter(|(_, _, o)| {
+                    matches!(o, None | Some(Outcome::Pending | Outcome::Appealed { .. }))
+                })
                 .map(|(_, r, _)| r)
                 .collect();
             let creating = open
@@ -286,6 +291,9 @@ pub fn App() -> Element {
                                     if let (Request::ClaimAuthor { handle }, Some(Outcome::AwaitingProof { text })) = (&r, &o) {
                                         ProofBox { handle: handle.clone(), text: text.clone() }
                                     }
+                                    if let Some(Outcome::Moderated { .. }) = &o {
+                                        AppealBox { request: id.clone(), busy, on_send: send }
+                                    }
                                 }
                             }
                         }
@@ -340,6 +348,7 @@ fn action(r: &Request) -> String {
         Request::ClaimAuthor { handle } => format!("claiming {handle}"),
         Request::NameDevice { name } => format!("naming this device {name}"),
         Request::UnlinkDevice { .. } => "unlinking a device".into(),
+        Request::Appeal { .. } => "sending an appeal".into(),
     }
 }
 
@@ -365,6 +374,7 @@ fn describe(r: &Request) -> String {
         Request::UnlinkDevice { app_key } => {
             format!("Unlink device {}…", &app_key[..8.min(app_key.len())])
         }
+        Request::Appeal { .. } => "Appeal".into(),
     }
 }
 
@@ -375,6 +385,14 @@ fn OutcomeBadge(outcome: Option<Outcome>) -> Element {
         Some(Outcome::Pending) => {
             rsx! { span { class: "badge warn", Spinner {} "Waiting for the admin" } }
         }
+        Some(Outcome::Moderated { reason }) => rsx! {
+            span { class: "badge err", title: "{reason}", "Declined by automatic moderation: {reason}" }
+        },
+        Some(Outcome::Appealed { by_system, .. }) => rsx! {
+            span { class: "badge warn", Spinner {}
+                if by_system { "Waiting for the admin (moderation gave no answer)" } else { "Appeal waiting for the admin" }
+            }
+        },
         Some(Outcome::AwaitingProof { .. }) => {
             rsx! { span { class: "badge warn", Spinner {} "Waiting for your proof post" } }
         }
@@ -664,6 +682,37 @@ fn Devices(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Appealing a request automatic moderation declined: why it is fine.
+#[component]
+fn AppealBox(request: String, busy: bool, on_send: EventHandler<Request>) -> Element {
+    let mut text = use_signal(String::new);
+    let mut open = use_signal(|| false);
+    rsx! {
+        div { class: "proof",
+            if open() {
+                label { "Why is it fine? The bridge's admin reads this."
+                    textarea { rows: 2, value: "{text}", oninput: move |e| text.set(e.value()) }
+                }
+                div { class: "actions", style: "margin-top: .5rem",
+                    button {
+                        class: "primary",
+                        disabled: busy || text().trim().is_empty(),
+                        onclick: move |_| {
+                            on_send.call(Request::Appeal { request: request.clone(), text: text().trim().to_owned() });
+                            open.set(false);
+                        },
+                        if busy { Spinner {} }
+                        "Send appeal"
+                    }
+                    button { onclick: move |_| open.set(false), "Cancel" }
+                }
+            } else {
+                button { onclick: move |_| open.set(true), "Appeal to the admin" }
             }
         }
     }
