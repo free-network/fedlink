@@ -333,13 +333,6 @@ impl SourceKind {
         }
     }
 
-    fn from_value(v: &str) -> Self {
-        Self::ALL
-            .into_iter()
-            .find(|k| k.value() == v)
-            .unwrap_or(Self::Website)
-    }
-
     fn label(self) -> &'static str {
         match self {
             Self::Website => "A Freenet website's feed",
@@ -531,11 +524,18 @@ fn AccountCard(account: OwnedAccount, busy: bool, on_send: EventHandler<Request>
                         });
                     },
                     h3 { "Sources" }
-                    label { "What this account posts"
-                        select {
-                            onchange: move |e| kind.set(SourceKind::from_value(&e.value())),
-                            for k in SourceKind::ALL {
-                                option { value: k.value(), selected: kind() == k, {k.label()} }
+                    fieldset { class: "choices",
+                        legend { "What this account posts" }
+                        for k in SourceKind::ALL {
+                            label { class: "check",
+                                input {
+                                    r#type: "radio",
+                                    name: "source-{handle}",
+                                    value: k.value(),
+                                    checked: kind() == k,
+                                    onchange: move |_| kind.set(k),
+                                }
+                                {k.label()}
                             }
                         }
                     }
