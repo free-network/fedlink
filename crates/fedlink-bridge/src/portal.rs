@@ -6,6 +6,7 @@
 //! Requests that give someone a new name (a subdomain, an account, a claimed
 //! author account) wait for the admin unless the admin turned approvals off.
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::Path;
 
@@ -301,6 +302,8 @@ async fn requests(app: &App) -> Result<()> {
                 Ok(req) => {
                     let outcome = if let Some(reason) = refused(app, &persona, &req).await? {
                         Outcome::Rejected { reason }
+                    } else if let Request::ClaimAuthor { handle } = &req {
+                        claim(app, &persona, handle).await?
                     } else if needs_approval(&req) && !auto {
                         Outcome::Pending
                     } else {
@@ -329,6 +332,9 @@ async fn requests(app: &App) -> Result<()> {
 /// A request refused at once, before the admin sees it: a second subdomain
 /// (subdomains are permanent), or one while another is still waiting.
 async fn refused(app: &App, persona: &str, req: &Request) -> Result<Option<String>> {
+    if let Request::ClaimAuthor { handle } = req {
+        return Ok(claimable(app, handle).await?.err());
+    }
     let Request::ClaimSubdomain { .. } = req else {
         return Ok(None);
     };
@@ -351,14 +357,132 @@ async fn refused(app: &App, persona: &str, req: &Request) -> Result<Option<Strin
     Ok(None)
 }
 
-/// Requests that give the persona a new name.
+/// Requests that give the persona a new name. (A claim needs a proof instead.)
 pub fn needs_approval(r: &Request) -> bool {
     matches!(
         r,
-        Request::ClaimSubdomain { .. }
-            | Request::CreateAccount { .. }
-            | Request::ClaimAuthor { .. }
+        Request::ClaimSubdomain { .. } | Request::CreateAccount { .. }
     )
+}
+
+/// How long a claim waits for its proof post.
+const PROOF_DAYS: i64 = 7;
+
+/// The author account `handle` names, if it can be claimed.
+async fn claimable(app: &App, handle: &str) -> Result<Result<db::Source, String>> {
+    let Some(key) = account(&app.domain, handle) else {
+        return Ok(Err(format!("{handle} is not an account of this bridge")));
+    };
+    Ok(match app.db.source(&key).await? {
+        Some(s) if s.persona.is_some() => Err(format!("{handle} is claimed already")),
+        Some(s) if s.parent.is_some() && s.author.is_some() => Ok(s),
+        _ => Err(format!(
+            "{handle} is not an author account of an extracted contract"
+        )),
+    })
+}
+
+/// Whether an extracted author is the persona itself: authors that are keys
+/// (Radica's hex, asocial's and Freebird's base58) compared with the persona.
+pub fn author_is_persona(author: &str, persona: &str) -> bool {
+    let Ok(key) = parse_key(persona) else {
+        return false;
+    };
+    author == persona || author.eq_ignore_ascii_case(&hex::encode(key.as_bytes()))
+}
+
+/// A claim: done at once when the author is the persona, else it waits for a
+/// proof text, posted from the account, which [`check_proofs`] looks for.
+async fn claim(app: &App, persona: &str, handle: &str) -> Result<Outcome> {
+    let s = match claimable(app, handle).await? {
+        Ok(s) => s,
+        Err(reason) => return Ok(Outcome::Rejected { reason }),
+    };
+    if s.author
+        .as_deref()
+        .is_some_and(|a| author_is_persona(a, persona))
+    {
+        app.db.set_owner(&s.config.name, Some(persona)).await?;
+        app.db.touch_persona(persona).await?;
+        return Ok(Outcome::Done {
+            detail: format!("claimed {handle}: its key is your persona's"),
+        });
+    }
+    Ok(Outcome::AwaitingProof {
+        text: format!(
+            "fedlink-claim:{}",
+            hex::encode(fedlink_core::node::random::<8>())
+        ),
+    })
+}
+
+/// Looks for the proof posts of waiting claims in their accounts' contracts,
+/// every few minutes. Claims without one after [`PROOF_DAYS`] fail.
+pub async fn check_proofs(app: &App) -> Result<()> {
+    let now = Utc::now().timestamp();
+    // Each contract read once per round.
+    let mut docs: HashMap<String, Vec<clover_extract::Doc>> = HashMap::new();
+    for r in app.db.awaiting_proof().await? {
+        let (Ok(Request::ClaimAuthor { handle }), Ok(Outcome::AwaitingProof { text })) = (
+            serde_json::from_str::<Request>(&r.request),
+            serde_json::from_str::<Outcome>(&r.outcome),
+        ) else {
+            continue;
+        };
+        let outcome = match claimable(app, &handle).await? {
+            Err(reason) => Some(Outcome::Rejected { reason }),
+            Ok(_) if now - r.at > PROOF_DAYS * 86_400 => Some(Outcome::Failed {
+                error: format!("no proof was posted within {PROOF_DAYS} days"),
+            }),
+            Ok(s) => {
+                let parent = s.parent.clone().expect("an author account");
+                if !docs.contains_key(&parent) {
+                    let Some(source) = app.db.source(&parent).await? else {
+                        continue;
+                    };
+                    match crate::extract::docs(app, &source).await {
+                        Ok((_, d)) => {
+                            docs.insert(parent.clone(), d);
+                        }
+                        Err(e) => {
+                            warn!(handle, "reading the contract for a proof: {e:#}");
+                            continue;
+                        }
+                    }
+                }
+                let proven = docs[&parent]
+                    .iter()
+                    .any(|d| d.author == s.author && d.text.contains(&text));
+                if proven {
+                    app.db.set_owner(&s.config.name, Some(&r.persona)).await?;
+                    Some(Outcome::Done {
+                        detail: format!("claimed {handle}: proof found"),
+                    })
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(o) = outcome {
+            info!(handle, ?o, "claim");
+            app.db
+                .set_outcome(&r.app_key, &r.id, &serde_json::to_string(&o)?)
+                .await?;
+            app.db.touch_persona(&r.persona).await?;
+            app.inbox_changed.notify_one();
+        }
+    }
+    Ok(())
+}
+
+/// Runs [`check_proofs`] every five minutes.
+pub async fn proof_loop(app: std::sync::Arc<App>) {
+    loop {
+        if let Err(e) = check_proofs(&app).await {
+            warn!("checking claim proofs: {e:#}");
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+    }
 }
 
 /// The admin's decision on a pending request.
@@ -543,21 +667,8 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
             db.update_source(&c).await?;
             Ok(handle.clone())
         }
-        Request::ClaimAuthor { handle } => {
-            let Some(key) = account(domain, handle) else {
-                return Ok(Err(format!("{handle} is not an account of this bridge")));
-            };
-            match db.source(&key).await? {
-                Some(s) if s.parent.is_some() && s.author.is_some() && s.persona.is_none() => {
-                    db.set_owner(&key, Some(persona)).await?;
-                    Ok(format!("claimed {handle}"))
-                }
-                Some(s) if s.persona.is_some() => Err(format!("{handle} is claimed already")),
-                _ => Err(format!(
-                    "{handle} is not an author account of an extracted contract"
-                )),
-            }
-        }
+        // Claims are carried out by `claim` and `check_proofs`, never approved.
+        Request::ClaimAuthor { .. } => Err("a claim needs its proof".into()),
     })
 }
 
@@ -675,6 +786,17 @@ mod tests {
     fn pointer_wasm_is_the_frozen_one() {
         let hash = bs58::encode(blake3::hash(POINTER_WASM).as_bytes()).into_string();
         assert_eq!(hash, freenet_migrate::pointer::POINTER_CODE_HASH_B58);
+    }
+
+    #[test]
+    fn persona_keys_match_authors() {
+        let persona =
+            fedlink_core::key_to_string(&SigningKey::from_bytes(&[3; 32]).verifying_key());
+        let hex_key = hex::encode(parse_key(&persona).unwrap().as_bytes());
+        assert!(author_is_persona(&persona, &persona));
+        assert!(author_is_persona(&hex_key, &persona), "Radica's hex");
+        assert!(!author_is_persona("Ada", &persona));
+        assert!(!author_is_persona(&hex_key, "not a key"));
     }
 
     #[test]

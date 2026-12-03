@@ -199,7 +199,8 @@ pub enum Request {
         contract: Option<String>,
     },
     /// Take over the account the bridge made for an author of an extracted
-    /// contract (the admin decides).
+    /// contract. Done at once when the author key is the persona's own, else
+    /// once a proof text the bridge hands out is posted from that account.
     ClaimAuthor {
         handle: String,
     },
@@ -210,6 +211,11 @@ pub enum Request {
 pub enum Outcome {
     /// Waiting for the admin.
     Pending,
+    /// A claim waiting for its proof: `text` posted from the claimed account.
+    /// The bridge looks for it every few minutes.
+    AwaitingProof {
+        text: String,
+    },
     Done {
         detail: String,
     },
@@ -224,7 +230,7 @@ pub enum Outcome {
 impl Outcome {
     /// Whether the request is finished.
     pub fn is_final(&self) -> bool {
-        !matches!(self, Outcome::Pending)
+        !matches!(self, Outcome::Pending | Outcome::AwaitingProof { .. })
     }
 }
 

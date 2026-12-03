@@ -899,6 +899,18 @@ impl Db {
             .collect::<Result<_, _>>()?)
     }
 
+    /// Claims waiting for their proof post.
+    pub async fn awaiting_proof(&self) -> Result<Vec<PortalRequest>> {
+        let rows = sqlx::query("SELECT * FROM requests WHERE outcome LIKE $1 ORDER BY at, id")
+            .bind(r#"{"status":"awaiting_proof"%"#)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(request_from_row)
+            .collect::<Result<_, _>>()?)
+    }
+
     /// Requests waiting for the admin, oldest first.
     pub async fn pending_requests(&self) -> Result<Vec<PortalRequest>> {
         let rows = sqlx::query("SELECT * FROM requests WHERE outcome = $1 ORDER BY at, id")
@@ -1142,10 +1154,22 @@ mod tests {
             dirty.iter().any(|d| d.0 == "app1" && d.2 == 5),
             "a request changes the persona's responses"
         );
+        db.set_outcome(
+            "app1",
+            "r1",
+            r#"{"status":"awaiting_proof","text":"fedlink-claim:1"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.awaiting_proof().await.unwrap().len(), 1);
+        assert!(
+            db.pending_requests().await.unwrap().is_empty(),
+            "not the admin's"
+        );
         db.set_outcome("app1", "r1", r#"{"status":"done","detail":""}"#)
             .await
             .unwrap();
-        assert!(db.pending_requests().await.unwrap().is_empty());
+        assert!(db.awaiting_proof().await.unwrap().is_empty());
 
         db.set_setting("auto_approve", "1").await.unwrap();
         db.set_setting("auto_approve", "0").await.unwrap();

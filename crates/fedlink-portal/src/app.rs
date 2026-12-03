@@ -214,7 +214,10 @@ pub fn App() -> Element {
                             for (id, r, o) in requests() {
                                 li { key: "{id}",
                                     span { {describe(&r)} }
-                                    OutcomeBadge { outcome: o }
+                                    OutcomeBadge { outcome: o.clone() }
+                                    if let (Request::ClaimAuthor { handle }, Some(Outcome::AwaitingProof { text })) = (&r, &o) {
+                                        ProofBox { handle: handle.clone(), text: text.clone() }
+                                    }
                                 }
                             }
                         }
@@ -277,6 +280,9 @@ fn OutcomeBadge(outcome: Option<Outcome>) -> Element {
         Some(Outcome::Pending) => {
             rsx! { span { class: "badge warn", Spinner {} "Waiting for the admin" } }
         }
+        Some(Outcome::AwaitingProof { .. }) => {
+            rsx! { span { class: "badge warn", Spinner {} "Waiting for your proof post" } }
+        }
         Some(Outcome::Done { detail }) => {
             rsx! { span { class: "badge ok", title: "{detail}", "Done: {detail}" } }
         }
@@ -285,6 +291,22 @@ fn OutcomeBadge(outcome: Option<Outcome>) -> Element {
         }
         Some(Outcome::Failed { error }) => {
             rsx! { span { class: "badge err", title: "{error}", "Failed: {error}" } }
+        }
+    }
+}
+
+/// What to post to prove a claim.
+#[component]
+fn ProofBox(handle: String, text: String) -> Element {
+    rsx! {
+        div { class: "proof",
+            p { style: "margin: 0 0 .4rem",
+                "Prove that " strong { "{handle}" } " is yours: post this text from that account, exactly as shown."
+            }
+            code { class: "proof-text", "{text}" }
+            p { class: "muted", style: "margin: .4rem 0 0",
+                "The bridge looks for it in the account's contract every 5 minutes. You can delete the post once the claim is done. Without it the claim ends after 7 days."
+            }
         }
     }
 }
@@ -380,7 +402,7 @@ fn ClaimAuthor(busy: bool, on_send: EventHandler<Request>) -> Element {
             },
             div { class: "card-header", h2 { "Claim an author account" } }
             label { "Handle"
-                span { class: "hint", "An account the bridge made for you from a River room, a board or a directory" }
+                span { class: "hint", "An account the bridge made for you from a River room, a board or a directory. If its key is your persona's, it is yours at once; otherwise you get a text to post from it." }
                 input { r#type: "text", value: "{handle}", placeholder: "@you@room.bridge.example", oninput: move |e| handle.set(e.value()) }
             }
             div { class: "actions", Submit { busy, label: "Claim", primary: false } }

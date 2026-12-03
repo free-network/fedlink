@@ -59,6 +59,10 @@ details summary { cursor: pointer; color: var(--muted); font-size: .9rem; margin
 .dev-warning strong { display: block; font-size: 1.15rem; margin-bottom: .2rem; color: #7a2e0e; }
 .dev-warning .icon { font-size: 1.6rem; line-height: 1; font-weight: 700; color: #dc6803; }
 
+/* A claim's proof text (portal) */
+.proof { flex-basis: 100%; background: #f8f9fc; border: 1px dashed var(--border-strong); border-radius: 6px; padding: .8rem 1rem; }
+.proof-text { display: inline-block; font-size: 1rem; padding: .35rem .6rem; user-select: all; }
+
 /* Alerts and badges */
 .error, .alert { color: var(--danger); }
 .alert { background: #fef3f2; border: 1px solid #fecdca; border-radius: 6px; padding: .6rem .9rem; margin: 0 0 1rem; font-size: .92rem; }

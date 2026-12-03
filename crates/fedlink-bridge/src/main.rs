@@ -138,6 +138,9 @@ async fn main() -> Result<()> {
     tokio::spawn(sync::run(federation.to_request_data(), poll));
     tokio::spawn(sync::watch(app.clone(), poll));
     tokio::spawn(sync::publish_inboxes(app.clone()));
+    if app.portal.is_some() {
+        tokio::spawn(portal::proof_loop(app.clone()));
+    }
 
     let public = ap::router().layer(FederationMiddleware::new(federation.clone()));
     let admin = admin::router(app.clone(), config.admin_ui.clone());

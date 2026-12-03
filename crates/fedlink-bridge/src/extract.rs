@@ -63,7 +63,8 @@ pub fn kinds() -> Vec<String> {
         .collect()
 }
 
-pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
+/// The docs of an extracted source's contract, and the kind read.
+pub async fn docs(app: &App, s: &db::Source) -> Result<(String, Vec<Doc>)> {
     let name = &s.config.name;
     let contract = s
         .config
@@ -72,22 +73,28 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
         .context("not an extracted source")?;
     let id = ContractInstanceId::from_str(contract)
         .map_err(|e| anyhow!("contract id {contract}: {e}"))?;
-    let (state, params, code_hash) = data
+    let (state, params, code_hash) = app
         .node
         .get_contract(id)
         .await?
         .with_context(|| format!("contract {contract} is not on the network"))?;
     let kind = match &s.config.kind {
         Some(k) => k.clone(),
-        None => detect(data, contract, &code_hash, &state).await?,
+        None => detect(app, contract, &code_hash, &state).await?,
     };
     if s.detected_kind.as_deref() != Some(kind.as_str()) {
-        data.db.set_detected_kind(name, &kind).await?;
+        app.db.set_detected_kind(name, &kind).await?;
     }
     if kind == kinds::UNKNOWN {
         bail!("cannot tell what kind of contract {contract} is: pick its kind");
     }
     let docs = clover_extract::read::read(&kind, contract, &code_hash, &state, &params)?;
+    Ok((kind, docs))
+}
+
+pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
+    let name = &s.config.name;
+    let (kind, docs) = docs(data, s).await?;
 
     let profiles: HashMap<&str, &Doc> = docs
         .iter()

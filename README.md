@@ -90,9 +90,12 @@ the bridge publishes a Freenet page where people get accounts themselves:
    accounts on it (`@blog@ada.bridge.example.org`). Each account links a
    website feed, an owner outbox, or one of their single-author contracts.
 3. They can claim an author account the bridge made on an extractor
-   subdomain.
+   subdomain. If the author's key is the persona's own (Radica, asocial), the
+   claim goes through at once. Otherwise the portal shows a proof text to post
+   from that account; the bridge looks for it in the account's contract every
+   5 minutes and gives up after 7 days. Claims don't wait for the admin.
 
-New subdomains, accounts and claims wait for the admin. The admin UI lists
+New subdomains and accounts wait for the admin. The admin UI lists
 them, and approvals can be switched off there.
 
 How it works: the bridge publishes the page (a web container signed with its
