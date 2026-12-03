@@ -54,7 +54,11 @@ impl JsSite {
     /// `bridge` (base58), oldest first. Empty until the bridge wrote it.
     #[wasm_bindgen(unchecked_return_type = "InboxEntry[]")]
     pub async fn inbox(&self, bridge: String, account: String) -> Result<JsValue, JsError> {
-        let log = self.0.inbox(&bridge, &account).await.map_err(|e| JsError::new(&e))?;
+        let log = self
+            .0
+            .inbox(&bridge, &account)
+            .await
+            .map_err(|e| JsError::new(&e))?;
         Ok(parse(serde_json::to_string(&log.entries)?))
     }
 
@@ -66,7 +70,11 @@ impl JsSite {
         account: String,
         post: Option<String>,
     ) -> Result<JsValue, JsError> {
-        let log = self.0.inbox(&bridge, &account).await.map_err(|e| JsError::new(&e))?;
+        let log = self
+            .0
+            .inbox(&bridge, &account)
+            .await
+            .map_err(|e| JsError::new(&e))?;
         let r = reactions(&log, post.as_deref());
         let json = serde_json::json!({ "notes": r.notes, "likes": r.likes, "boosts": r.boosts });
         Ok(parse(json.to_string()))
@@ -76,7 +84,10 @@ impl JsSite {
     /// `wasmUrl`) with the node. Needed before the owner-key calls.
     #[wasm_bindgen(js_name = loadDelegate)]
     pub async fn load_delegate(&self, wasm_url: String) -> Result<(), JsError> {
-        self.0.load_delegate(&wasm_url).await.map_err(|e| JsError::new(&e))
+        self.0
+            .load_delegate(&wasm_url)
+            .await
+            .map_err(|e| JsError::new(&e))
     }
 
     /// The owner key stored in the delegate for this site (base58), if any.
@@ -88,7 +99,10 @@ impl JsSite {
     /// Store the owner's secret key (hex) in the delegate; returns the public key.
     #[wasm_bindgen(js_name = importKey)]
     pub async fn import_key(&self, secret_hex: String) -> Result<String, JsError> {
-        self.0.import_key(&secret_hex).await.map_err(|e| JsError::new(&e))
+        self.0
+            .import_key(&secret_hex)
+            .await
+            .map_err(|e| JsError::new(&e))
     }
 
     /// Append a command to the owner's outbox; returns the new entry's id.

@@ -14,11 +14,12 @@ pre { background: #ecebe6; padding: .6rem; border-radius: 4px; white-space: pre-
 .muted { color: #6b6a63; font-size: .9rem; }
 .error { color: #a4161a; }
 .stats span { margin-right: 1rem; }
+.accounts { margin: .3rem 0 0; padding-left: 1.2rem; }
 button { font: inherit; padding: .35rem .8rem; border: 1px solid #b9b8af; border-radius: 4px; background: #fff; cursor: pointer; }
 button.primary { background: #2b4c7e; border-color: #2b4c7e; color: #fff; }
 button.danger { color: #a4161a; }
 form label { display: block; margin: .6rem 0; }
-form input[type=text], form textarea { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: .35rem; }
+form input[type=text], form textarea, form select { display: block; width: 100%; box-sizing: border-box; font: inherit; padding: .35rem; }
 .actions { display: flex; gap: .5rem; margin-top: .8rem; }
 "#;
 
@@ -119,6 +120,7 @@ pub fn App() -> Element {
                 if let Some(e) = editing() {
                     SourceForm {
                         editing: e,
+                        kinds: s.kinds.clone(),
                         on_done: move |saved: bool| {
                             editing.set(None);
                             if saved {
@@ -128,7 +130,7 @@ pub fn App() -> Element {
                     }
                 }
                 if s.sources.is_empty() {
-                    p { class: "muted", "No sources yet. Add a Freenet site with a feed, an owner outbox, or both." }
+                    p { class: "muted", "No sources yet. Add a Freenet site with a feed, an owner outbox, or any contract to extract." }
                 }
                 for source in s.sources.clone() {
                     SourceCard {
@@ -163,10 +165,15 @@ fn SourceCard(
     let mut show_embed = use_signal(|| false);
     let c = source.config.clone();
     let last_sync = source.last_sync.map(ago).unwrap_or_else(|| "never".into());
+    // An extracted contract's replies land in its accounts' inboxes; the group's is shown.
+    let account = if c.contract.is_some() {
+        format!("{0}.{0}", c.name)
+    } else {
+        c.name.clone()
+    };
     let embed = format!(
-        "<div class=\"fedlink\" data-bridge=\"{bridge_key}\" data-account=\"{}\"></div>\n\
-         <script type=\"module\">import init from \"./fedlink/fedlink_site.js\"; init();</script>",
-        c.name
+        "<div class=\"fedlink\" data-bridge=\"{bridge_key}\" data-account=\"{account}\"></div>\n\
+         <script type=\"module\">import init from \"./fedlink/fedlink_site.js\"; init();</script>"
     );
     rsx! {
         div { class: "card",
@@ -196,6 +203,27 @@ fn SourceCard(
             }
             if let Some(owner) = &c.owner_key {
                 p { class: "muted", "Owner outbox " code { "{owner}" } }
+            }
+            if let Some(contract) = &c.contract {
+                p { class: "muted",
+                    "Extracted contract " code { "{contract}" } " · "
+                    {source.kind.clone().unwrap_or_else(|| "kind not known yet".into())}
+                    if c.kind.is_none() && source.kind.is_some() { " (detected)" }
+                }
+                if source.accounts.len() > 1 {
+                    details {
+                        summary { class: "muted", "{source.accounts.len() - 1} author accounts" }
+                        ul { class: "accounts",
+                            for a in source.accounts.iter().filter(|a| a.author.is_some()) {
+                                li {
+                                    strong { "{a.handle}" }
+                                    if let Some(d) = &a.display_name { span { class: "muted", " · {d}" } }
+                                    span { class: "muted", " · {a.posts} posts · {a.followers} followers" }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             p { class: "muted", "Inbox shard " code { "{source.inbox_id}" } }
             if show_embed() {
@@ -229,7 +257,7 @@ fn opt(s: String) -> Option<String> {
 }
 
 #[component]
-fn SourceForm(editing: Editing, on_done: EventHandler<bool>) -> Element {
+fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>) -> Element {
     let initial = editing.config.clone();
     let mut name = use_signal(|| initial.name.clone());
     let mut display_name = use_signal(|| initial.display_name.clone().unwrap_or_default());
@@ -237,19 +265,26 @@ fn SourceForm(editing: Editing, on_done: EventHandler<bool>) -> Element {
     let mut site = use_signal(|| initial.site.clone().unwrap_or_default());
     let mut feed_path = use_signal(|| initial.feed_path.clone().unwrap_or_default());
     let mut owner_key = use_signal(|| initial.owner_key.clone().unwrap_or_default());
+    let mut extracted = use_signal(|| initial.contract.is_some());
+    let mut contract = use_signal(|| initial.contract.clone().unwrap_or_default());
+    let mut kind = use_signal(|| initial.kind.clone().unwrap_or_default());
     let mut enabled = use_signal(|| initial.enabled);
     let mut error = use_signal(|| None::<String>);
     let new = editing.new;
 
     let submit = move |e: FormEvent| async move {
         e.prevent_default();
+        // Only the chosen type's fields are sent.
+        let (feed, ext) = (!extracted(), extracted());
         let config = SourceConfig {
             name: name().trim().to_owned(),
             display_name: opt(display_name()),
             summary: opt(summary()),
-            site: opt(site()),
-            feed_path: opt(feed_path()),
-            owner_key: opt(owner_key()),
+            site: opt(site()).filter(|_| feed),
+            feed_path: opt(feed_path()).filter(|_| feed),
+            owner_key: opt(owner_key()).filter(|_| feed),
+            contract: opt(contract()).filter(|_| ext),
+            kind: opt(kind()).filter(|_| ext),
             enabled: enabled(),
         };
         // Same checks as the bridge, before the round trip.
@@ -275,14 +310,40 @@ fn SourceForm(editing: Editing, on_done: EventHandler<bool>) -> Element {
             label { "Profile text (HTML)"
                 textarea { rows: 3, value: "{summary}", oninput: move |e| summary.set(e.value()) }
             }
-            label { "Freenet website (contract id)"
-                input { r#type: "text", value: "{site}", oninput: move |e| site.set(e.value()) }
+            label { "Source type"
+                select {
+                    onchange: move |e| extracted.set(e.value() == "extracted"),
+                    option { value: "feed", selected: !extracted(), "Website feed and/or owner outbox" }
+                    option { value: "extracted", selected: extracted(), "Extracted contract (an account per author)" }
+                }
             }
-            label { "Feed path inside the website (RSS, Atom or JSON Feed)"
-                input { r#type: "text", value: "{feed_path}", placeholder: "feed.xml", oninput: move |e| feed_path.set(e.value()) }
-            }
-            label { "Owner public key (reads their outbox: posts, follows, deletes)"
-                input { r#type: "text", value: "{owner_key}", oninput: move |e| owner_key.set(e.value()) }
+            if extracted() {
+                label { "Contract (instance id): a River room, Freebird feed, Calliope board, website, …"
+                    input { r#type: "text", value: "{contract}", oninput: move |e| contract.set(e.value()) }
+                }
+                label { "Kind"
+                    select {
+                        onchange: move |e| kind.set(e.value()),
+                        option { value: "", selected: kind().is_empty(), "Detect" }
+                        for k in kinds {
+                            option { value: "{k}", selected: kind() == k, "{k}" }
+                        }
+                    }
+                }
+                p { class: "muted",
+                    "Authors post as @author@{name}.domain; the group account @{name}@{name}.domain boosts them all. "
+                    "Needs wildcard DNS and TLS for *.domain."
+                }
+            } else {
+                label { "Freenet website (contract id)"
+                    input { r#type: "text", value: "{site}", oninput: move |e| site.set(e.value()) }
+                }
+                label { "Feed path inside the website (RSS, Atom or JSON Feed)"
+                    input { r#type: "text", value: "{feed_path}", placeholder: "feed.xml", oninput: move |e| feed_path.set(e.value()) }
+                }
+                label { "Owner public key (reads their outbox: posts, follows, deletes)"
+                    input { r#type: "text", value: "{owner_key}", oninput: move |e| owner_key.set(e.value()) }
+                }
             }
             label {
                 input { r#type: "checkbox", checked: enabled(), onchange: move |e| enabled.set(e.checked()) }

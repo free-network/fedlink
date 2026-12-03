@@ -47,6 +47,27 @@ widgets: `FedlinkSite` from TypeScript/JavaScript (npm, typed), or
 `fedlink_site::Site` from Rust (crates.io, `default-features = false`). See
 [its README](crates/fedlink-site/README.md).
 
+## Extracted contracts
+
+A source can also be any Freenet contract that
+[clover-extract](https://github.com/free-network/clover-search) reads, such as a
+River room, a Freebird or Radica feed, a Calliope board or thread, or a
+website. Choose "Extracted contract" in the admin UI and give the contract id.
+The bridge detects the kind, or you pick one when detection fails.
+
+- Every author gets an account on the source's subdomain:
+  `@ada@room.bridge.example.org`. The name comes from the author's profile
+  where the contract has one.
+- The group account `@room@room.bridge.example.org` (an ActivityPub `Group`)
+  boosts every author's posts, so a single follow covers the whole contract.
+  Posts without an author come from the group itself.
+- Markdown is rendered to HTML. Posts the source marks NSFW are sent as
+  sensitive. Changed docs send an Update, and vanished docs send a Delete.
+- Docs whose authors opted out of indexing are not bridged.
+
+Subdomains need wildcard DNS and a wildcard TLS certificate (`*.bridge.example.org`)
+on the reverse proxy, and the proxy must pass the `Host` header through.
+
 ## Running the bridge
 
 ```sh
@@ -121,13 +142,18 @@ fedlink inbox --bridge BRIDGE_KEY --account blog
   which opens for readers who run a node.
 - **Limits:** a shard holds at most 4 MiB, and the outbox and inbox are single
   shards for now.
-- **Sync** starts when the node reports a change of a site or outbox. Every
-  `poll_secs` the bridge also reads all sources, in case a notification was
-  missed or the node refused a subscription (an outbox nobody wrote yet).
+- **Extracted authors did not opt in.** Bridging a River room or a feed
+  publishes other people's words on the fediverse under accounts the bridge
+  makes for them. Only bridge contracts whose authors are fine with that.
+- **Sync** starts when the node reports a change of a site, outbox or
+  extracted contract. Every `poll_secs` the bridge also reads all sources, in
+  case a notification was missed or the node refused a subscription (an
+  outbox nobody wrote yet).
 
 ## Licenses
 
-`fedlink-bridge` is AGPL-3.0-only, because it builds on `activitypub_federation`.
+`fedlink-bridge` is AGPL-3.0-only, because it builds on `activitypub_federation`
+(and uses clover-extract, AGPL-3.0-or-later).
 Everything else (core, CLI, site, delegate, admin UI) is MIT OR Apache-2.0.
 See [LICENSE-AGPL](LICENSE-AGPL), [LICENSE-MIT](LICENSE-MIT) and
 [LICENSE-APACHE](LICENSE-APACHE).

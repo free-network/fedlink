@@ -20,6 +20,14 @@ pub struct SourceConfig {
     pub feed_path: Option<String>,
     /// Owner public key (base58): their outbox is read for posts and commands.
     pub owner_key: Option<String>,
+    /// Instance id (base58) of any Freenet contract whose content is extracted
+    /// (clover-extract): each author gets an account `@author@name.domain`,
+    /// and a group account `@name@name.domain` boosts them all.
+    #[serde(default)]
+    pub contract: Option<String>,
+    /// Extractor kind for `contract` (one of [`Status::kinds`]); unset: detected.
+    #[serde(default)]
+    pub kind: Option<String>,
     pub enabled: bool,
 }
 
@@ -29,12 +37,25 @@ impl SourceConfig {
         if !crate::valid_account(&self.name) {
             return Some("name must be 1-30 characters of a-z, 0-9 and _".into());
         }
+        if let Some(contract) = &self.contract {
+            if self.site.is_some() || self.owner_key.is_some() {
+                return Some(
+                    "an extracted contract cannot be combined with a site or owner key".into(),
+                );
+            }
+            if !is_instance_id(contract) {
+                return Some("contract must be a contract instance id (base58)".into());
+            }
+            return None;
+        }
+        if self.kind.is_some() {
+            return Some("a kind needs a contract".into());
+        }
         if self.site.is_none() && self.owner_key.is_none() {
-            return Some("set a site, an owner key, or both".into());
+            return Some("set a site, an owner key, both, or a contract".into());
         }
         if let Some(site) = &self.site {
-            let ok = bs58::decode(site).into_vec().is_ok_and(|b| b.len() == 32);
-            if !ok {
+            if !is_instance_id(site) {
                 return Some("site must be a contract instance id (base58)".into());
             }
             if self.feed_path.as_deref().is_none_or(str::is_empty) {
@@ -48,6 +69,22 @@ impl SourceConfig {
         }
         None
     }
+}
+
+fn is_instance_id(s: &str) -> bool {
+    bs58::decode(s).into_vec().is_ok_and(|b| b.len() == 32)
+}
+
+/// An account the bridge made for an extracted contract.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AccountStatus {
+    /// `@user@name.domain`.
+    pub handle: String,
+    pub display_name: Option<String>,
+    /// The author as the contract names them; `None` for the group account.
+    pub author: Option<String>,
+    pub followers: i64,
+    pub posts: i64,
 }
 
 /// A source as the bridge sees it.
@@ -65,6 +102,12 @@ pub struct SourceStatus {
     pub following: i64,
     pub posts: i64,
     pub inbox: i64,
+    /// Extractor kind in use for an extracted contract (set or detected).
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The accounts of an extracted contract, group account first.
+    #[serde(default)]
+    pub accounts: Vec<AccountStatus>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -73,6 +116,9 @@ pub struct Status {
     /// The key the bridge signs inbox shards with (base58).
     pub bridge_key: String,
     pub sources: Vec<SourceStatus>,
+    /// Extractor kinds a contract can be read as.
+    #[serde(default)]
+    pub kinds: Vec<String>,
 }
 
 #[cfg(test)]
@@ -92,5 +138,14 @@ mod tests {
         assert_eq!(c.problem(), None);
         c.name = "Blog".into();
         assert!(c.problem().is_some());
+        c.name = "blog".into();
+        c.contract = Some(bs58::encode([2u8; 32]).into_string());
+        assert!(c.problem().is_some(), "contract is exclusive");
+        c.site = None;
+        c.feed_path = None;
+        assert_eq!(c.problem(), None);
+        c.contract = None;
+        c.kind = Some("river-room".into());
+        assert!(c.problem().is_some(), "kind needs a contract");
     }
 }

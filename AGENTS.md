@@ -5,7 +5,11 @@ Design and usage are in README.md. Crates:
 - `fedlink-core`: shard names, log types (`Command`, `Inbound`), admin API and
   delegate message types; `node` feature = native node client.
 - `fedlink-bridge` (AGPL): `ap.rs` fediverse side, `sync.rs` polling and
-  inbox publishing, `db.rs` storage, `admin.rs` admin API, `site.rs` website feeds.
+  inbox publishing, `db.rs` storage, `admin.rs` admin API, `site.rs` website feeds,
+  `extract.rs` extracted contracts (clover-extract, a git dependency on
+  free-network/clover-search: bump its `rev` to pick up extractor changes).
+  Accounts of an extracted contract are stored as `user.source` and served on
+  `source.domain`; `ap::account_host` / `ap::account_name` map between the two.
 - `fedlink-cli` (`fedlink`), `fedlink-admin` (Dioxus), `fedlink-site` (browser
   widget, Rust API, and the `FedlinkSite` TS API in `js.rs`), `fedlink-delegate` (owner key on the node).
 

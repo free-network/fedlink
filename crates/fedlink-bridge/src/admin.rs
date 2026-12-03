@@ -14,11 +14,11 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use fedlink_core::admin::{SourceConfig, SourceStatus, Status};
+use fedlink_core::admin::{AccountStatus, SourceConfig, SourceStatus, Status};
 use fedlink_core::{contract_key, inbox_name, key_to_string};
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::App;
+use crate::{App, ap, extract};
 
 type AppState = State<Arc<App>>;
 
@@ -78,12 +78,38 @@ async fn status(State(app): AppState) -> Result<Json<Status>, ApiError> {
     let bridge = app.inbox_key.verifying_key();
     let mut sources = Vec::new();
     for s in app.db.sources().await? {
-        let (followers, following, posts, inbox) = app.db.counts(&s.config.name).await?;
+        if s.parent.is_some() {
+            continue;
+        }
+        // An extracted contract shows as its group account, with its accounts below.
+        let mut accounts = Vec::new();
+        let mut account = s.config.name.clone();
+        if s.is_extracted() {
+            account = format!("{0}.{0}", s.config.name);
+            for a in app.db.accounts(&s.config.name).await? {
+                let (followers, _, posts, _) = app.db.counts(&a.config.name).await?;
+                let status = AccountStatus {
+                    handle: ap::handle(&app.domain, &a.config.name),
+                    display_name: a.config.display_name,
+                    author: a.author,
+                    followers,
+                    posts,
+                };
+                if status.author.is_none() {
+                    accounts.insert(0, status);
+                } else {
+                    accounts.push(status);
+                }
+            }
+        }
+        let (followers, following, posts, inbox) = app.db.counts(&account).await?;
         sources.push(SourceStatus {
-            handle: format!("@{}@{}", s.config.name, app.domain),
-            inbox_id: contract_key(&bridge, &inbox_name(&s.config.name))
+            handle: ap::handle(&app.domain, &account),
+            inbox_id: contract_key(&bridge, &inbox_name(&account))
                 .id()
                 .to_string(),
+            kind: s.config.kind.clone().or(s.detected_kind),
+            accounts,
             last_sync: s.last_sync,
             last_error: s.last_error,
             followers,
@@ -97,6 +123,7 @@ async fn status(State(app): AppState) -> Result<Json<Status>, ApiError> {
         domain: app.domain.clone(),
         bridge_key: key_to_string(&bridge),
         sources,
+        kinds: extract::kinds(),
     }))
 }
 
@@ -118,7 +145,7 @@ async fn create(
             format!("{} exists already", config.name),
         ));
     }
-    let keys = generate_actor_keypair()?;
+    let keys = tokio::task::spawn_blocking(generate_actor_keypair).await??;
     app.db
         .create_source(&config, &keys.private_key, &keys.public_key)
         .await?;

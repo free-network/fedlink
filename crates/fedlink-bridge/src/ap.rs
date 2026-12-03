@@ -1,6 +1,8 @@
 //! The fediverse side: actors, notes, WebFinger, inbox, delivery.
 //!
-//! Every source is a local actor `https://{domain}/users/{name}`. Remote
+//! Every account is a local actor `https://{host}/users/{user}`: a source
+//! `blog` is `@blog@{domain}`, an account the bridge made for an extracted
+//! contract, stored as `alice.room`, is `@alice@room.{domain}`. Remote
 //! activities are accepted only when they concern us: follows of our accounts,
 //! replies, mentions, likes and boosts of our posts, and posts by accounts we
 //! follow. Everything accepted lands in the source's inbox shard.
@@ -11,9 +13,7 @@ use activitypub_federation::activity_queue::queue_activity;
 use activitypub_federation::axum::inbox::{ActivityData, receive_activity};
 use activitypub_federation::axum::json::FederationJson;
 use activitypub_federation::fetch::object_id::ObjectId;
-use activitypub_federation::fetch::webfinger::{
-    Webfinger, build_webfinger_response, extract_webfinger_name,
-};
+use activitypub_federation::fetch::webfinger::{Webfinger, build_webfinger_response};
 use activitypub_federation::kinds::activity::{
     AcceptType, AnnounceType, CreateType, DeleteType, FollowType, LikeType, UndoType, UpdateType,
 };
@@ -22,7 +22,7 @@ use activitypub_federation::protocol::public_key::PublicKey;
 use activitypub_federation::protocol::verification::verify_domains_match;
 use activitypub_federation::traits::{ActivityHandler, Actor, Object};
 use axum::extract::{Path, Query};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -75,13 +75,40 @@ fn bad_request(what: impl std::fmt::Display) -> Error {
 
 // URLs of local things.
 
+/// Username and host of account `name` (see the module docs).
+pub fn account_host(domain: &str, name: &str) -> (String, String) {
+    match name.split_once('.') {
+        Some((user, source)) => (user.to_owned(), format!("{source}.{domain}")),
+        None => (name.to_owned(), domain.to_owned()),
+    }
+}
+
+/// The account `user` on `host` is stored as, if the host is ours.
+pub fn account_name(domain: &str, user: &str, host: &str) -> Option<String> {
+    if !fedlink_core::valid_account(user) {
+        return None;
+    }
+    if host == domain {
+        return Some(user.to_owned());
+    }
+    let source = host.strip_suffix(domain)?.strip_suffix('.')?;
+    fedlink_core::valid_account(source).then(|| format!("{user}.{source}"))
+}
+
+/// `@user@host`.
+pub fn handle(domain: &str, name: &str) -> String {
+    let (user, host) = account_host(domain, name);
+    format!("@{user}@{host}")
+}
+
 pub fn actor_url(domain: &str, name: &str) -> Url {
-    Url::parse(&format!("https://{domain}/users/{name}"))
+    let (user, host) = account_host(domain, name);
+    Url::parse(&format!("https://{host}/users/{user}"))
         .expect("valid account names make valid URLs")
 }
 
 fn sub_url(domain: &str, name: &str, rest: &str) -> Url {
-    Url::parse(&format!("https://{domain}/users/{name}/{rest}")).expect("valid URL")
+    Url::parse(&format!("{}/{rest}", actor_url(domain, name))).expect("valid URL")
 }
 
 /// ActivityPub id of a post. Hashed: feed entry ids can be any string.
@@ -106,13 +133,11 @@ fn unique_url(domain: &str, name: &str, kind: &str) -> Url {
 
 /// The account name if `url` is (or is below) one of our actors.
 pub fn local_name(domain: &str, url: &Url) -> Option<String> {
-    if url.host_str() != Some(domain) {
+    let mut segments = url.path_segments()?;
+    if segments.next()? != "users" {
         return None;
     }
-    let mut segments = url.path_segments()?;
-    (segments.next()? == "users")
-        .then(|| segments.next().map(str::to_owned))
-        .flatten()
+    account_name(domain, segments.next()?, url.host_str()?)
 }
 
 /// The id of an object given inline or by reference.
@@ -132,7 +157,11 @@ fn object_id(v: &Value) -> Option<Url> {
 #[derive(Clone, Debug)]
 pub struct DbActor {
     pub id: Url,
+    /// Account name of a local actor (see the module docs).
+    pub key: String,
     pub username: String,
+    /// The group account of an extracted contract.
+    pub group: bool,
     pub handle: String,
     pub name: Option<String>,
     pub summary: Option<String>,
@@ -146,14 +175,17 @@ pub struct DbActor {
 impl DbActor {
     pub fn local(domain: &str, s: &db::Source) -> Self {
         let name = &s.config.name;
+        let (user, host) = account_host(domain, name);
         DbActor {
             id: actor_url(domain, name),
-            username: name.clone(),
-            handle: format!("@{name}@{domain}"),
+            key: name.clone(),
+            group: s.parent.is_some() && s.author.is_none(),
+            handle: format!("@{user}@{host}"),
+            username: user,
             name: s.config.display_name.clone(),
             summary: s.config.summary.clone(),
             inbox: sub_url(domain, name, "inbox"),
-            shared_inbox: Some(Url::parse(&format!("https://{domain}/inbox")).expect("valid URL")),
+            shared_inbox: Some(Url::parse(&format!("https://{host}/inbox")).expect("valid URL")),
             public_key: s.public_key.clone(),
             private_key: Some(s.private_key.clone()),
             fetched_at: None,
@@ -223,6 +255,7 @@ impl Object for DbActor {
                 .db
                 .source(&name)
                 .await?
+                .filter(|s| !s.is_extracted())
                 .map(|s| DbActor::local(&data.domain, &s)));
         }
         let Some(a) = data.db.actor(id.as_str()).await? else {
@@ -230,6 +263,8 @@ impl Object for DbActor {
         };
         Ok(Some(DbActor {
             id: Url::parse(&a.id)?,
+            key: String::new(),
+            group: false,
             username: a
                 .handle
                 .trim_start_matches('@')
@@ -250,14 +285,14 @@ impl Object for DbActor {
 
     async fn into_json(self, data: &Ctx) -> Result<Person, Error> {
         Ok(Person {
-            kind: "Person".into(),
+            kind: if self.group { "Group" } else { "Person" }.into(),
             id: self.id.clone().into(),
             preferred_username: self.username.clone(),
             name: self.name.clone(),
             summary: self.summary.clone(),
             inbox: self.inbox.clone(),
-            outbox: Some(sub_url(&data.domain, &self.username, "outbox")),
-            followers: Some(sub_url(&data.domain, &self.username, "followers")),
+            outbox: Some(sub_url(&data.domain, &self.key, "outbox")),
+            followers: Some(sub_url(&data.domain, &self.key, "followers")),
             endpoints: Some(Endpoints {
                 shared_inbox: self.shared_inbox.clone(),
             }),
@@ -275,6 +310,8 @@ impl Object for DbActor {
         let shared_inbox = json.endpoints.and_then(|e| e.shared_inbox);
         let actor = DbActor {
             id: json.id.into_inner(),
+            key: String::new(),
+            group: false,
             handle: format!("@{}@{host}", json.preferred_username),
             username: json.preferred_username,
             name: json.name.map(|n| ammonia::clean_text(&n)),
@@ -335,6 +372,10 @@ pub fn note_json(domain: &str, name: &str, p: &db::Post) -> Value {
     }
     if let Some(u) = &p.url {
         note["url"] = json!(u);
+    }
+    if p.sensitive {
+        note["sensitive"] = json!(true);
+        note["summary"] = json!("NSFW");
     }
     note
 }
@@ -409,20 +450,41 @@ pub async fn send_post(data: &Ctx, from: &DbActor, kind: &str, p: &db::Post) -> 
     let object = if kind == "Delete" {
         json!({ "type": "Tombstone", "id": p.ap_id })
     } else {
-        note_json(&data.domain, &from.username, p)
+        note_json(&data.domain, &from.key, p)
     };
     let activity = json!({
         "type": kind,
-        "id": unique_url(&data.domain, &from.username, &kind.to_lowercase()),
+        "id": unique_url(&data.domain, &from.key, &kind.to_lowercase()),
         "to": [PUBLIC],
-        "cc": [sub_url(&data.domain, &from.username, "followers")],
+        "cc": [sub_url(&data.domain, &from.key, "followers")],
         "object": object,
     });
     send(
         data,
         from,
         activity,
-        follower_inboxes(data, &from.username).await?,
+        follower_inboxes(data, &from.key).await?,
+    )
+    .await
+}
+
+/// The group account boosts `p` (another account's post) to its followers.
+pub async fn send_boost(data: &Ctx, group: &DbActor, p: &db::Post) -> anyhow::Result<()> {
+    // Deterministic, so it could be undone later.
+    let hash = blake3::hash(p.ap_id.as_bytes()).to_hex();
+    let activity = json!({
+        "type": "Announce",
+        "id": sub_url(&data.domain, &group.key, &format!("boosts/{}", &hash[..32])),
+        "to": [PUBLIC],
+        "cc": [sub_url(&data.domain, &group.key, "followers")],
+        "object": p.ap_id,
+        "published": Utc::now().to_rfc3339(),
+    });
+    send(
+        data,
+        group,
+        activity,
+        follower_inboxes(data, &group.key).await?,
     )
     .await
 }
@@ -430,7 +492,7 @@ pub async fn send_post(data: &Ctx, from: &DbActor, kind: &str, p: &db::Post) -> 
 fn follow_json(domain: &str, from: &DbActor, target: &DbActor) -> Value {
     json!({
         "type": "Follow",
-        "id": follow_url(domain, &from.username, &target.id),
+        "id": follow_url(domain, &from.key, &target.id),
         "actor": from.id,
         "object": target.id,
     })
@@ -444,7 +506,7 @@ pub async fn send_follow(
 ) -> anyhow::Result<()> {
     let follow = follow_json(&data.domain, from, target);
     let activity = if undo {
-        json!({ "type": "Undo", "id": unique_url(&data.domain, &from.username, "undo"), "object": follow })
+        json!({ "type": "Undo", "id": unique_url(&data.domain, &from.key, "undo"), "object": follow })
     } else {
         follow
     };
@@ -495,12 +557,7 @@ impl ActivityHandler for Follow {
     async fn receive(self, data: &Ctx) -> Result<(), Error> {
         let name = local_name(&data.domain, &self.object)
             .ok_or_else(|| bad_request("follow of a non-local actor"))?;
-        let source = data
-            .db
-            .source(&name)
-            .await?
-            .filter(|s| s.config.enabled)
-            .ok_or_else(|| not_found(&name))?;
+        let source = enabled_source(data, &name).await?;
         let local = DbActor::local(&data.domain, &source);
         let follower = self.actor.dereference(data).await?;
         data.db
@@ -938,12 +995,25 @@ pub fn router() -> Router {
         .route("/users/:name/posts/:id", get(note))
 }
 
+/// An enabled account (not an extracted contract's own row).
 async fn enabled_source(data: &Ctx, name: &str) -> Result<db::Source, Error> {
     data.db
         .source(name)
         .await?
-        .filter(|s| s.config.enabled)
+        .filter(|s| s.config.enabled && !s.is_extracted())
         .ok_or_else(|| not_found(name))
+}
+
+/// The enabled account `user` on the host this request was sent to.
+async fn requested(data: &Ctx, headers: &HeaderMap, user: &str) -> Result<db::Source, Error> {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default();
+    // A port only appears when testing without a proxy.
+    let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    let name = account_name(&data.domain, user, host).ok_or_else(|| not_found(user))?;
+    enabled_source(data, &name).await
 }
 
 #[derive(Deserialize)]
@@ -952,16 +1022,25 @@ struct WebfingerQuery {
 }
 
 async fn webfinger(Query(q): Query<WebfingerQuery>, data: Ctx) -> Result<Json<Webfinger>, Error> {
-    let name = extract_webfinger_name(&q.resource, &data).map_err(|_| not_found(&q.resource))?;
-    let source = enabled_source(&data, name).await?;
+    let name = q
+        .resource
+        .strip_prefix("acct:")
+        .and_then(|a| a.split_once('@'))
+        .and_then(|(user, host)| account_name(&data.domain, user, host))
+        .ok_or_else(|| not_found(&q.resource))?;
+    let source = enabled_source(&data, &name).await?;
     Ok(Json(build_webfinger_response(
         q.resource.clone(),
         actor_url(&data.domain, &source.config.name),
     )))
 }
 
-async fn actor(Path(name): Path<String>, data: Ctx) -> Result<FederationJson<Value>, Error> {
-    let source = enabled_source(&data, &name).await?;
+async fn actor(
+    Path(user): Path<String>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<FederationJson<Value>, Error> {
+    let source = requested(&data, &headers, &user).await?;
     let mut person = serde_json::to_value(
         DbActor::local(&data.domain, &source)
             .into_json(&data)
@@ -976,20 +1055,28 @@ async fn inbox(data: Ctx, activity: ActivityData) -> Result<StatusCode, Error> {
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn outbox(Path(name): Path<String>, data: Ctx) -> Result<FederationJson<Value>, Error> {
-    let source = enabled_source(&data, &name).await?;
+async fn outbox(
+    Path(user): Path<String>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<FederationJson<Value>, Error> {
+    let source = requested(&data, &headers, &user).await?;
     let (_, _, posts, _) = data.db.counts(&source.config.name).await?;
     Ok(FederationJson(collection(
-        sub_url(&data.domain, &name, "outbox"),
+        sub_url(&data.domain, &source.config.name, "outbox"),
         posts,
     )))
 }
 
-async fn followers(Path(name): Path<String>, data: Ctx) -> Result<FederationJson<Value>, Error> {
-    let source = enabled_source(&data, &name).await?;
+async fn followers(
+    Path(user): Path<String>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<FederationJson<Value>, Error> {
+    let source = requested(&data, &headers, &user).await?;
     let (followers, ..) = data.db.counts(&source.config.name).await?;
     Ok(FederationJson(collection(
-        sub_url(&data.domain, &name, "followers"),
+        sub_url(&data.domain, &source.config.name, "followers"),
         followers,
     )))
 }
@@ -999,8 +1086,12 @@ fn collection(id: Url, total: i64) -> Value {
     json!({ "@context": CONTEXT, "type": "OrderedCollection", "id": id, "totalItems": total, "orderedItems": [] })
 }
 
-async fn note(Path((name, id)): Path<(String, String)>, data: Ctx) -> Result<Response, Error> {
-    let source = enabled_source(&data, &name).await?;
+async fn note(
+    Path((user, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<Response, Error> {
+    let source = requested(&data, &headers, &user).await?;
     let ap_id = sub_url(&data.domain, &source.config.name, &format!("posts/{id}"));
     match data.db.post_by_ap_id(ap_id.as_str()).await? {
         Some((owner, p)) if owner == source.config.name && !p.deleted => {
@@ -1029,6 +1120,13 @@ mod tests {
             Some("blog")
         );
         assert_eq!(local_name("other.example", &actor_url(d, "blog")), None);
+        // Accounts of extracted contracts live on the source's subdomain.
+        let alice = actor_url(d, "alice.room");
+        assert_eq!(alice.as_str(), "https://room.bridge.example/users/alice");
+        assert_eq!(local_name(d, &alice).as_deref(), Some("alice.room"));
+        assert_eq!(handle(d, "alice.room"), "@alice@room.bridge.example");
+        assert_eq!(account_name(d, "alice", "a.room.bridge.example"), None);
+        assert_eq!(account_name(d, "alice", "evilbridge.example"), None);
         assert_eq!(post_url(d, "blog", "urn:x"), post_url(d, "blog", "urn:x"));
         assert_ne!(post_url(d, "blog", "urn:x"), post_url(d, "blog", "urn:y"));
     }

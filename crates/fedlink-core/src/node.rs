@@ -141,6 +141,49 @@ impl Node {
         result.map_err(NodeError::Request)
     }
 
+    /// State, parameters and code hash (base58) of a contract; `None` if the
+    /// network does not have it.
+    pub async fn get_contract(
+        &self,
+        id: ContractInstanceId,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>, String)>, NodeError> {
+        let req = ClientRequest::ContractOp(ContractRequest::Get {
+            key: id,
+            return_contract_code: true,
+            subscribe: false,
+            blocking_subscribe: false,
+        });
+        match self.request(&format!("GET {id}"), req).await? {
+            Ok(HostResponse::ContractResponse(ContractResponse::GetResponse {
+                key,
+                contract: Some(contract),
+                state,
+            })) if *key.id() == id => Ok(Some((
+                state.to_vec(),
+                contract.params().into_bytes(),
+                key.encoded_code_hash(),
+            ))),
+            Ok(HostResponse::ContractResponse(ContractResponse::NotFound { instance_id }))
+                if instance_id == id =>
+            {
+                Ok(None)
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::RequestError(RequestError::ContractError(ContractError::MissingContract { key }))
+                        if *key == id
+                ) =>
+            {
+                Ok(None)
+            }
+            Ok(other) => Err(NodeError::Request(format!(
+                "unexpected answer to GET {id}: {other}"
+            ))),
+            Err(e) => Err(NodeError::Request(format!("GET {id}: {e}"))),
+        }
+    }
+
     /// State of a contract; `None` if the network does not have it.
     pub async fn get(&self, id: ContractInstanceId) -> Result<Option<Vec<u8>>, NodeError> {
         let req = ClientRequest::ContractOp(ContractRequest::Get {

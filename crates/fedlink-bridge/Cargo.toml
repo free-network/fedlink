@@ -19,6 +19,9 @@ tower-http = { version = "0.6", features = ["fs"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "any", "sqlite", "postgres", "migrate", "macros"] }
 feed-rs = "2"
 ammonia = "4"
+# Extracted contracts: the extractors and classification of clover-search (AGPL-3.0-or-later).
+clover-extract = { git = "https://github.com/free-network/clover-search", rev = "9f6c966bba9b4f222ac9122714e4b3e9e674c086" }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 tar = "0.4"
 xz2 = "0.1"
 blake3 = "1"

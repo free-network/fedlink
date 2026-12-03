@@ -1,7 +1,8 @@
 //! The background work: reading sources from Freenet and publishing inboxes to it.
 //!
-//! Sources are synced when the node reports a change of a site or outbox
-//! ([`watch`]), when the admin asks, and every `poll_secs` as a fallback.
+//! Sources are synced when the node reports a change of a site, outbox or
+//! extracted contract ([`watch`]), when the admin asks, and every `poll_secs`
+//! as a fallback.
 //!
 //! ponytail: any change syncs every source; sync just the changed one if
 //! there are many sources.
@@ -19,14 +20,22 @@ use freenet_stdlib::prelude::ContractInstanceId;
 use tracing::{debug, info, warn};
 
 use crate::ap::{self, DbActor};
-use crate::{App, Ctx, db, site};
+use crate::{App, Ctx, db, extract, site};
 
 pub async fn run(data: Ctx, every: Duration) {
     loop {
         match data.db.sources().await {
             Ok(sources) => {
-                for s in sources.into_iter().filter(|s| s.config.enabled) {
-                    let result = sync_source(&data, &s).await;
+                // Accounts made for extracted contracts sync with their source.
+                for s in sources
+                    .into_iter()
+                    .filter(|s| s.config.enabled && s.parent.is_none())
+                {
+                    let result = if s.is_extracted() {
+                        extract::sync(&data, &s).await
+                    } else {
+                        sync_source(&data, &s).await
+                    };
                     if let Err(e) = &result {
                         warn!(source = %s.config.name, "sync failed: {e:#}");
                     }
@@ -115,16 +124,16 @@ pub async fn watch(app: Arc<App>, retry: Duration) {
     }
 }
 
-/// Sites and outboxes of the enabled sources.
+/// Sites, outboxes and extracted contracts of the enabled sources.
 async fn watched(app: &App) -> Result<Vec<ContractInstanceId>> {
     let mut ids = Vec::new();
     for s in app.db.sources().await? {
         if !s.config.enabled {
             continue;
         }
-        if let Some(site) = &s.config.site {
+        for id in [&s.config.site, &s.config.contract].into_iter().flatten() {
             ids.push(
-                ContractInstanceId::from_str(site).map_err(|e| anyhow!("site id {site}: {e}"))?,
+                ContractInstanceId::from_str(id).map_err(|e| anyhow!("contract id {id}: {e}"))?,
             );
         }
         if let Some(owner) = &s.config.owner_key {
@@ -135,12 +144,13 @@ async fn watched(app: &App) -> Result<Vec<ContractInstanceId>> {
 }
 
 /// A post a source wants published.
-struct Wanted {
-    post: String,
-    content: String,
-    url: Option<String>,
-    in_reply_to: Option<String>,
-    published: i64,
+pub struct Wanted {
+    pub post: String,
+    pub content: String,
+    pub url: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub published: i64,
+    pub sensitive: bool,
 }
 
 /// Publish what is new, changed or retracted in one source; carry out its commands.
@@ -160,6 +170,7 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
                 url: p.url,
                 in_reply_to: None,
                 published: p.published,
+                sensitive: false,
             })),
             Err(e) => problems.push(format!("site: {e:#}")),
         }
@@ -180,6 +191,7 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
                                 url: None,
                                 in_reply_to,
                                 published: entry.at as i64,
+                                sensitive: false,
                             });
                             continue;
                         }
@@ -210,14 +222,7 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
         }
     }
     for post in retracted {
-        if let Some(mut p) = data.db.post(name, &post).await?
-            && !p.deleted
-        {
-            p.deleted = true;
-            data.db.upsert_post(name, &p).await?;
-            ap::send_post(data, &actor, "Delete", &p).await?;
-            info!(source = %name, post, "retracted");
-        }
+        retract(data, &actor, &post).await?;
     }
 
     if problems.is_empty() {
@@ -252,8 +257,23 @@ async fn outbox(data: &Ctx, owner: &str) -> Result<Log<Command>> {
     Ok(data.node.read_log::<Command>(&owner, OUTBOX).await?.1)
 }
 
-async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<()> {
-    let name = &actor.username;
+/// Delete one of `actor`'s posts, if it is live.
+pub async fn retract(data: &Ctx, actor: &DbActor, post: &str) -> Result<()> {
+    let name = &actor.key;
+    if let Some(mut p) = data.db.post(name, post).await?
+        && !p.deleted
+    {
+        p.deleted = true;
+        data.db.upsert_post(name, &p).await?;
+        ap::send_post(data, actor, "Delete", &p).await?;
+        info!(source = %name, post, "retracted");
+    }
+    Ok(())
+}
+
+/// Create or update a post. Returns it when it was created.
+pub async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<Option<db::Post>> {
+    let name = &actor.key;
     let existing = data.db.post(name, &w.post).await?;
     let post = db::Post {
         ap_id: ap::post_url(&data.domain, name, &w.post).to_string(),
@@ -263,23 +283,25 @@ async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<()> {
         in_reply_to: w.in_reply_to,
         published: w.published,
         deleted: false,
+        sensitive: w.sensitive,
     };
     let kind = match &existing {
         None => "Create",
-        Some(old) if old.deleted => return Ok(()),
+        Some(old) if old.deleted => return Ok(None),
         Some(old)
             if old.content == post.content
                 && old.in_reply_to == post.in_reply_to
-                && old.url == post.url =>
+                && old.url == post.url
+                && old.sensitive == post.sensitive =>
         {
-            return Ok(());
+            return Ok(None);
         }
         Some(_) => "Update",
     };
     data.db.upsert_post(name, &post).await?;
     ap::send_post(data, actor, kind, &post).await?;
     info!(source = %name, post = %post.post, "{kind}");
-    Ok(())
+    Ok((kind == "Create").then_some(post))
 }
 
 /// `user@host`, `@user@host` or an actor URL.
@@ -300,12 +322,10 @@ async fn follow(data: &Ctx, from: &DbActor, target: &str, undo: bool) -> Result<
     ap::send_follow(data, from, &target, undo).await?;
     if undo {
         data.db
-            .remove_following(&from.username, target.id.as_str())
+            .remove_following(&from.key, target.id.as_str())
             .await
     } else {
-        data.db
-            .add_following(&from.username, target.id.as_str())
-            .await
+        data.db.add_following(&from.key, target.id.as_str()).await
     }
 }
 

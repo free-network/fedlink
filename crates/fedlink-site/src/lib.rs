@@ -44,10 +44,10 @@ mod node;
 mod site;
 #[cfg(target_arch = "wasm32")]
 pub use site::Site;
-#[cfg(all(target_arch = "wasm32", feature = "widget"))]
-mod widget;
 #[cfg(all(target_arch = "wasm32", feature = "js"))]
 mod js;
+#[cfg(all(target_arch = "wasm32", feature = "widget"))]
+mod widget;
 
 #[cfg(test)]
 mod tests {

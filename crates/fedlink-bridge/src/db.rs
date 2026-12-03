@@ -20,6 +20,31 @@ pub struct Source {
     pub public_key: String,
     pub last_sync: Option<i64>,
     pub last_error: Option<String>,
+    /// Extractor kind found for `config.contract`.
+    pub detected_kind: Option<String>,
+    /// Set on the accounts the bridge made for an extracted contract: the source's name.
+    pub parent: Option<String>,
+    /// The author an extracted account posts for; `None` on the group account.
+    pub author: Option<String>,
+}
+
+impl Source {
+    /// An extracted contract's own row: configuration only, not an account.
+    pub fn is_extracted(&self) -> bool {
+        self.config.contract.is_some()
+    }
+}
+
+/// See [`Db::create_account`].
+pub struct NewAccount<'a> {
+    pub name: &'a str,
+    pub parent: &'a str,
+    pub author: Option<&'a str>,
+    pub display_name: Option<&'a str>,
+    pub summary: Option<&'a str>,
+    pub enabled: bool,
+    pub private_key: &'a str,
+    pub public_key: &'a str,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +56,8 @@ pub struct Post {
     pub in_reply_to: Option<String>,
     pub published: i64,
     pub deleted: bool,
+    /// Not safe for work: sent with a content warning.
+    pub sensitive: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -44,7 +71,7 @@ pub struct RemoteActor {
     pub fetched_at: i64,
 }
 
-const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, enabled, private_key, public_key, last_sync, last_error";
+const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, contract, kind, enabled, private_key, public_key, last_sync, last_error, detected_kind, parent, author";
 
 fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
     Ok(Source {
@@ -55,12 +82,17 @@ fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
             site: r.try_get("site")?,
             feed_path: r.try_get("feed_path")?,
             owner_key: r.try_get("owner_key")?,
+            contract: r.try_get("contract")?,
+            kind: r.try_get("kind")?,
             enabled: r.try_get::<i64, _>("enabled")? != 0,
         },
         private_key: r.try_get("private_key")?,
         public_key: r.try_get("public_key")?,
         last_sync: r.try_get("last_sync")?,
         last_error: r.try_get("last_error")?,
+        detected_kind: r.try_get("detected_kind")?,
+        parent: r.try_get("parent")?,
+        author: r.try_get("author")?,
     })
 }
 
@@ -73,6 +105,7 @@ fn post_from_row(r: &sqlx::any::AnyRow) -> Result<Post, sqlx::Error> {
         in_reply_to: r.try_get("in_reply_to")?,
         published: r.try_get("published")?,
         deleted: r.try_get::<i64, _>("deleted")? != 0,
+        sensitive: r.try_get::<i64, _>("sensitive")? != 0,
     })
 }
 
@@ -145,8 +178,8 @@ impl Db {
         public_key: &str,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO sources (name, display_name, summary, site, feed_path, owner_key, enabled, private_key, public_key)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            "INSERT INTO sources (name, display_name, summary, site, feed_path, owner_key, enabled, private_key, public_key, contract, kind)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(&c.name)
         .bind(&c.display_name)
@@ -157,16 +190,72 @@ impl Db {
         .bind(c.enabled as i64)
         .bind(private_key)
         .bind(public_key)
+        .bind(&c.contract)
+        .bind(&c.kind)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// An account for an extracted contract: `name` is `user.parent`.
+    pub async fn create_account(&self, a: &NewAccount<'_>) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO sources (name, display_name, summary, enabled, private_key, public_key, parent, author)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(a.name)
+        .bind(a.display_name)
+        .bind(a.summary)
+        .bind(a.enabled as i64)
+        .bind(a.private_key)
+        .bind(a.public_key)
+        .bind(a.parent)
+        .bind(a.author)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The accounts made for extracted source `parent`, by name.
+    pub async fn accounts(&self, parent: &str) -> Result<Vec<Source>> {
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {SOURCE_COLUMNS} FROM sources WHERE parent = $1 ORDER BY name"
+        )))
+        .bind(parent)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(source_from_row).collect::<Result<_, _>>()?)
+    }
+
+    pub async fn set_profile(
+        &self,
+        name: &str,
+        display_name: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE sources SET display_name = $2, summary = $3 WHERE name = $1")
+            .bind(name)
+            .bind(display_name)
+            .bind(summary)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_detected_kind(&self, name: &str, kind: &str) -> Result<()> {
+        sqlx::query("UPDATE sources SET detected_kind = $2 WHERE name = $1")
+            .bind(name)
+            .bind(kind)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
     /// Returns whether the source exists.
     pub async fn update_source(&self, c: &SourceConfig) -> Result<bool> {
         let done = sqlx::query(
-            "UPDATE sources SET display_name = $2, summary = $3, site = $4, feed_path = $5, owner_key = $6, enabled = $7
-             WHERE name = $1",
+            "UPDATE sources SET display_name = $2, summary = $3, site = $4, feed_path = $5, owner_key = $6, enabled = $7, contract = $8, kind = $9
+             WHERE name = $1 AND parent IS NULL",
         )
         .bind(&c.name)
         .bind(&c.display_name)
@@ -175,21 +264,45 @@ impl Db {
         .bind(&c.feed_path)
         .bind(&c.owner_key)
         .bind(c.enabled as i64)
+        .bind(&c.contract)
+        .bind(&c.kind)
         .execute(&self.pool)
         .await?;
+        // An extracted contract's accounts follow its switch.
+        sqlx::query("UPDATE sources SET enabled = $2 WHERE parent = $1")
+            .bind(&c.name)
+            .bind(c.enabled as i64)
+            .execute(&self.pool)
+            .await?;
         Ok(done.rows_affected() > 0)
     }
 
     /// Removes the source and everything recorded for it. Returns whether it existed.
+    /// Also removes the accounts made for it.
     pub async fn delete_source(&self, name: &str) -> Result<bool> {
+        let mut names = vec![name.to_owned()];
+        names.extend(
+            self.accounts(name)
+                .await?
+                .into_iter()
+                .map(|a| a.config.name),
+        );
         let mut tx = self.pool.begin().await?;
-        for table in ["followers", "following", "posts", "commands_done", "inbox"] {
-            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE source = $1")))
-                .bind(name)
+        for n in &names {
+            for table in ["followers", "following", "posts", "commands_done", "inbox"] {
+                sqlx::query(AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE source = $1"
+                )))
+                .bind(n)
                 .execute(&mut *tx)
                 .await?;
+            }
         }
-        let done = sqlx::query("DELETE FROM sources WHERE name = $1")
+        let done = sqlx::query("DELETE FROM sources WHERE name = $1 AND parent IS NULL")
+            .bind(name)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM sources WHERE parent = $1")
             .bind(name)
             .execute(&mut *tx)
             .await?;
@@ -306,6 +419,15 @@ impl Db {
 
     // Posts.
 
+    /// Posts of an account that are not deleted.
+    pub async fn live_posts(&self, name: &str) -> Result<Vec<Post>> {
+        let rows = sqlx::query("SELECT * FROM posts WHERE source = $1 AND deleted = 0")
+            .bind(name)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(post_from_row).collect::<Result<_, _>>()?)
+    }
+
     pub async fn post(&self, name: &str, post: &str) -> Result<Option<Post>> {
         let row = sqlx::query("SELECT * FROM posts WHERE source = $1 AND post = $2")
             .bind(name)
@@ -329,10 +451,10 @@ impl Db {
 
     pub async fn upsert_post(&self, name: &str, p: &Post) -> Result<()> {
         sqlx::query(
-            "INSERT INTO posts (source, post, ap_id, content, url, in_reply_to, published, deleted)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "INSERT INTO posts (source, post, ap_id, content, url, in_reply_to, published, deleted, sensitive)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (source, post) DO UPDATE SET content = excluded.content, url = excluded.url,
-               in_reply_to = excluded.in_reply_to, deleted = excluded.deleted",
+               in_reply_to = excluded.in_reply_to, deleted = excluded.deleted, sensitive = excluded.sensitive",
         )
         .bind(name)
         .bind(&p.post)
@@ -342,6 +464,7 @@ impl Db {
         .bind(&p.in_reply_to)
         .bind(p.published)
         .bind(p.deleted as i64)
+        .bind(p.sensitive as i64)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -611,5 +734,53 @@ mod tests {
         assert_eq!(db.counts("a").await.unwrap().0, 1);
         assert!(db.delete_source("a").await.unwrap());
         assert_eq!(db.counts("a").await.unwrap(), (0, 0, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn extracted_accounts() {
+        let db = db().await;
+        let mut c = SourceConfig {
+            name: "room".into(),
+            contract: Some("c".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        db.create_source(&c, "priv", "pub").await.unwrap();
+        let account = |name, author| NewAccount {
+            name,
+            parent: "room",
+            author,
+            display_name: None,
+            summary: None,
+            enabled: true,
+            private_key: "priv",
+            public_key: "pub",
+        };
+        db.create_account(&account("room.room", None))
+            .await
+            .unwrap();
+        db.create_account(&account("alice.room", Some("key1")))
+            .await
+            .unwrap();
+        let accounts = db.accounts("room").await.unwrap();
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].author.as_deref(), Some("key1"));
+        assert!(db.source("room").await.unwrap().unwrap().is_extracted());
+
+        c.enabled = false;
+        db.update_source(&c).await.unwrap();
+        assert!(
+            db.accounts("room")
+                .await
+                .unwrap()
+                .iter()
+                .all(|a| !a.config.enabled)
+        );
+        db.add_follower("alice.room", "https://r/u", "https://r/inbox")
+            .await
+            .unwrap();
+        assert!(db.delete_source("room").await.unwrap());
+        assert!(db.accounts("room").await.unwrap().is_empty());
+        assert_eq!(db.counts("alice.room").await.unwrap().0, 0);
     }
 }
