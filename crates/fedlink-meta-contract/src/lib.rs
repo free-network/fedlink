@@ -9,7 +9,8 @@
 //! portal's app path naming the app key, and the app key's signature. A PoH
 //! or ghostkey badge (`viso_auth::Credential::check`) is optional: the bridge
 //! asks for one before giving out a subdomain. A badged registration replaces
-//! a bare one of the same persona and app key.
+//! a bare one of the same persona and app key; among alike ones, the higher
+//! counter wins (a device raises it to send its registration again).
 //!
 //! ponytail: registrations only grow, capped at [`MAX_REGISTRATIONS`]; a new
 //! code version (the pointer) starts a fresh list the bridge carries over.
@@ -129,30 +130,36 @@ pub fn merge(
         },
         (None, None) => return Err("the first update needs the bridge's config".into()),
     };
-    // Per registration: its id and whether it has a badge (stored ones
-    // were checked when added).
+    // Per registration: its id, whether it has a badge, and its counter
+    // (stored ones were checked when added).
     let mut seen: Vec<_> = s
         .registrations
         .iter()
         .map(|r| {
             check_registration(r, params, issuers)
-                .map(|e| (e.id(), e.proof.is_some()))
+                .map(|e| (e.id(), e.proof.is_some(), r.counter))
                 .ok()
         })
         .collect();
     for r in delta.registrations {
         let e = check_registration(&r, params, issuers)?;
-        let entry = Some((e.id(), e.proof.is_some()));
+        let entry = Some((e.id(), e.proof.is_some(), r.counter));
         match seen
             .iter()
-            .position(|x| x.is_some_and(|(id, _)| id == e.id()))
+            .position(|x| x.is_some_and(|(id, ..)| id == e.id()))
         {
             None => {
                 seen.push(entry);
                 s.registrations.push(r);
             }
-            // A badge came later: it replaces the bare registration.
-            Some(i) if e.proof.is_some() && seen[i].is_some_and(|(_, badged)| !badged) => {
+            // A badge came later: it replaces the bare registration. Among
+            // alike ones, the higher counter wins.
+            Some(i)
+                if seen[i].is_some_and(|(_, badged, counter)| {
+                    let has = e.proof.is_some();
+                    (has && !badged) || (has == badged && r.counter > counter)
+                }) =>
+            {
                 seen[i] = entry;
                 s.registrations[i] = r;
             }
@@ -375,8 +382,23 @@ mod tests {
             s4.registrations,
             [s.registrations[0].clone(), badged.clone()]
         );
-        // ...and a bare one does not replace a badged one.
+        // ...and a bare one does not replace a badged one, even raised.
         assert_eq!(add(&s4, &bare), s4);
+        let raised_bare = Registration::with_counter(bare.credential.clone(), &app, &params, 5);
+        assert_eq!(add(&s4, &raised_bare), s4);
+        // A raised badged one replaces it; a lower counter does not.
+        let raised = Registration::with_counter(badged.credential.clone(), &app, &params, 2);
+        let s5 = add(&s4, &raised);
+        assert_eq!(s5.registrations[1], raised);
+        let lower = Registration::with_counter(badged.credential.clone(), &app, &params, 1);
+        assert_eq!(add(&s5, &lower), s5);
+        check_state(&serde_json::to_vec(&s5).unwrap(), &params, &issuers).unwrap();
+        // The counter is signed.
+        let mut forged = raised.clone();
+        forged.counter = 9;
+        assert!(check_registration(&forged, &params, &issuers).is_err());
+        // Counter 0 serializes as registrations did before it.
+        assert!(!serde_json::to_string(&badged).unwrap().contains("counter"));
         check_state(&serde_json::to_vec(&s4).unwrap(), &params, &issuers).unwrap();
         // A certificate for another app key is refused.
         let wrong = AnyCredential::Bare {

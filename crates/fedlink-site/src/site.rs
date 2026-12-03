@@ -87,19 +87,6 @@ impl Site {
         }
     }
 
-    /// Puts `state` into contract `id` again, with the code the network has
-    /// for it. A PUT goes on to the network even when this node's copy holds
-    /// the state already; an UPDATE that changes nothing here goes no
-    /// further, so a peer that missed it never hears of it. False: no such
-    /// contract.
-    pub async fn put_again(&self, id: ContractInstanceId, state: Vec<u8>) -> Result<bool, String> {
-        let Some((contract, _)) = self.get_with_code(id).await? else {
-            return Ok(false);
-        };
-        self.put_container(contract, state).await?;
-        Ok(true)
-    }
-
     /// Subscribes to a contract: [`Site::changes`] yields its id when it changes.
     /// A lost connection ends subscriptions: subscribe again now and then.
     pub async fn subscribe(&self, id: ContractInstanceId) -> Result<(), String> {

@@ -126,8 +126,18 @@ pub struct Registration {
     /// `fedlink_meta_contract::AnyCredential` as JSON: persona, sign-in
     /// certificate naming the app key, and a badge if the persona has one.
     pub credential: Vec<u8>,
-    /// The app key's signature over [`register_message`].
+    /// The app key's signature over [`register_message`] (and the counter,
+    /// when not 0).
     pub signature: Signature,
+    /// Raised to send the registration again: the meta contract keeps the
+    /// highest, so a resend is a change every node passes on (the same one
+    /// again would stop at the first node that has it).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub counter: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -166,17 +176,36 @@ impl SignedConfig {
 
 impl Registration {
     pub fn new(credential: Vec<u8>, app: &SigningKey, params: &[u8]) -> Self {
+        Self::with_counter(credential, app, params, 0)
+    }
+
+    pub fn with_counter(
+        credential: Vec<u8>,
+        app: &SigningKey,
+        params: &[u8],
+        counter: u64,
+    ) -> Self {
         use ed25519_dalek::Signer;
         Registration {
             credential,
-            signature: app.sign(&register_message(params)),
+            signature: app.sign(&Self::message(params, counter)),
+            counter,
         }
+    }
+
+    /// Without a counter: what registrations made before it signed.
+    fn message(params: &[u8], counter: u64) -> Vec<u8> {
+        let mut m = register_message(params);
+        if counter != 0 {
+            m.extend_from_slice(&counter.to_be_bytes());
+        }
+        m
     }
 
     /// Checks the signature; the credential (which names `app_key`) is the caller's.
     pub fn verify(&self, app_key: &VerifyingKey, params: &[u8]) -> Result<(), String> {
         app_key
-            .verify(&register_message(params), &self.signature)
+            .verify(&Self::message(params, self.counter), &self.signature)
             .map_err(|_| "bad registration signature".into())
     }
 }
