@@ -81,7 +81,13 @@ pub fn App() -> Element {
             return phase.set(Phase::Failed(e));
         }
         identity.set(Some(id.clone()));
-        phase.set(Phase::Ready);
+        // Ready once the bridge has written this device's first status
+        // (a new account's says only that there is nothing yet): until
+        // then its node has not seen the registration, and requests would
+        // wait unread.
+        phase.set(Phase::Loading(
+            "Waiting for the bridge to answer this sign-in…",
+        ));
         // The bridge pushes changes to this device's response shard.
         let mut changes = p.changes();
         let mut round = 0u32;
@@ -123,16 +129,20 @@ pub fn App() -> Element {
                     if round % 10 == 5 && list.iter().any(|(_, _, o)| o.is_none()) {
                         let _ = p.resend_requests(&id).await;
                     }
+                    if state.is_some() && !matches!(*phase.peek(), Phase::Ready) {
+                        phase.set(Phase::Ready);
+                    }
                     me.set(state);
                     requests.set(list);
                 }
                 Err(e) => notice.set(Some(e)),
             }
             // Fast while something is unanswered.
-            let waiting = requests
-                .peek()
-                .iter()
-                .any(|(_, _, o)| o.as_ref().is_none_or(|o| !o.is_final()));
+            let waiting = me.peek().is_none()
+                || requests
+                    .peek()
+                    .iter()
+                    .any(|(_, _, o)| o.as_ref().is_none_or(|o| !o.is_final()));
             let before = *poke.peek();
             for _ in 0..if waiting { 3 } else { 20 } {
                 sleep(1000).await;
