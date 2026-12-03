@@ -531,7 +531,45 @@ fn render(d: &Doc) -> String {
 fn render_text(markdown: &str) -> String {
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
-    ammonia::clean(&html)
+    ammonia::clean(&link_urls(&html))
+}
+
+/// Bare `http(s)://` URLs in HTML text as links: Mastodon shows remote posts'
+/// HTML as it comes, without linking. Text inside a link is left alone.
+fn link_urls(html: &str) -> String {
+    let mut finder = linkify::LinkFinder::new();
+    finder.kinds(&[linkify::LinkKind::Url]);
+    let mut out = String::with_capacity(html.len());
+    let mut in_link = 0usize;
+    let mut rest = html;
+    while !rest.is_empty() {
+        if rest.starts_with('<') {
+            let end = rest.find('>').map_or(rest.len(), |i| i + 1);
+            let tag = &rest[..end];
+            if tag.starts_with("<a ") || tag == "<a>" {
+                in_link += 1;
+            } else if tag.starts_with("</a") {
+                in_link = in_link.saturating_sub(1);
+            }
+            out.push_str(tag);
+            rest = &rest[end..];
+            continue;
+        }
+        let end = rest.find('<').unwrap_or(rest.len());
+        let text = &rest[..end];
+        if in_link > 0 {
+            out.push_str(text);
+        } else {
+            for span in finder.spans(text) {
+                match span.kind() {
+                    Some(_) => out.push_str(&format!(r#"<a href="{0}">{0}</a>"#, span.as_str())),
+                    None => out.push_str(span.as_str()),
+                }
+            }
+        }
+        rest = &rest[end..];
+    }
+    out
 }
 
 /// A website page's link, opened through the public gateway (as feed posts are).
@@ -594,6 +632,20 @@ mod tests {
         assert_eq!(
             short("8ZyomK9qgCFGavjjT45q9oCvb7NVstpQPdKWvFKvMvyv"),
             "8ZyomK9q…"
+        );
+    }
+
+    #[test]
+    fn bare_urls_are_linked() {
+        assert_eq!(
+            render_text(
+                "see https://a.example/x?b=1&c=2, or [here](https://b.example/) https://b.example/"
+            ),
+            "<p>see <a href=\"https://a.example/x?b=1&amp;c=2\" rel=\"noopener noreferrer\">https://a.example/x?b=1&amp;c=2</a>, or <a href=\"https://b.example/\" rel=\"noopener noreferrer\">here</a> <a href=\"https://b.example/\" rel=\"noopener noreferrer\">https://b.example/</a></p>\n"
+        );
+        assert_eq!(
+            render_text("no scheme: a.example"),
+            "<p>no scheme: a.example</p>\n"
         );
     }
 
