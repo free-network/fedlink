@@ -391,11 +391,40 @@ pub fn note_json(domain: &str, name: &str, p: &db::Post) -> Value {
             .map(|r| json!({"type": "Document", "url": crate::media::url(domain, r)}))
             .collect();
     }
+    let tags = mention_tags(&p.content);
+    if !tags.is_empty() {
+        note["tag"] = json!(tags);
+    }
     if p.sensitive {
         note["sensitive"] = json!(true);
         note["summary"] = json!("NSFW");
     }
     note
+}
+
+/// `Mention` tags for the mention links in post HTML
+/// (`<a href="https://host/@user" class="u-url mention">`, as
+/// `extract::link_mentions` writes them).
+pub fn mention_tags(content: &str) -> Vec<Value> {
+    const END: &str = r#"" class="u-url mention">"#;
+    let mut tags = Vec::new();
+    for part in content.split(r#"<a href="https://"#).skip(1) {
+        let Some((target, _)) = part.split_once(END) else {
+            continue;
+        };
+        let Some((host, user)) = target.split_once("/@") else {
+            continue;
+        };
+        let tag = json!({
+            "type": "Mention",
+            "href": format!("https://{host}/users/{user}"),
+            "name": format!("@{user}@{host}"),
+        });
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    tags
 }
 
 // Sending.
@@ -1144,6 +1173,15 @@ async fn note(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mention_tags_from_links() {
+        let html = r#"<p><span class="h-card"><a href="https://r.b/@ada" class="u-url mention">@<span>ada</span></a></span> and <a href="https://x.org/">x</a></p>"#;
+        assert_eq!(
+            mention_tags(html),
+            [json!({"type": "Mention", "href": "https://r.b/users/ada", "name": "@ada@r.b"})]
+        );
+    }
 
     #[test]
     fn local_urls() {

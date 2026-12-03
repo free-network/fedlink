@@ -200,7 +200,16 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
         }
         let actor = DbActor::local(&data.domain, s);
         let posts = posts.into_iter().map(|d| (&actor, d)).collect();
-        return post_all(data, &kind, posts, &[&actor], None, &unread).await;
+        return post_all(
+            data,
+            &kind,
+            posts,
+            &[&actor],
+            None,
+            &unread,
+            &HashMap::new(),
+        )
+        .await;
     }
 
     // Accounts by author (`None`: the group), made as authors show up.
@@ -260,7 +269,22 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
         .collect();
     let all: Vec<&DbActor> = actors.values().collect();
     let made = actors.len() > before;
-    let result = post_all(data, &kind, posts, &all, Some(&actors[&None]), &unread).await;
+    // Mentions of an author name their account here (disabled ones aside).
+    let names: HashMap<String, String> = accounts
+        .iter()
+        .filter(|(_, a)| !a.disabled)
+        .filter_map(|(author, a)| Some((author.clone()?, a.config.name.clone())))
+        .collect();
+    let result = post_all(
+        data,
+        &kind,
+        posts,
+        &all,
+        Some(&actors[&None]),
+        &unread,
+        &names,
+    )
+    .await;
     // New Radica personas' feeds are watched from now on.
     if made {
         data.sources_changed.notify_one();
@@ -285,7 +309,7 @@ async fn set_avatar(data: &Ctx, a: &mut db::Source, raw: Option<&str>) -> Result
 /// Publishes `posts` (each with the account posting it), boosted by `group`
 /// when there is one, and retracts what the `accounts` posted before that is
 /// gone, unless an `unread` part prefixes its key. A reply answers the post
-/// its `reply_to` names.
+/// its `reply_to` names; mentions of the authors in `names` link their accounts.
 async fn post_all(
     data: &Ctx,
     kind: &str,
@@ -293,6 +317,7 @@ async fn post_all(
     accounts: &[&DbActor],
     group: Option<&DbActor>,
     unread: &HashSet<String>,
+    names: &HashMap<String, String>,
 ) -> Result<()> {
     let by_key: HashMap<&str, &DbActor> = posts
         .iter()
@@ -305,7 +330,7 @@ async fn post_all(
         wanted.insert((actor.key.clone(), d.item_key.clone()));
         let w = Wanted {
             post: d.item_key.clone(),
-            content: render(d),
+            content: link_mentions(&render(d), &data.domain, names),
             url: link(kind, &d.link),
             in_reply_to: d.reply_to.as_deref().and_then(|k| {
                 by_key
@@ -459,6 +484,37 @@ async fn ensure(
     Ok(())
 }
 
+/// Radica mentions (`@` and a persona's 64 hex key) in post HTML: a mention
+/// link (as Mastodon writes them, see `ap::mention_tags`) when the persona has
+/// an account in `names`, else the key shortened.
+fn link_mentions(html: &str, domain: &str, names: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(i) = rest.find('@') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let key_len = after.bytes().take_while(u8::is_ascii_hexdigit).count();
+        if key_len != 64 {
+            out.push('@');
+            rest = after;
+            continue;
+        }
+        let key = after[..64].to_ascii_lowercase();
+        match names.get(&key) {
+            Some(name) => {
+                let (user, host) = ap::account_host(domain, name);
+                out.push_str(&format!(
+                    r#"<span class="h-card"><a href="https://{host}/@{user}" class="u-url mention">@<span>{user}</span></a></span>"#
+                ));
+            }
+            None => out.push_str(&format!("@{}…", &key[..8])),
+        }
+        rest = &after[64..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A doc as post HTML: Markdown rendered, the title of a page on top, sanitized.
 fn render(d: &Doc) -> String {
     let mut html = String::new();
@@ -539,6 +595,24 @@ mod tests {
             short("8ZyomK9qgCFGavjjT45q9oCvb7NVstpQPdKWvFKvMvyv"),
             "8ZyomK9q…"
         );
+    }
+
+    #[test]
+    fn mentions() {
+        let ada = "357f237a0f63178b32ae40e6ebfca3f45edfc5fdfd20dacab46ab83385a1ba54";
+        let names: HashMap<String, String> = [(ada.to_owned(), "ada.radica".to_owned())].into();
+        let other = "1".repeat(64);
+        assert_eq!(
+            link_mentions(
+                &format!("<p>@{ada} hi @{other}, me@x</p>"),
+                "b.example",
+                &names
+            ),
+            r#"<p><span class="h-card"><a href="https://radica.b.example/@ada" class="u-url mention">@<span>ada</span></a></span> hi @11111111…, me@x</p>"#
+        );
+        // Longer than a key: left alone.
+        let long = format!("@{}", "a".repeat(70));
+        assert_eq!(link_mentions(&long, "b.example", &names), long);
     }
 
     #[test]
