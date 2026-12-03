@@ -34,6 +34,9 @@ pub struct Identity {
     pub app_secret: [u8; 32],
     pub cert: Cert,
     pub badge: Option<Badge>,
+    /// What the user called this device when signing in.
+    #[serde(default)]
+    pub device: String,
 }
 
 impl Identity {
@@ -50,6 +53,8 @@ enum Stored {
         challenge: String,
         app_secret: [u8; 32],
         base: String,
+        #[serde(default)]
+        device: String,
     },
     SignedIn(Identity),
 }
@@ -137,8 +142,12 @@ impl Portal {
                     challenge,
                     app_secret,
                     base,
+                    device,
                 }),
-            ) => self.finish(&q, challenge, app_secret, base).await.map(Some),
+            ) => self
+                .finish(&q, challenge, app_secret, base, device)
+                .await
+                .map(Some),
             (Some("denied"), _) => Err("sign-in cancelled in Viso".into()),
             (_, Some(Stored::SignedIn(id))) => Ok(Some(id)),
             _ => Ok(None),
@@ -160,6 +169,7 @@ impl Portal {
         pending: String,
         app_secret: [u8; 32],
         base: String,
+        device: String,
     ) -> Result<Identity, String> {
         let field = |k: &str| q.get(k).ok_or(format!("Viso's answer lacks {k}"));
         let challenge = field("challenge")?;
@@ -189,13 +199,15 @@ impl Portal {
             app_secret,
             cert,
             badge: None,
+            device,
         };
         self.store(Some(&Stored::SignedIn(id.clone()))).await?;
         Ok(id)
     }
 
     /// Starts "Sign in with Viso": a fresh app key, then Viso's connect page.
-    pub async fn sign_in(&self) -> Result<(), String> {
+    /// `device`: what the user calls this device.
+    pub async fn sign_in(&self, device: &str) -> Result<(), String> {
         let app = SigningKey::from_bytes(&random());
         let challenge = format!(
             "wd1.{}.{}",
@@ -209,6 +221,7 @@ impl Portal {
             challenge: challenge.clone(),
             app_secret: app.to_bytes(),
             base: base.clone(),
+            device: device.trim().to_owned(),
         }))
         .await?;
         let ret = js_sys::encode_uri_component(&base);
@@ -400,6 +413,77 @@ impl Portal {
     }
 }
 
+impl Portal {
+    /// This device's outbox for account `name` (stored name): its posts,
+    /// newest first, without the ones it deleted.
+    pub async fn my_posts(
+        &self,
+        id: &Identity,
+        name: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let app = id.app();
+        let (_, log) = self.portal_outbox(&app, name).await?;
+        let deleted: Vec<&str> = log
+            .entries
+            .iter()
+            .filter_map(|e| match &e.item {
+                fedlink_core::Command::Delete { post } => Some(post.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut posts: Vec<(String, String)> = log
+            .entries
+            .iter()
+            .filter(|e| !deleted.contains(&e.id.as_str()))
+            .filter_map(|e| match &e.item {
+                fedlink_core::Command::Post { content, .. } => {
+                    Some((e.id.clone(), content.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        posts.reverse();
+        Ok(posts)
+    }
+
+    async fn portal_outbox(
+        &self,
+        app: &SigningKey,
+        name: &str,
+    ) -> Result<(u64, Log<fedlink_core::Command>), String> {
+        let shard = fedlink_core::portal::portal_outbox_name(name);
+        let state = self
+            .site
+            .get(*fedlink_core::contract_key(&app.verifying_key(), &shard).id())
+            .await?
+            .unwrap_or_default();
+        read::<fedlink_core::Command>(&state, &app.verifying_key(), &shard)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Appends `command` to this device's outbox for account `name`; the
+    /// bridge posts it (if the account posts what is written here).
+    pub async fn write(
+        &self,
+        id: &Identity,
+        name: &str,
+        command: fedlink_core::Command,
+    ) -> Result<(), String> {
+        let app = id.app();
+        let shard = fedlink_core::portal::portal_outbox_name(name);
+        let (version, mut log) = self.portal_outbox(&app, name).await?;
+        log.entries.push(Entry {
+            id: hex::encode(random::<16>()),
+            at: now_ms() / 1000,
+            item: command,
+        });
+        let state = write(&log, &app, &shard, version + 1).map_err(|e| e.to_string())?;
+        self.site
+            .put(CONTRACT_WASM, params(&app.verifying_key(), &shard), state)
+            .await
+    }
+}
+
 /// The sources an account would post from, as the bridge will read them.
 #[derive(Clone, Default, PartialEq)]
 pub struct Sources {
@@ -407,6 +491,8 @@ pub struct Sources {
     pub feed_path: Option<String>,
     pub owner_key: Option<String>,
     pub contract: Option<String>,
+    /// Posts written in the portal: nothing to read from the network.
+    pub portal: bool,
 }
 
 impl Portal {
@@ -426,6 +512,9 @@ impl Portal {
             line
         };
         let mut lines = Vec::new();
+        if s.portal {
+            lines.push("Posts written here, from any of your devices".into());
+        }
         match (&s.site, &s.feed_path) {
             (Some(site), Some(path)) => {
                 let state = self

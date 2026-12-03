@@ -46,6 +46,8 @@ pub fn App() -> Element {
     let mut notice = use_signal(|| None::<String>);
     // A request is being written to the node.
     let mut sending = use_signal(|| false);
+    // What to call this device when signing in.
+    let mut device_name = use_signal(|| String::from("My browser"));
     // Bumped to poll at once (after sending a request).
     let mut poke = use_signal(|| 0u32);
     // The shell's tab shows its own icon unless told ours.
@@ -93,6 +95,25 @@ pub fn App() -> Element {
             }
             match p.status(&id).await {
                 Ok((state, list)) => {
+                    let me_key = fedlink_core::key_to_string(&id.app().verifying_key());
+                    let unnamed = state.as_ref().is_some_and(|s| {
+                        s.devices
+                            .iter()
+                            .any(|d| d.app_key == me_key && d.name.is_none())
+                    });
+                    let asked = list
+                        .iter()
+                        .any(|(_, r, _)| matches!(r, Request::NameDevice { .. }));
+                    if unnamed && !asked && !id.device.is_empty() {
+                        let _ = p
+                            .send(
+                                &id,
+                                &Request::NameDevice {
+                                    name: id.device.clone(),
+                                },
+                            )
+                            .await;
+                    }
                     me.set(state);
                     requests.set(list);
                 }
@@ -141,16 +162,23 @@ pub fn App() -> Element {
             section { class: "card",
                 div { class: "card-header", h2 { "Sign in" } }
                 p { style: "margin-top: 0", "Sign in with your Viso persona. A verified badge (GitHub, Google or a Freenet ghostkey) is needed to get accounts here." }
-                button {
-                    class: "primary",
-                    onclick: move |_| async move {
-                        if let Some(p) = portal()
-                            && let Err(e) = p.sign_in().await
-                        {
-                            notice.set(Some(e));
-                        }
-                    },
-                    "Sign in with Viso"
+                label { "Name this device"
+                    span { class: "hint", "Each sign-in is a device; you can unlink devices later" }
+                    input { r#type: "text", value: "{device_name}", oninput: move |e| device_name.set(e.value()) }
+                }
+                div { class: "actions", style: "margin-top: 1rem",
+                    button {
+                        class: "primary",
+                        disabled: device_name().trim().is_empty(),
+                        onclick: move |_| async move {
+                            if let Some(p) = portal()
+                                && let Err(e) = p.sign_in(&device_name()).await
+                            {
+                                notice.set(Some(e));
+                            }
+                        },
+                        "Sign in with Viso"
+                    }
                 }
             }
         },
@@ -228,9 +256,17 @@ pub fn App() -> Element {
                     },
                 }
                 for a in state.accounts.clone() {
-                    AccountCard { key: "{a.handle}", processing: on_account(&a.handle), account: a, busy, portal, on_send: send }
+                    AccountCard { key: "{a.handle}", processing: on_account(&a.handle), account: a, busy, portal, identity, on_send: send }
                 }
                 ClaimAuthor { busy, processing: claiming.clone(), on_send: send }
+                Devices {
+                    devices: state.devices.clone(),
+                    me: identity().map(|i| fedlink_core::key_to_string(&i.app().verifying_key())).unwrap_or_default(),
+                    busy,
+                    portal,
+                    phase,
+                    on_send: send,
+                }
                 if !requests().is_empty() {
                     section { class: "card",
                         div { class: "card-header", h2 { "Your requests" } }
@@ -295,6 +331,8 @@ fn action(r: &Request) -> String {
         Request::DeleteAccount { .. } => "deleting the account".into(),
         Request::LinkSources { .. } => "saving the sources".into(),
         Request::ClaimAuthor { handle } => format!("claiming {handle}"),
+        Request::NameDevice { name } => format!("naming this device {name}"),
+        Request::UnlinkDevice { .. } => "unlinking a device".into(),
     }
 }
 
@@ -317,6 +355,10 @@ fn describe(r: &Request) -> String {
         Request::DeleteAccount { handle } => format!("Delete {handle}"),
         Request::LinkSources { handle, .. } => format!("Sources of {handle}"),
         Request::ClaimAuthor { handle } => format!("Claim {handle}"),
+        Request::NameDevice { name } => format!("Device name {name}"),
+        Request::UnlinkDevice { app_key } => {
+            format!("Unlink device {}…", &app_key[..8.min(app_key.len())])
+        }
     }
 }
 
@@ -345,6 +387,7 @@ fn OutcomeBadge(outcome: Option<Outcome>) -> Element {
 /// What an account on a user subdomain posts.
 #[derive(Clone, Copy, PartialEq)]
 enum SourceKind {
+    Portal,
     Website,
     Outbox,
     Both,
@@ -352,9 +395,18 @@ enum SourceKind {
 }
 
 impl SourceKind {
-    const ALL: [SourceKind; 4] = [Self::Website, Self::Outbox, Self::Both, Self::Contract];
+    const ALL: [SourceKind; 5] = [
+        Self::Portal,
+        Self::Website,
+        Self::Outbox,
+        Self::Both,
+        Self::Contract,
+    ];
 
     fn of(a: &OwnedAccount) -> Self {
+        if a.portal {
+            return Self::Portal;
+        }
         match (&a.contract, &a.site, &a.owner_key) {
             (Some(_), ..) => Self::Contract,
             (None, Some(_), Some(_)) => Self::Both,
@@ -373,6 +425,7 @@ impl SourceKind {
 
     fn value(self) -> &'static str {
         match self {
+            Self::Portal => "portal",
             Self::Website => "website",
             Self::Outbox => "outbox",
             Self::Both => "both",
@@ -382,6 +435,7 @@ impl SourceKind {
 
     fn label(self) -> &'static str {
         match self {
+            Self::Portal => "Posts I write here",
             Self::Website => "A Freenet website's feed",
             Self::Outbox => "An owner outbox",
             Self::Both => "A website's feed and an owner outbox",
@@ -392,6 +446,9 @@ impl SourceKind {
     /// What the option is, and how to use it.
     fn explain(self) -> &'static str {
         match self {
+            Self::Portal => {
+                "Write posts right here in the portal, from any of your signed-in devices; nothing else to set up. Each device signs what it writes with its own sign-in, and unlinking a device stops its posts."
+            }
             Self::Website => {
                 "Your Freenet website already has an RSS, Atom or JSON feed. The bridge reads it and posts each new entry; edited entries are updated. Give the website's contract id and the feed's path inside it. Nothing else changes on your site."
             }
@@ -403,6 +460,174 @@ impl SourceKind {
             }
             Self::Contract => {
                 "Something of yours that already lives on Freenet: a Freebird or Radica feed, a Pixie album, or a website. The bridge reads its posts directly, no feed file needed. Give its contract id; only single-author contracts can be linked here."
+            }
+        }
+    }
+}
+
+/// Writing posts for an account that posts what is written here: this
+/// device's outbox for it, and its posts so far.
+#[component]
+fn Compose(
+    name: String,
+    portal: Signal<Option<Rc<Portal>>>,
+    identity: Signal<Option<Identity>>,
+) -> Element {
+    let mut text = use_signal(String::new);
+    let mut writing = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+    // Bumped to reload the list after a write.
+    let mut written = use_signal(|| 0u32);
+    let account = name.clone();
+    let posts = use_resource(move || {
+        let account = account.clone();
+        let _ = written();
+        async move {
+            match (portal(), identity()) {
+                (Some(p), Some(id)) => p.my_posts(&id, &account).await,
+                _ => Ok(Vec::new()),
+            }
+        }
+    });
+    let write = move |command: fedlink_core::Command| {
+        let name = name.clone();
+        async move {
+            let (Some(p), Some(id)) = (portal(), identity()) else {
+                return;
+            };
+            writing.set(true);
+            match p.write(&id, &name, command).await {
+                Ok(()) => {
+                    error.set(None);
+                    text.set(String::new());
+                }
+                Err(e) => error.set(Some(e)),
+            }
+            writing.set(false);
+            written += 1;
+        }
+    };
+    let post = write.clone();
+    rsx! {
+        h3 { "Write a post" }
+        textarea {
+            rows: 3,
+            value: "{text}",
+            placeholder: "What's new? (plain text)",
+            oninput: move |e| text.set(e.value()),
+        }
+        if let Some(e) = error() {
+            p { class: "alert", role: "alert", style: "margin-top: .6rem", "{e}" }
+        }
+        div { class: "actions", style: "margin-top: .6rem",
+            button {
+                class: "primary",
+                disabled: writing() || text().trim().is_empty(),
+                onclick: move |_| {
+                    let body = text().trim().to_owned();
+                    let content = format!("<p>{}</p>", fedlink_core::portal::escape_text(&body));
+                    post(fedlink_core::Command::Post { content, in_reply_to: None })
+                },
+                if writing() { Spinner {} }
+                "Post"
+            }
+            span { class: "muted", "The bridge picks it up within a minute." }
+        }
+        match &*posts.read() {
+            Some(Ok(list)) if !list.is_empty() => rsx! {
+                details {
+                    summary { "{list.len()} posts written on this device" }
+                    ul { class: "list",
+                        for (id, content) in list.clone() {
+                            li { key: "{id}",
+                                span { dangerous_inner_html: "{content}" }
+                                button {
+                                    class: "danger",
+                                    disabled: writing(),
+                                    onclick: {
+                                        let write = write.clone();
+                                        move |_| write(fedlink_core::Command::Delete { post: id.clone() })
+                                    },
+                                    "Delete"
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            Some(Err(e)) => rsx! { p { class: "muted", "Your posts: {e}" } },
+            _ => rsx! {},
+        }
+    }
+}
+
+/// The persona's devices, each of which can be unlinked.
+#[component]
+fn Devices(
+    devices: Vec<fedlink_core::portal::Device>,
+    me: String,
+    busy: bool,
+    portal: Signal<Option<Rc<Portal>>>,
+    phase: Signal<Phase>,
+    on_send: EventHandler<Request>,
+) -> Element {
+    let mut confirm = use_signal(|| None::<String>);
+    if devices.is_empty() {
+        return rsx! {};
+    }
+    rsx! {
+        section { class: "card",
+            div { class: "card-header", h2 { "Devices" } }
+            p { class: "muted", style: "margin-top: 0", "Every sign-in is a device. An unlinked device can no longer make requests or post." }
+            ul { class: "list",
+                for d in devices {
+                    li { key: "{d.app_key}",
+                        span {
+                            strong { {d.name.clone().unwrap_or_else(|| "Unnamed device".into())} }
+                            if d.app_key == me { span { class: "badge info", style: "margin-left: .5rem", "This device" } }
+                            br {}
+                            code { {format!("{}…", &d.app_key[..12.min(d.app_key.len())])} }
+                        }
+                        if confirm() == Some(d.app_key.clone()) {
+                            span { class: "actions",
+                                button {
+                                    class: "danger",
+                                    disabled: busy,
+                                    onclick: {
+                                        let key = d.app_key.clone();
+                                        let me = me.clone();
+                                        move |_| {
+                                            let key = key.clone();
+                                            let me = me.clone();
+                                            on_send.call(Request::UnlinkDevice { app_key: key.clone() });
+                                            confirm.set(None);
+                                            // Unlinking this device signs it out here too.
+                                            if key == me {
+                                                spawn(async move {
+                                                    if let Some(p) = portal() {
+                                                        let _ = p.sign_out().await;
+                                                    }
+                                                    phase.set(Phase::SignedOut);
+                                                });
+                                            }
+                                        }
+                                    },
+                                    if d.app_key == me { "Unlink and sign out" } else { "Really unlink" }
+                                }
+                                button { onclick: move |_| confirm.set(None), "Keep" }
+                            }
+                        } else {
+                            button {
+                                class: "danger",
+                                onclick: {
+                                    let key = d.app_key.clone();
+                                    move |_| confirm.set(Some(key.clone()))
+                                },
+                                "Unlink"
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -539,6 +764,7 @@ fn AccountCard(
     busy: bool,
     processing: Option<String>,
     portal: Signal<Option<Rc<Portal>>>,
+    identity: Signal<Option<Identity>>,
     on_send: EventHandler<Request>,
 ) -> Element {
     let a = account.clone();
@@ -558,6 +784,7 @@ fn AccountCard(
             feed_path: opt(feed()).filter(|_| k.website()),
             owner_key: opt(owner()).filter(|_| k.outbox()),
             contract: opt(contract()).filter(|_| k == SourceKind::Contract),
+            portal: k == SourceKind::Portal,
         }
     };
     // The last test: of which sources, and what it found (or why it failed).
@@ -594,6 +821,9 @@ fn AccountCard(
                 div { class: "stat", span { class: "n", "{a.posts}" } span { class: "l", "Posts" } }
                 div { class: "stat", span { class: "n", "{a.followers}" } span { class: "l", "Followers" } }
             }
+            if a.portal && !a.claimed {
+                Compose { name: a.name.clone(), portal, identity }
+            }
             form {
                 onsubmit: move |e: FormEvent| {
                     e.prevent_default();
@@ -626,6 +856,7 @@ fn AccountCard(
                             feed_path: s.feed_path,
                             owner_key: s.owner_key,
                             contract: s.contract,
+                            portal: s.portal,
                         });
                     },
                     h3 { "Sources" }

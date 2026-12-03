@@ -169,6 +169,13 @@ impl Registration {
     }
 }
 
+/// Plain text as HTML text: `&`, `<`, `>` escaped.
+pub fn escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// What a signed-in persona asks the bridge. Accounts the persona owns live
 /// on its subdomain: `@name@sub.domain`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
