@@ -390,13 +390,14 @@ pub async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<Option<db
         .to_string(),
         None => ap::post_url(&data.domain, name, &w.post).to_string(),
     };
-    let post = db::Post {
+    let mut post = db::Post {
         ap_id,
         post: w.post,
         content: public_links(&w.content),
         url: w.url.as_deref().map(public_links),
         in_reply_to: w.in_reply_to,
         published: w.published,
+        updated: None,
         deleted: false,
         sensitive: w.sensitive,
         attachments: w
@@ -417,7 +418,10 @@ pub async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<Option<db
         {
             return Ok(None);
         }
-        Some(_) => "Update",
+        Some(_) => {
+            post.updated = Some(Utc::now().timestamp());
+            "Update"
+        }
     };
     crate::media::add_all(&data.db, &w.attachments).await?;
     data.db.upsert_post(name, &post).await?;

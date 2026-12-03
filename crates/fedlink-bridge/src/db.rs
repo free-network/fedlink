@@ -82,6 +82,8 @@ pub struct Post {
     pub url: Option<String>,
     pub in_reply_to: Option<String>,
     pub published: i64,
+    /// Last edited (unix seconds), if ever.
+    pub updated: Option<i64>,
     pub deleted: bool,
     /// Not safe for work: sent with a content warning.
     pub sensitive: bool,
@@ -137,6 +139,7 @@ fn post_from_row(r: &sqlx::any::AnyRow) -> Result<Post, sqlx::Error> {
         url: r.try_get("url")?,
         in_reply_to: r.try_get("in_reply_to")?,
         published: r.try_get("published")?,
+        updated: r.try_get("updated")?,
         deleted: r.try_get::<i64, _>("deleted")? != 0,
         sensitive: r.try_get::<i64, _>("sensitive")? != 0,
         attachments: match r.try_get::<Option<String>, _>("attachments")? {
@@ -557,11 +560,11 @@ impl Db {
 
     pub async fn upsert_post(&self, name: &str, p: &Post) -> Result<()> {
         sqlx::query(
-            "INSERT INTO posts (source, post, ap_id, content, url, in_reply_to, published, deleted, sensitive, attachments)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            "INSERT INTO posts (source, post, ap_id, content, url, in_reply_to, published, deleted, sensitive, attachments, updated)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
              ON CONFLICT (source, post) DO UPDATE SET ap_id = excluded.ap_id, content = excluded.content, url = excluded.url,
                in_reply_to = excluded.in_reply_to, deleted = excluded.deleted, sensitive = excluded.sensitive,
-               attachments = excluded.attachments",
+               attachments = excluded.attachments, updated = excluded.updated",
         )
         .bind(name)
         .bind(&p.post)
@@ -573,6 +576,7 @@ impl Db {
         .bind(p.deleted as i64)
         .bind(p.sensitive as i64)
         .bind((!p.attachments.is_empty()).then(|| serde_json::to_string(&p.attachments).expect("strings serialize")))
+        .bind(p.updated)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1246,6 +1250,7 @@ mod tests {
             url: None,
             in_reply_to: None,
             published: i / 2, // pairs share a timestamp
+            updated: None,
             deleted: false,
             sensitive: false,
             attachments: if i == 3 {
@@ -1284,6 +1289,14 @@ mod tests {
         let replies = db.replies("https://b/p1").await.unwrap();
         assert_eq!(replies, [("pv".to_owned(), r)]);
         assert_eq!(db.post("pv", "p2").await.unwrap(), Some(post(2)));
+        // An edit keeps its time.
+        let mut edited = post(2);
+        edited.content = "y".into();
+        edited.updated = Some(9);
+        db.upsert_post("pv", &edited).await.unwrap();
+        assert_eq!(db.post("pv", "p2").await.unwrap(), Some(edited.clone()));
+        let note = crate::ap::note_json("b", "pv", &edited);
+        assert_eq!(note["updated"], "1970-01-01T00:00:09+00:00");
 
         // Media: only recorded refs; inline ones with their bytes.
         db.add_media("pv-c", None).await.unwrap();

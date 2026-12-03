@@ -378,6 +378,9 @@ pub fn note_json(domain: &str, name: &str, p: &db::Post) -> Value {
         "content": p.content,
         "published": Utc.timestamp_opt(p.published, 0).single().unwrap_or_default().to_rfc3339(),
     });
+    if let Some(t) = p.updated.and_then(|t| Utc.timestamp_opt(t, 0).single()) {
+        note["updated"] = json!(t.to_rfc3339());
+    }
     if let Some(r) = &p.in_reply_to {
         note["inReplyTo"] = json!(r);
     }
