@@ -30,6 +30,8 @@ pub struct Source {
     pub persona: Option<String>,
     /// A media ref (see `crate::media`).
     pub avatar: Option<String>,
+    /// An account the admin turned off (spam): it posts nothing.
+    pub disabled: bool,
 }
 
 impl Source {
@@ -98,7 +100,7 @@ pub struct RemoteActor {
     pub fetched_at: i64,
 }
 
-const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, contract, kind, enabled, private_key, public_key, last_sync, last_error, detected_kind, parent, author, persona, portal_outbox, avatar";
+const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, contract, kind, enabled, private_key, public_key, last_sync, last_error, detected_kind, parent, author, persona, portal_outbox, avatar, disabled";
 
 fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
     Ok(Source {
@@ -123,6 +125,7 @@ fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
         author: r.try_get("author")?,
         persona: r.try_get("persona")?,
         avatar: r.try_get("avatar")?,
+        disabled: r.try_get::<i64, _>("disabled")? != 0,
     })
 }
 
@@ -558,6 +561,17 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Turns an account of a multi-user source off or on. False: no such account.
+    pub async fn set_disabled(&self, name: &str, disabled: bool) -> Result<bool> {
+        let done =
+            sqlx::query("UPDATE sources SET disabled = $2 WHERE name = $1 AND parent IS NOT NULL")
+                .bind(name)
+                .bind(disabled as i64)
+                .execute(&self.pool)
+                .await?;
+        Ok(done.rows_affected() > 0)
     }
 
     pub async fn set_avatar(&self, name: &str, avatar: Option<&str>) -> Result<()> {
@@ -1319,6 +1333,14 @@ mod tests {
         );
         db.set_owner("room", Some("p1")).await.unwrap();
         assert!(db.source("room").await.unwrap().unwrap().is_account());
+
+        // Turning one author off (spam) leaves the others, and the source itself cannot be.
+        let spam = accounts[0].config.name.clone();
+        assert!(db.set_disabled(&spam, true).await.unwrap());
+        assert!(!db.set_disabled("room", true).await.unwrap());
+        let now = db.accounts("room").await.unwrap();
+        assert_eq!(now.iter().filter(|a| a.disabled).count(), 1);
+        assert!(db.source(&spam).await.unwrap().unwrap().disabled);
 
         c.enabled = false;
         db.update_source(&c).await.unwrap();

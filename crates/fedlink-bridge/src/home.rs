@@ -19,6 +19,8 @@ struct Entry {
     summary: Option<String>,
     posts: i64,
     followers: i64,
+    /// A media ref (`/media/<ref>`).
+    avatar: Option<String>,
 }
 
 pub async fn page(headers: HeaderMap, data: Ctx) -> Result<Response, Error> {
@@ -57,6 +59,7 @@ pub async fn page(headers: HeaderMap, data: Ctx) -> Result<Response, Error> {
         let suffix = format!(".{sub}");
         for s in &sources {
             if s.config.enabled
+                && !s.disabled
                 && (s.parent.as_deref() == Some(sub)
                     || s.config.name.ends_with(&suffix) && s.parent.is_none())
             {
@@ -67,9 +70,14 @@ pub async fn page(headers: HeaderMap, data: Ctx) -> Result<Response, Error> {
         accounts.sort_by_key(|e| !e.handle.starts_with(&format!("@{sub}@")));
     }
     if accounts.is_empty() && subdomains.is_empty() && host != domain {
-        return Ok((StatusCode::NOT_FOUND, Html(render(host, domain, &[], &[]))).into_response());
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Html(render(host, domain, None, &[], &[])),
+        )
+            .into_response());
     }
-    Ok(Html(render(host, domain, &accounts, &subdomains)).into_response())
+    let theme = theme(&data, host).await?;
+    Ok(Html(render(host, domain, theme, &accounts, &subdomains)).into_response())
 }
 
 async fn entry(data: &Ctx, s: &db::Source) -> Result<Entry, Error> {
@@ -81,6 +89,7 @@ async fn entry(data: &Ctx, s: &db::Source) -> Result<Entry, Error> {
         summary: s.config.summary.clone(),
         posts,
         followers,
+        avatar: s.avatar.clone(),
     })
 }
 
@@ -112,6 +121,73 @@ pub struct PostPreview {
     /// Unix seconds.
     published: i64,
     sensitive: bool,
+    /// Image URLs on this host (`/media/<ref>`).
+    images: Vec<String>,
+    /// What it answers, if it is a reply.
+    reply: Option<ReplyPreview>,
+}
+
+#[derive(Serialize)]
+pub struct ReplyPreview {
+    /// The post answered (its ActivityPub id).
+    id: String,
+    /// When it is one of ours: its author and the start of its text.
+    handle: Option<String>,
+    name: Option<String>,
+    /// The author's profile, when on this host.
+    profile: Option<String>,
+    excerpt: Option<String>,
+}
+
+/// Plain text of post HTML, cut to `max` characters.
+fn excerpt(html: &str, max: usize) -> String {
+    let mut text = String::new();
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                text.push(' ');
+            }
+            c if !in_tag => text.push(c),
+            _ => {}
+        }
+    }
+    let text = text
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.chars().count() > max {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    } else {
+        text
+    }
+}
+
+/// The preview of what `in_reply_to` names, seen from `host`.
+async fn reply_preview(data: &Ctx, host: &str, in_reply_to: &str) -> Result<ReplyPreview, Error> {
+    let mut r = ReplyPreview {
+        id: in_reply_to.to_owned(),
+        handle: None,
+        name: None,
+        profile: None,
+        excerpt: None,
+    };
+    if let Some((name, post)) = data.db.post_by_ap_id(in_reply_to).await?
+        && !post.deleted
+        && let Some(s) = data.db.source(&name).await?
+    {
+        let (user, account_host) = ap::account_host(&data.domain, &name);
+        r.handle = Some(ap::handle(&data.domain, &name));
+        r.name = s.config.display_name;
+        r.profile = (account_host == host).then(|| format!("/@{user}"));
+        r.excerpt = Some(excerpt(&post.content, 140));
+    }
+    Ok(r)
 }
 
 #[derive(Serialize)]
@@ -142,19 +218,28 @@ pub async fn posts_api(
     let next = (posts.len() as i64 == PAGE)
         .then(|| posts.last().map(|p| format!("{}:{}", p.published, p.ap_id)))
         .flatten();
-    Ok(Json(Page {
-        items: posts
-            .into_iter()
-            .map(|p| PostPreview {
-                content: ammonia::clean(&p.content),
-                url: p.url,
-                id: p.ap_id,
-                published: p.published,
-                sensitive: p.sensitive,
-            })
-            .collect(),
-        next,
-    }))
+    let host = ap::request_host(&headers).to_owned();
+    let mut items = Vec::with_capacity(posts.len());
+    for p in posts {
+        let reply = match &p.in_reply_to {
+            Some(r) => Some(reply_preview(&data, &host, r).await?),
+            None => None,
+        };
+        items.push(PostPreview {
+            content: ammonia::clean(&p.content),
+            url: p.url,
+            id: p.ap_id,
+            published: p.published,
+            sensitive: p.sensitive,
+            images: p
+                .attachments
+                .iter()
+                .map(|r| format!("/media/{r}"))
+                .collect(),
+            reply,
+        });
+    }
+    Ok(Json(Page { items, next }))
 }
 
 /// `GET /api/preview/:user/followers`: by actor id.
@@ -219,12 +304,19 @@ async fn profile_page(
         let body = "<section class=\"card\"><p class=\"muted\" style=\"margin:0\">No such account here.</p></section>";
         return Ok((
             StatusCode::NOT_FOUND,
-            Html(shell(&host, &data.domain, body)),
+            Html(shell(&host, &data.domain, None, body)),
         )
             .into_response());
     };
     let e = entry(&data, &source).await?;
-    Ok(Html(shell(&host, &data.domain, &profile_body(&e, followers))).into_response())
+    let theme = theme(&data, &host).await?;
+    Ok(Html(shell(
+        &host,
+        &data.domain,
+        theme,
+        &profile_body(&e, followers),
+    ))
+    .into_response())
 }
 
 fn profile_body(e: &Entry, followers: bool) -> String {
@@ -246,7 +338,7 @@ fn profile_body(e: &Entry, followers: bool) -> String {
         )
     };
     format!(
-        r#"<section class="card"><div class="card-header"><div><h2>{name}</h2><span class="muted">{handle}</span></div><span class="muted">{tabs}</span></div>{summary}<p class="muted" style="margin:.5rem 0 0">Search <strong>{handle}</strong> in Mastodon or any fediverse app to follow it. <a href="/">All accounts</a></p></section>
+        r#"<section class="card"><div class="card-header"><div class="title">{avatar}<div><h2>{name}</h2><span class="muted">{handle}</span></div></div><span class="muted">{tabs}</span></div>{summary}<p class="muted" style="margin:.5rem 0 0">Search <strong>{handle}</strong> in Mastodon or any fediverse app to follow it. <a href="/">All accounts</a></p></section>
 <section class="card"><div class="card-header"><h2>{title}</h2></div><ul class="list feed" id="items" data-api="{api}" data-kind="{kind}"></ul><div id="end" class="loading"><span class="spinner"></span>Loading…</div></section>
 <script>{SCROLL_JS}</script>"#,
         name = e.name.as_deref().map(esc).unwrap_or_else(|| user.clone()),
@@ -257,6 +349,11 @@ fn profile_body(e: &Entry, followers: bool) -> String {
             .map(|s| format!("<div>{}</div>", ammonia::clean(s)))
             .unwrap_or_default(),
         kind = if followers { "followers" } else { "posts" },
+        avatar = e
+            .avatar
+            .as_deref()
+            .map(|r| format!(r#"<img class="avatar" src="/media/{}" alt="">"#, esc(r)))
+            .unwrap_or_default(),
     )
 }
 
@@ -266,9 +363,35 @@ const SCROLL_JS: &str = r#"
 const list = document.getElementById('items'), end = document.getElementById('end');
 let next = null, done = false, busy = false;
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function reply(r) {
+  const box = el('div', 'reply-to muted');
+  box.append('↪ Replying to ');
+  if (r.handle) {
+    const who = el(r.profile ? 'a' : 'strong', null, r.name || r.handle);
+    if (r.profile) who.href = r.profile;
+    who.title = r.handle;
+    box.append(who);
+    if (r.excerpt) box.append(el('q', null, r.excerpt));
+  } else {
+    const a = el('a', null, 'a post elsewhere');
+    a.href = r.id; a.rel = 'nofollow noopener';
+    box.append(a);
+  }
+  return box;
+}
 function post(p) {
   const li = el('li'), body = el('div', 'post');
+  if (p.reply) li.append(reply(p.reply));
   body.innerHTML = p.content;
+  if (p.images.length) {
+    const g = el('div', 'images');
+    for (const src of p.images) {
+      const a = el('a'), img = el('img');
+      img.src = src; img.alt = ''; img.loading = 'lazy';
+      a.href = src; a.target = '_blank'; a.append(img); g.append(a);
+    }
+    body.append(g);
+  }
   if (p.sensitive) { const d = el('details'); d.append(el('summary', null, 'Sensitive content'), body); li.append(d); } else li.append(body);
   const meta = el('div', 'muted');
   const when = new Date(p.published * 1000).toLocaleString();
@@ -307,6 +430,7 @@ fn esc(s: &str) -> String {
 fn render(
     host: &str,
     domain: &str,
+    theme: Option<&str>,
     accounts: &[Entry],
     subdomains: &[(String, Option<String>)],
 ) -> String {
@@ -346,11 +470,27 @@ fn render(
         }
         body.push_str("</ul></section>");
     }
-    shell(host, domain, &body)
+    shell(host, domain, theme, &body)
 }
 
 /// The page around `body`: top bar, development warning, headline.
-fn shell(host: &str, domain: &str, body: &str) -> String {
+/// A subdomain's look: Radica's colours for a mirrored Radica.
+async fn theme(data: &Ctx, host: &str) -> Result<Option<&'static str>, Error> {
+    let Some(sub) = host
+        .strip_suffix(data.domain.as_str())
+        .and_then(|h| h.strip_suffix('.'))
+    else {
+        return Ok(None);
+    };
+    let kind = data
+        .db
+        .source(sub)
+        .await?
+        .and_then(|s| s.kind().map(str::to_owned));
+    Ok((kind.as_deref() == Some(clover_extract::kinds::RADICA_LOG)).then_some("radica"))
+}
+
+fn shell(host: &str, domain: &str, theme: Option<&str>, body: &str) -> String {
     let context = if host == domain {
         String::new()
     } else {
@@ -370,7 +510,7 @@ fn shell(host: &str, domain: &str, body: &str) -> String {
 <link rel="icon" href="{favicon}">
 <style>{css}</style>
 </head>
-<body>
+<body{theme}>
 <header class="topbar"><span class="logo" aria-hidden="true">{logo}</span><span class="product">fedlink</span>{context}</header>
 <main class="page">
 {dev}
@@ -383,6 +523,9 @@ fn shell(host: &str, domain: &str, body: &str) -> String {
 "#,
         host = esc(host),
         favicon = fedlink_core::brand::favicon(),
+        theme = theme
+            .map(|t| format!(" class=\"theme-{t}\""))
+            .unwrap_or_default(),
         css = fedlink_core::brand::CSS,
         logo = fedlink_core::brand::LOGO_SVG,
         headline = fedlink_core::brand::HEADLINE,
@@ -404,6 +547,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn excerpts() {
+        assert_eq!(excerpt("<p>a &amp; <b>b</b></p>\n<p>c</p>", 140), "a & b c");
+        assert_eq!(excerpt("<p>abcdef</p>", 3), "abc…");
+    }
+
+    #[test]
     fn escapes() {
         let a = Entry {
             user: "a".into(),
@@ -412,8 +561,11 @@ mod tests {
             summary: Some("<p>hi</p><script>x</script>".into()),
             posts: 1,
             followers: 2,
+            avatar: Some("ref\"><script>".into()),
         };
-        let html = render("b", "b", &[a], &[("room.b".into(), None)]);
+        let profile = profile_body(&a, false);
+        assert!(profile.contains(r#"src="/media/ref&quot;&gt;&lt;script&gt;""#));
+        let html = render("b", "b", None, &[a], &[("room.b".into(), None)]);
         assert!(!html.contains("<script>"));
         assert!(html.contains("<p>hi</p>"));
         assert!(html.contains("https://room.b/"));

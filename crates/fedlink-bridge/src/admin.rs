@@ -34,6 +34,7 @@ pub fn router(app: Arc<App>, ui: Option<PathBuf>) -> Router {
         .route("/api/portal/settings", put(portal_settings))
         .route("/api/portal/requests/:app_key/:id", post(decide))
         .route("/api/portal/personas/:persona/ban", post(ban).delete(unban))
+        .route("/api/accounts/:name/disable", post(disable).delete(enable))
         .with_state(app);
     let api = match ui {
         Some(dir) => api
@@ -100,6 +101,11 @@ async fn status(State(app): AppState) -> Result<Json<Status>, ApiError> {
                     author: a.author,
                     followers,
                     posts,
+                    inbox_id: contract_key(&bridge, &inbox_name(&a.config.name))
+                        .id()
+                        .to_string(),
+                    disabled: a.disabled,
+                    name: a.config.name,
                 };
                 if status.author.is_none() {
                     accounts.insert(0, status);
@@ -265,6 +271,27 @@ async fn ban(
         ));
     }
     banned(portal::ban(&app, &persona, Some(reason)).await?, &persona)
+}
+
+/// Turns an account of a multi-user source off (spam): the next sync
+/// withdraws its posts and posts nothing new from it.
+async fn disable(State(app): AppState, Path(name): Path<String>) -> Result<StatusCode, ApiError> {
+    set_disabled(&app, &name, true).await
+}
+
+async fn enable(State(app): AppState, Path(name): Path<String>) -> Result<StatusCode, ApiError> {
+    set_disabled(&app, &name, false).await
+}
+
+async fn set_disabled(app: &App, name: &str, disabled: bool) -> Result<StatusCode, ApiError> {
+    if !app.db.set_disabled(name, disabled).await? {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no account {name} of a multi-user source"),
+        ));
+    }
+    app.sync_now.notify_one();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn unban(State(app): AppState, Path(persona): Path<String>) -> Result<StatusCode, ApiError> {

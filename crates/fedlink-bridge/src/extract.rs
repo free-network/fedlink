@@ -252,7 +252,12 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
         .iter()
         .map(|(author, a)| (author.clone(), DbActor::local(&data.domain, a)))
         .collect();
-    let posts = posts.into_iter().map(|d| (&actors[&d.author], d)).collect();
+    // A disabled account (spam) posts nothing; what it posted is withdrawn below.
+    let posts = posts
+        .into_iter()
+        .filter(|d| !accounts[&d.author].disabled)
+        .map(|d| (&actors[&d.author], d))
+        .collect();
     let all: Vec<&DbActor> = actors.values().collect();
     let made = actors.len() > before;
     let result = post_all(data, &kind, posts, &all, Some(&actors[&None]), &unread).await;

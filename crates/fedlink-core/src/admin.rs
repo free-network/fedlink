@@ -93,6 +93,15 @@ pub struct AccountStatus {
     pub author: Option<String>,
     pub followers: i64,
     pub posts: i64,
+    /// Its inbox shard's contract id: replies to its posts, its follows, mentions.
+    #[serde(default)]
+    pub inbox_id: String,
+    /// Stored name (`user.source`), for `/api/accounts/<name>/disable`.
+    #[serde(default)]
+    pub name: String,
+    /// Turned off by the admin (spam): posts nothing, its posts withdrawn.
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 /// A source as the bridge sees it.

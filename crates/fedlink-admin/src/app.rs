@@ -82,6 +82,16 @@ async fn set_ban(persona: String, reason: Option<String>) -> Result<(), String> 
     check(resp).await.map(drop)
 }
 
+async fn set_disabled(name: String, disabled: bool) -> Result<(), String> {
+    let url = format!("/api/accounts/{name}/disable");
+    let resp = if disabled {
+        Request::post(&url).send().await
+    } else {
+        Request::delete(&url).send().await
+    };
+    check(resp).await.map(drop)
+}
+
 async fn sync_now() -> Result<(), String> {
     check(Request::post("/api/sync").send().await)
         .await
@@ -212,6 +222,10 @@ pub fn App() -> Element {
                             notice.set(remove(name).await.err());
                             status.restart();
                         },
+                        on_changed: move |result: Result<(), String>| {
+                            notice.set(result.err());
+                            status.restart();
+                        },
                     }
                 }
             }
@@ -238,6 +252,7 @@ fn SourceCard(
     source: SourceStatus,
     on_edit: EventHandler<SourceConfig>,
     on_delete: EventHandler<String>,
+    on_changed: EventHandler<Result<(), String>>,
 ) -> Element {
     let mut confirm = use_signal(|| false);
     let mut deleting = use_signal(|| false);
@@ -300,20 +315,15 @@ fn SourceCard(
                         if c.kind.is_none() && source.kind.is_some() { span { class: "muted", " (kind detected)" } }
                     }
                 }
-                dt { "Inbox shard" } dd { code { "{source.inbox_id}" } }
+                dt { if source.accounts.is_empty() { "Inbox shard" } else { "Group inbox shard" } }
+                dd { code { "{source.inbox_id}" } }
             }
             if source.accounts.len() > 1 {
                 details {
                     summary { "{source.accounts.len() - 1} author accounts" }
                     ul { class: "list",
                         for a in source.accounts.iter().filter(|a| a.author.is_some()) {
-                            li {
-                                span {
-                                    strong { "{a.handle}" }
-                                    if let Some(d) = &a.display_name { span { class: "muted", " · {d}" } }
-                                }
-                                span { class: "muted", "{a.posts} posts · {a.followers} followers" }
-                            }
+                            AccountRow { key: "{a.name}", account: a.clone(), on_changed }
                         }
                     }
                 }
@@ -463,6 +473,50 @@ fn PortalCard(portal: PortalStatus, on_change: EventHandler<Result<(), String>>)
 }
 
 /// A signed-in persona, with banning: the reason is shown on its portal page.
+/// An author account of a multi-user source; the admin can turn it off (spam).
+#[component]
+fn AccountRow(
+    account: fedlink_core::admin::AccountStatus,
+    on_changed: EventHandler<Result<(), String>>,
+) -> Element {
+    let mut busy = use_signal(|| false);
+    let a = account;
+    let toggle = {
+        let name = a.name.clone();
+        let disabled = a.disabled;
+        move |_| {
+            let name = name.clone();
+            async move {
+                busy.set(true);
+                let res = set_disabled(name, !disabled).await;
+                busy.set(false);
+                on_changed.call(res);
+            }
+        }
+    };
+    rsx! {
+        li {
+            span {
+                strong { "{a.handle}" }
+                if let Some(d) = &a.display_name { span { class: "muted", " · {d}" } }
+                if a.disabled { " " span { class: "badge err", "Disabled" } }
+                br {}
+                span { class: "muted", "{a.posts} posts · {a.followers} followers · inbox "
+                    code { "{a.inbox_id}" }
+                }
+            }
+            button {
+                class: if a.disabled { "" } else { "danger" },
+                disabled: busy(),
+                title: if a.disabled { "Post from this account again" } else { "Spam: withdraw its posts and post nothing more from it" },
+                onclick: toggle,
+                if busy() { Spinner {} }
+                if a.disabled { "Enable" } else { "Disable" }
+            }
+        }
+    }
+}
+
 #[component]
 fn PersonaRow(
     persona: fedlink_core::admin::PersonaStatus,
