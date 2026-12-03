@@ -295,6 +295,61 @@ fn OutcomeBadge(outcome: Option<Outcome>) -> Element {
     }
 }
 
+/// What an account on a user subdomain posts.
+#[derive(Clone, Copy, PartialEq)]
+enum SourceKind {
+    Website,
+    Outbox,
+    Both,
+    Contract,
+}
+
+impl SourceKind {
+    const ALL: [SourceKind; 4] = [Self::Website, Self::Outbox, Self::Both, Self::Contract];
+
+    fn of(a: &OwnedAccount) -> Self {
+        match (&a.contract, &a.site, &a.owner_key) {
+            (Some(_), ..) => Self::Contract,
+            (None, Some(_), Some(_)) => Self::Both,
+            (None, None, Some(_)) => Self::Outbox,
+            _ => Self::Website,
+        }
+    }
+
+    fn website(self) -> bool {
+        matches!(self, Self::Website | Self::Both)
+    }
+
+    fn outbox(self) -> bool {
+        matches!(self, Self::Outbox | Self::Both)
+    }
+
+    fn value(self) -> &'static str {
+        match self {
+            Self::Website => "website",
+            Self::Outbox => "outbox",
+            Self::Both => "both",
+            Self::Contract => "contract",
+        }
+    }
+
+    fn from_value(v: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|k| k.value() == v)
+            .unwrap_or(Self::Website)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Website => "A Freenet website's feed",
+            Self::Outbox => "An owner outbox",
+            Self::Both => "A website's feed and an owner outbox",
+            Self::Contract => "A contract of mine (feed, album, website)",
+        }
+    }
+}
+
 /// What to post to prove a claim.
 #[component]
 fn ProofBox(handle: String, text: String) -> Element {
@@ -420,6 +475,7 @@ fn AccountCard(account: OwnedAccount, busy: bool, on_send: EventHandler<Request>
     let mut feed = use_signal(|| a.feed_path.clone().unwrap_or_default());
     let mut owner = use_signal(|| a.owner_key.clone().unwrap_or_default());
     let mut contract = use_signal(|| a.contract.clone().unwrap_or_default());
+    let mut kind = use_signal(|| SourceKind::of(&a));
     let mut confirm = use_signal(|| false);
     let handle = a.handle.clone();
     let (h1, h2, h3) = (handle.clone(), handle.clone(), handle.clone());
@@ -464,23 +520,39 @@ fn AccountCard(account: OwnedAccount, busy: bool, on_send: EventHandler<Request>
                 form {
                     onsubmit: move |e: FormEvent| {
                         e.prevent_default();
+                        // Only the chosen kind's fields are sent.
+                        let k = kind();
                         on_send.call(Request::LinkSources {
                             handle: h2.clone(),
-                            site: opt(site()),
-                            feed_path: opt(feed()),
-                            owner_key: opt(owner()),
-                            contract: opt(contract()),
+                            site: opt(site()).filter(|_| k.website()),
+                            feed_path: opt(feed()).filter(|_| k.website()),
+                            owner_key: opt(owner()).filter(|_| k.outbox()),
+                            contract: opt(contract()).filter(|_| k == SourceKind::Contract),
                         });
                     },
                     h3 { "Sources" }
-                    div { class: "form-grid",
-                        label { "Freenet website" span { class: "hint", "Contract instance id" } input { r#type: "text", value: "{site}", oninput: move |e| site.set(e.value()) } }
-                        label { "Feed path" span { class: "hint", "Inside the website" } input { r#type: "text", value: "{feed}", placeholder: "feed.xml", oninput: move |e| feed.set(e.value()) } }
+                    label { "What this account posts"
+                        select {
+                            onchange: move |e| kind.set(SourceKind::from_value(&e.value())),
+                            for k in SourceKind::ALL {
+                                option { value: k.value(), selected: kind() == k, {k.label()} }
+                            }
+                        }
                     }
-                    label { "Owner public key" span { class: "hint", "Posts from its outbox" } input { r#type: "text", value: "{owner}", oninput: move |e| owner.set(e.value()) } }
-                    label { "Or a contract of yours to extract"
+                    div { class: "form-grid",
+                        label { "Freenet website" span { class: "hint", "Contract instance id" }
+                            input { r#type: "text", value: "{site}", disabled: !kind().website(), oninput: move |e| site.set(e.value()) }
+                        }
+                        label { "Feed path" span { class: "hint", "RSS, Atom or JSON Feed inside the website" }
+                            input { r#type: "text", value: "{feed}", placeholder: "feed.xml", disabled: !kind().website(), oninput: move |e| feed.set(e.value()) }
+                        }
+                    }
+                    label { "Owner public key" span { class: "hint", "Its outbox: posts, follows, deletes" }
+                        input { r#type: "text", value: "{owner}", disabled: !kind().outbox(), oninput: move |e| owner.set(e.value()) }
+                    }
+                    label { "Contract of yours"
                         span { class: "hint", "A Freebird or Radica feed, a Pixie album, a website" }
-                        input { r#type: "text", value: "{contract}", oninput: move |e| contract.set(e.value()) }
+                        input { r#type: "text", value: "{contract}", disabled: kind() != SourceKind::Contract, oninput: move |e| contract.set(e.value()) }
                     }
                     div { class: "actions", Submit { busy, label: "Save sources", primary: false } }
                 }
