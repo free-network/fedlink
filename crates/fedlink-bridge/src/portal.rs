@@ -17,8 +17,8 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use fedlink_core::admin::SourceConfig;
 use fedlink_core::portal::{
     Answer, Config, Device, MetaState, Outcome, OwnedAccount, PersonaState, REQUESTS, Registration,
-    Request, STATE, Sealed, SignedConfig, meta_params, meta_pointer_params, meta_pointer_state,
-    portal_outbox_name, responses_name,
+    Request, STATE, Sealed, SignedConfig, SourceSpec, meta_params, meta_pointer_params,
+    meta_pointer_state, portal_outbox_name, responses_name,
 };
 use fedlink_core::{Entry, Log, contract_key, key_to_string, parse_key};
 use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
@@ -607,6 +607,7 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
             name,
             display_name,
             summary,
+            sources,
         } => {
             let Some(sub) = &me.subdomain else {
                 return Ok(Err("claim a subdomain first".into()));
@@ -620,18 +621,32 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
             if db.source(&key).await?.is_some() {
                 return Ok(Err(format!("{} exists already", ap::handle(domain, &key))));
             }
-            let config = SourceConfig {
+            let mut config = SourceConfig {
                 name: key.clone(),
                 display_name: display_name.clone(),
                 summary: summary.clone(),
                 enabled: true,
                 ..Default::default()
             };
+            // What it posts is tested before the account exists, and fixed.
+            if sources.is_empty() {
+                return Ok(Err("choose what the account posts".into()));
+            }
+            set_sources(&mut config, sources);
+            let found = match checked(app, &config).await? {
+                Ok(f) => f,
+                Err(reason) => return Ok(Err(reason)),
+            };
             let keys = tokio::task::spawn_blocking(generate_actor_keypair).await??;
             db.create_source(&config, &keys.private_key, &keys.public_key)
                 .await?;
+            // Portal-only columns: kept by an update.
+            db.update_source(&config).await?;
             db.set_owner(&key, Some(persona)).await?;
-            Ok(ap::handle(domain, &key))
+            if let Some((kind, _)) = &found.contract {
+                db.set_detected_kind(&key, kind).await?;
+            }
+            Ok(format!("{}: {}", ap::handle(domain, &key), found.summary()))
         }
         Request::UpdateProfile {
             handle,
@@ -669,49 +684,6 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
                 Ok(format!("deleted {handle}"))
             }
         }
-        Request::LinkSources {
-            handle,
-            site,
-            feed_path,
-            owner_key,
-            contract,
-            portal,
-        } => {
-            let s = match owned(app, persona, handle).await? {
-                Ok(s) => s,
-                Err(e) => return Ok(Err(e)),
-            };
-            if s.parent.is_some() {
-                return Ok(Err(
-                    "a claimed account publishes its contract's posts".into()
-                ));
-            }
-            let mut c = s.config.clone();
-            c.site = site.clone();
-            c.feed_path = feed_path.clone();
-            c.owner_key = owner_key.clone();
-            c.contract = contract.clone();
-            c.portal_outbox = *portal;
-            c.kind = None;
-            // The same checks as the admin's, on the account's own name.
-            let check = SourceConfig {
-                name: ap::account_host(domain, &c.name).0,
-                ..c.clone()
-            };
-            if let Some(p) = check.problem() {
-                return Ok(Err(p));
-            }
-            // The same test the portal ran: every source must read.
-            let found = match test_sources(app, &c).await? {
-                Ok(found) => found,
-                Err(reason) => return Ok(Err(reason)),
-            };
-            if let Some((kind, _)) = &found.contract {
-                db.set_detected_kind(&c.name, kind).await?;
-            }
-            db.update_source(&c).await?;
-            Ok(format!("{handle}: {}", found.summary()))
-        }
         // Claims are carried out by `claim` and `check_proofs`, devices by
         // `device_request`: never approved.
         Request::ClaimAuthor { .. } => Err("a claim needs its proof".into()),
@@ -719,6 +691,28 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
             Err("handled with the device".into())
         }
     })
+}
+
+fn set_sources(c: &mut SourceConfig, spec: &SourceSpec) {
+    c.site = spec.site.clone();
+    c.feed_path = spec.feed_path.clone();
+    c.owner_key = spec.owner_key.clone();
+    c.contract = spec.contract.clone();
+    c.portal_outbox = spec.portal;
+    c.kind = None;
+}
+
+/// The admin's checks on the account's own name, then the same read test
+/// the portal ran: every source must work.
+async fn checked(app: &App, c: &SourceConfig) -> Result<Result<Tested, String>> {
+    let check = SourceConfig {
+        name: ap::account_host(&app.domain, &c.name).0,
+        ..c.clone()
+    };
+    if let Some(p) = check.problem() {
+        return Ok(Err(p));
+    }
+    test_sources(app, c).await
 }
 
 /// What a test of an account's sources found.

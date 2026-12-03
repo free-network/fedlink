@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 use fedlink_core::brand;
-use fedlink_core::portal::{Config, Outcome, OwnedAccount, PersonaState, Request};
+use fedlink_core::portal::{Config, Outcome, OwnedAccount, PersonaState, Request, SourceSpec};
 
 use crate::net::{self, Identity, Portal};
 
@@ -218,8 +218,7 @@ pub fn App() -> Element {
                 open.iter()
                     .find(|r| match r {
                         Request::UpdateProfile { handle, .. }
-                        | Request::DeleteAccount { handle }
-                        | Request::LinkSources { handle, .. } => handle == h,
+                        | Request::DeleteAccount { handle } => handle == h,
                         _ => false,
                     })
                     .map(action)
@@ -251,7 +250,7 @@ pub fn App() -> Element {
                                 a { class: "button", href: "https://{sub}.{domain}/", target: "_blank", "Public page" }
                             }
                             p { class: "muted", style: "margin-top: 0", "Your subdomain is permanent and cannot be changed." }
-                            CreateAccount { busy, processing: creating.clone(), on_send: send }
+                            Wizard { busy, processing: creating.clone(), portal, on_send: send }
                         }
                     },
                 }
@@ -329,7 +328,6 @@ fn action(r: &Request) -> String {
         Request::CreateAccount { name, .. } => format!("creating account {name}"),
         Request::UpdateProfile { .. } => "saving the profile".into(),
         Request::DeleteAccount { .. } => "deleting the account".into(),
-        Request::LinkSources { .. } => "saving the sources".into(),
         Request::ClaimAuthor { handle } => format!("claiming {handle}"),
         Request::NameDevice { name } => format!("naming this device {name}"),
         Request::UnlinkDevice { .. } => "unlinking a device".into(),
@@ -353,7 +351,6 @@ fn describe(r: &Request) -> String {
         Request::CreateAccount { name, .. } => format!("New account {name}"),
         Request::UpdateProfile { handle, .. } => format!("Profile of {handle}"),
         Request::DeleteAccount { handle } => format!("Delete {handle}"),
-        Request::LinkSources { handle, .. } => format!("Sources of {handle}"),
         Request::ClaimAuthor { handle } => format!("Claim {handle}"),
         Request::NameDevice { name } => format!("Device name {name}"),
         Request::UnlinkDevice { app_key } => {
@@ -700,38 +697,189 @@ fn ClaimSubdomain(domain: String, busy: bool, on_send: EventHandler<Request>) ->
     }
 }
 
+/// Making an account, step by step: its name, what it posts, the details
+/// (tested before going on), and a last look. What it posts is fixed then.
 #[component]
-fn CreateAccount(
+fn Wizard(
     busy: bool,
     processing: Option<String>,
+    portal: Signal<Option<Rc<Portal>>>,
     on_send: EventHandler<Request>,
 ) -> Element {
+    let mut step = use_signal(|| 1u8);
     let mut name = use_signal(String::new);
     let mut display = use_signal(String::new);
+    let mut kind = use_signal(|| SourceKind::Portal);
+    let mut site = use_signal(String::new);
+    let mut feed = use_signal(String::new);
+    let mut owner = use_signal(String::new);
+    let mut contract = use_signal(String::new);
+    // Only the chosen kind's fields count.
+    let chosen = move || {
+        let k = kind();
+        SourceSpec {
+            site: opt(site()).filter(|_| k.website()),
+            feed_path: opt(feed()).filter(|_| k.website()),
+            owner_key: opt(owner()).filter(|_| k.outbox()),
+            contract: opt(contract()).filter(|_| k == SourceKind::Contract),
+            portal: k == SourceKind::Portal,
+        }
+    };
+    let mut tested = use_signal(|| None::<(SourceSpec, Result<Vec<String>, String>)>);
+    let mut testing = use_signal(|| false);
+    // Going on needs a passing test of exactly what is filled in now.
+    let passed = move || {
+        tested
+            .read()
+            .as_ref()
+            .is_some_and(|(s, r)| *s == chosen() && r.is_ok())
+    };
+    let name_ok = move || fedlink_core::valid_account(name().trim());
+    let steps = ["Name", "What it posts", "Details and test", "Create"];
     rsx! {
         if let Some(a) = processing.clone() { Processing { action: a } }
-        form {
-            onsubmit: move |e: FormEvent| {
-                e.prevent_default();
-                on_send.call(Request::CreateAccount {
-                    name: name().trim().to_owned(),
-                    display_name: opt(display()),
-                    summary: None,
-                });
+        fieldset { class: "plain", disabled: processing.is_some(),
+        h3 { "New account" }
+        ol { class: "steps",
+            for (i, label) in steps.iter().enumerate() {
+                li { class: if step() as usize == i + 1 { "current" } else if (step() as usize) > i + 1 { "done" } else { "" },
+                    "{label}"
+                }
+            }
+        }
+        match step() {
+            1 => rsx! {
+                div { class: "form-grid",
+                    label { "Account name"
+                        span { class: "hint", "a-z, 0-9 and _; fixed once made" }
+                        input { r#type: "text", value: "{name}", oninput: move |e| name.set(e.value()) }
+                    }
+                    label { "Display name"
+                        span { class: "hint", "Shown on its profile; can change later" }
+                        input { r#type: "text", value: "{display}", oninput: move |e| display.set(e.value()) }
+                    }
+                }
+                div { class: "actions", style: "margin-top: 1rem",
+                    button { class: "primary", disabled: !name_ok(), onclick: move |_| step.set(2), "Next" }
+                }
             },
-            fieldset { class: "plain", disabled: processing.is_some(),
-            div { class: "form-grid",
-                label { "New account"
-                    span { class: "hint", "a-z, 0-9 and _" }
-                    input { r#type: "text", value: "{name}", oninput: move |e| name.set(e.value()) }
+            2 => rsx! {
+                fieldset { class: "choices",
+                    legend { "What this account posts (fixed once the account is made)" }
+                    for k in SourceKind::ALL {
+                        label { class: "check",
+                            input {
+                                r#type: "radio",
+                                name: "wizard-kind",
+                                value: k.value(),
+                                checked: kind() == k,
+                                onchange: move |_| kind.set(k),
+                            }
+                            span {
+                                strong { {k.label()} }
+                                span { class: "hint", {k.explain()} }
+                            }
+                        }
+                    }
                 }
-                label { "Display name"
-                    span { class: "hint", "Shown on its profile" }
-                    input { r#type: "text", value: "{display}", oninput: move |e| display.set(e.value()) }
+                div { class: "actions", style: "margin-top: 1rem",
+                    button { onclick: move |_| step.set(1), "Back" }
+                    button { class: "primary", onclick: move |_| step.set(3), "Next" }
                 }
-            }
-            div { class: "actions", Submit { busy, label: "Create account", primary: true } }
-            }
+            },
+            3 => rsx! {
+                p { class: "muted", style: "margin: 0", strong { {kind().label()} } " · " {kind().explain()} }
+                if kind().website() {
+                    div { class: "form-grid",
+                        label { "Freenet website" span { class: "hint", "Contract instance id" }
+                            input { r#type: "text", value: "{site}", oninput: move |e| site.set(e.value()) }
+                        }
+                        label { "Feed path" span { class: "hint", "RSS, Atom or JSON Feed inside the website" }
+                            input { r#type: "text", value: "{feed}", placeholder: "feed.xml", oninput: move |e| feed.set(e.value()) }
+                        }
+                    }
+                }
+                if kind().outbox() {
+                    label { "Owner public key" span { class: "hint", "Its outbox: posts, follows, deletes" }
+                        input { r#type: "text", value: "{owner}", oninput: move |e| owner.set(e.value()) }
+                    }
+                }
+                if kind() == SourceKind::Contract {
+                    label { "Contract of yours"
+                        span { class: "hint", "A Freebird or Radica feed, a Pixie album, a website" }
+                        input { r#type: "text", value: "{contract}", oninput: move |e| contract.set(e.value()) }
+                    }
+                }
+                if let Some((s, result)) = tested() {
+                    if s == chosen() {
+                        match result {
+                            Ok(lines) => rsx! {
+                                div { class: "test ok", role: "status",
+                                    strong { "Test passed" }
+                                    ul { for l in lines { li { "{l}" } } }
+                                }
+                            },
+                            Err(e) => rsx! {
+                                div { class: "test err", role: "alert", strong { "Test failed: " } "{e}" }
+                            },
+                        }
+                    }
+                }
+                div { class: "actions", style: "margin-top: 1rem",
+                    button { onclick: move |_| step.set(2), "Back" }
+                    button {
+                        disabled: testing(),
+                        onclick: move |_| async move {
+                            let Some(p) = portal() else { return };
+                            testing.set(true);
+                            let s = chosen();
+                            let result = p.test_sources(&s).await;
+                            tested.set(Some((s, result)));
+                            testing.set(false);
+                        },
+                        if testing() { Spinner {} }
+                        "Test"
+                    }
+                    button { class: "primary", disabled: !passed(), onclick: move |_| step.set(4), "Next" }
+                    if !passed() {
+                        span { class: "muted", "Going on needs a passing test." }
+                    }
+                }
+            },
+            _ => rsx! {
+                dl { class: "meta",
+                    dt { "Account" } dd { strong { {name().trim().to_owned()} } }
+                    if let Some(d) = opt(display()) { dt { "Display name" } dd { "{d}" } }
+                    dt { "Posts" } dd { {kind().label()} }
+                    if let Some(v) = chosen().site { dt { "Website" } dd { code { "{v}" } } }
+                    if let Some(v) = chosen().feed_path { dt { "Feed" } dd { code { "{v}" } } }
+                    if let Some(v) = chosen().owner_key { dt { "Owner key" } dd { code { "{v}" } } }
+                    if let Some(v) = chosen().contract { dt { "Contract" } dd { code { "{v}" } } }
+                }
+                p { class: "muted", "What the account posts cannot be changed later: only its name on profiles and its profile text. To post from something else, delete it and make a new one." }
+                div { class: "actions", style: "margin-top: 1rem",
+                    button { onclick: move |_| step.set(3), "Back" }
+                    button {
+                        class: "primary",
+                        disabled: busy || !passed(),
+                        onclick: move |_| {
+                            on_send.call(Request::CreateAccount {
+                                name: name().trim().to_owned(),
+                                display_name: opt(display()),
+                                summary: None,
+                                sources: chosen(),
+                            });
+                            step.set(1);
+                            name.set(String::new());
+                            display.set(String::new());
+                            tested.set(None);
+                        },
+                        if busy { Spinner {} }
+                        "Create account"
+                    }
+                }
+            },
+        }
         }
     }
 }
@@ -771,35 +919,9 @@ fn AccountCard(
     let mut display = use_signal(|| a.display_name.clone().unwrap_or_default());
     let mut summary = use_signal(|| a.summary.clone().unwrap_or_default());
     let mut enabled = use_signal(|| a.enabled);
-    let mut site = use_signal(|| a.site.clone().unwrap_or_default());
-    let mut feed = use_signal(|| a.feed_path.clone().unwrap_or_default());
-    let mut owner = use_signal(|| a.owner_key.clone().unwrap_or_default());
-    let mut contract = use_signal(|| a.contract.clone().unwrap_or_default());
-    let mut kind = use_signal(|| SourceKind::of(&a));
-    // The sources as they would be sent: only the chosen kind's fields.
-    let chosen = move || {
-        let k = kind();
-        net::Sources {
-            site: opt(site()).filter(|_| k.website()),
-            feed_path: opt(feed()).filter(|_| k.website()),
-            owner_key: opt(owner()).filter(|_| k.outbox()),
-            contract: opt(contract()).filter(|_| k == SourceKind::Contract),
-            portal: k == SourceKind::Portal,
-        }
-    };
-    // The last test: of which sources, and what it found (or why it failed).
-    let mut tested = use_signal(|| None::<(net::Sources, Result<Vec<String>, String>)>);
-    let mut testing = use_signal(|| false);
-    // Saving needs a passing test of exactly what is filled in now.
-    let passed = move || {
-        tested
-            .read()
-            .as_ref()
-            .is_some_and(|(s, r)| *s == chosen() && r.is_ok())
-    };
     let mut confirm = use_signal(|| false);
     let handle = a.handle.clone();
-    let (h1, h2, h3) = (handle.clone(), handle.clone(), handle.clone());
+    let (h1, h3) = (handle.clone(), handle.clone());
     rsx! {
         section { class: "card",
             if let Some(a) = processing.clone() { Processing { action: a } }
@@ -843,96 +965,15 @@ fn AccountCard(
                 div { class: "actions", Submit { busy, label: "Save profile", primary: false } }
             }
             if !a.claimed {
-                form {
-                    onsubmit: move |e: FormEvent| {
-                        e.prevent_default();
-                        if !passed() {
-                            return;
-                        }
-                        let s = chosen();
-                        on_send.call(Request::LinkSources {
-                            handle: h2.clone(),
-                            site: s.site,
-                            feed_path: s.feed_path,
-                            owner_key: s.owner_key,
-                            contract: s.contract,
-                            portal: s.portal,
-                        });
-                    },
-                    h3 { "Sources" }
-                    fieldset { class: "choices",
-                        legend { "What this account posts" }
-                        for k in SourceKind::ALL {
-                            label { class: "check",
-                                input {
-                                    r#type: "radio",
-                                    name: "source-{handle}",
-                                    value: k.value(),
-                                    checked: kind() == k,
-                                    onchange: move |_| kind.set(k),
-                                }
-                                span {
-                                    strong { {k.label()} }
-                                    span { class: "hint", {k.explain()} }
-                                }
-                            }
-                        }
-                    }
-                    div { class: "form-grid",
-                        label { "Freenet website" span { class: "hint", "Contract instance id" }
-                            input { r#type: "text", value: "{site}", disabled: !kind().website(), oninput: move |e| site.set(e.value()) }
-                        }
-                        label { "Feed path" span { class: "hint", "RSS, Atom or JSON Feed inside the website" }
-                            input { r#type: "text", value: "{feed}", placeholder: "feed.xml", disabled: !kind().website(), oninput: move |e| feed.set(e.value()) }
-                        }
-                    }
-                    label { "Owner public key" span { class: "hint", "Its outbox: posts, follows, deletes" }
-                        input { r#type: "text", value: "{owner}", disabled: !kind().outbox(), oninput: move |e| owner.set(e.value()) }
-                    }
-                    label { "Contract of yours"
-                        span { class: "hint", "A Freebird or Radica feed, a Pixie album, a website" }
-                        input { r#type: "text", value: "{contract}", disabled: kind() != SourceKind::Contract, oninput: move |e| contract.set(e.value()) }
-                    }
-                    if let Some((s, result)) = tested() {
-                        if s == chosen() {
-                            match result {
-                                Ok(lines) => rsx! {
-                                    div { class: "test ok", role: "status",
-                                        strong { "Test passed" }
-                                        ul { for l in lines { li { "{l}" } } }
-                                    }
-                                },
-                                Err(e) => rsx! {
-                                    div { class: "test err", role: "alert", strong { "Test failed: " } "{e}" }
-                                },
-                            }
-                        }
-                    }
-                    div { class: "actions",
-                        button {
-                            r#type: "button",
-                            disabled: testing() || busy,
-                            onclick: move |_| async move {
-                                let Some(p) = portal() else { return };
-                                testing.set(true);
-                                let s = chosen();
-                                let result = p.test_sources(&s).await;
-                                tested.set(Some((s, result)));
-                                testing.set(false);
-                            },
-                            if testing() { Spinner {} }
-                            "Test sources"
-                        }
-                        button { class: "primary", r#type: "submit", disabled: busy || !passed(),
-                            title: if passed() { "" } else { "Test the sources first" },
-                            if busy { Spinner {} }
-                            "Save sources"
-                        }
-                        if !passed() {
-                            span { class: "muted", "Saving needs a passing test of these sources." }
-                        }
-                    }
+                h3 { "Posts from" }
+                dl { class: "meta",
+                    dt { "Kind" } dd { {SourceKind::of(&a).label()} }
+                    if let Some(v) = &a.site { dt { "Website" } dd { code { "{v}" } } }
+                    if let Some(v) = &a.feed_path { dt { "Feed" } dd { code { "{v}" } } }
+                    if let Some(v) = &a.owner_key { dt { "Owner key" } dd { code { "{v}" } } }
+                    if let Some(v) = &a.contract { dt { "Contract" } dd { code { "{v}" } } }
                 }
+                p { class: "muted", "Fixed: to post from something else, delete this account and make a new one." }
             }
             div { class: "actions", style: "margin-top: 1.25rem",
                 if confirm() {

@@ -71,6 +71,13 @@ fieldset.plain:disabled { opacity: .6; }
 .test.ok { background: #ecfdf3; border: 1px solid #abefc6; color: #05603a; }
 .test.err { background: #fef3f2; border: 1px solid #fecdca; color: var(--danger); }
 
+/* The account wizard's steps (portal) */
+.steps { display: flex; gap: .4rem; flex-wrap: wrap; list-style: none; padding: 0; margin: .2rem 0 1rem; counter-reset: step; font-size: .85rem; }
+.steps li { counter-increment: step; padding: .3rem .7rem; border-radius: 999px; background: #f2f4f7; color: var(--muted); }
+.steps li::before { content: counter(step) ". "; }
+.steps li.current { background: var(--primary); color: #fff; font-weight: 600; }
+.steps li.done { background: #eff4ff; color: var(--info); }
+
 /* A claim's proof text (portal) */
 .proof { flex-basis: 100%; background: #f8f9fc; border: 1px dashed var(--border-strong); border-radius: 6px; padding: .8rem 1rem; }
 .proof-text { display: inline-block; font-size: 1rem; padding: .35rem .6rem; user-select: all; }

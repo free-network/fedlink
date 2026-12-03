@@ -86,14 +86,19 @@ the bridge publishes a Freenet page where people get accounts themselves:
 1. They sign in with their [Viso](https://github.com/scobru/viso) persona. A
    verified badge (GitHub, Google or a Freenet ghostkey) is required.
 2. They claim a user subdomain, e.g. `ada.bridge.example.org` (permanent: one
-   per persona, never changed; a second request is refused at once), and create
-   accounts on it (`@blog@ada.bridge.example.org`). Each account links a
-   website feed, an owner outbox, or one of their single-author contracts.
-   Linking a source has a mandatory test: the portal reads it in the browser
-   with the bridge's own code (`fedlink-extract`: the feed parser and
-   clover-extract), shows what it found, and only then lets it be saved. The
-   bridge reads it again before linking (it does the same for sources the
-   admin adds).
+   per persona, never changed; a second request is refused at once), and make
+   accounts on it (`@blog@ada.bridge.example.org`) with a wizard: name, what
+   it posts, the details, a last look. An account posts from a website feed,
+   an owner outbox, one of the persona's single-author contracts, or what is
+   written in the portal itself. Account and sources are one request, and
+   what an account posts is fixed: only its display name and profile change;
+   anything else means deleting it and making a new one.
+   Every source has a mandatory test: the portal reads it in the browser with
+   the bridge's own code (`fedlink-extract`: the feed parser and
+   clover-extract) before the wizard goes on, and the bridge reads it again
+   before making the account (it does the same for sources the admin adds).
+   Each sign-in is a named device; devices can be unlinked, after which their
+   requests and posts are ignored.
 3. They can claim an author account the bridge made on an extractor
    subdomain. If the author's key is the persona's own (Radica, asocial), the
    claim goes through at once. Otherwise the portal shows a proof text to post

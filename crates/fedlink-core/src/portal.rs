@@ -169,6 +169,27 @@ impl Registration {
     }
 }
 
+/// What an account posts: a website's feed and/or an owner outbox, a
+/// single-author contract to extract (a feed, a profile, a website; the
+/// multi-user ones are the admin's), or posts written in the portal. Set
+/// when the account is made, fixed from then on.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct SourceSpec {
+    pub site: Option<String>,
+    pub feed_path: Option<String>,
+    pub owner_key: Option<String>,
+    pub contract: Option<String>,
+    /// Posts written in the portal by the persona's devices.
+    #[serde(default)]
+    pub portal: bool,
+}
+
+impl SourceSpec {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Plain text as HTML text: `&`, `<`, `>` escaped.
 pub fn escape_text(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -185,11 +206,14 @@ pub enum Request {
     ClaimSubdomain {
         name: String,
     },
-    /// A new account on the persona's subdomain.
+    /// A new account on the persona's subdomain, with what it posts: tested
+    /// by the bridge before the account is made, and fixed from then on
+    /// (deleting the account is the only way to change it).
     CreateAccount {
         name: String,
         display_name: Option<String>,
         summary: Option<String>,
+        sources: SourceSpec,
     },
     /// An account the persona owns or claimed, by handle.
     UpdateProfile {
@@ -200,20 +224,6 @@ pub enum Request {
     },
     DeleteAccount {
         handle: String,
-    },
-    /// What an owned account publishes: a website feed and/or an owner
-    /// outbox, or a single-author contract to extract (a feed, a profile, a
-    /// website; multi-user ones are the admin's).
-    LinkSources {
-        handle: String,
-        site: Option<String>,
-        feed_path: Option<String>,
-        owner_key: Option<String>,
-        #[serde(default)]
-        contract: Option<String>,
-        /// Posts written in the portal by the persona's devices.
-        #[serde(default)]
-        portal: bool,
     },
     /// Names the sending device (shown in the device list).
     NameDevice {

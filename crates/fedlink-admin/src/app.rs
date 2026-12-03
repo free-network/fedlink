@@ -470,6 +470,8 @@ fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>)
             owner_key: opt(owner_key()).filter(|_| feed),
             contract: opt(contract()).filter(|_| ext),
             kind: opt(kind()).filter(|_| ext),
+            // Portal accounts only: not the admin's.
+            portal_outbox: false,
             enabled: enabled(),
         };
         // Same checks as the bridge, before the round trip.

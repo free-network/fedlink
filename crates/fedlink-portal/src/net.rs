@@ -484,21 +484,13 @@ impl Portal {
     }
 }
 
-/// The sources an account would post from, as the bridge will read them.
-#[derive(Clone, Default, PartialEq)]
-pub struct Sources {
-    pub site: Option<String>,
-    pub feed_path: Option<String>,
-    pub owner_key: Option<String>,
-    pub contract: Option<String>,
-    /// Posts written in the portal: nothing to read from the network.
-    pub portal: bool,
-}
-
 impl Portal {
     /// Reads every source from the network with the bridge's own code
     /// (`fedlink_extract`): what each holds, or why it does not work.
-    pub async fn test_sources(&self, s: &Sources) -> Result<Vec<String>, String> {
+    pub async fn test_sources(
+        &self,
+        s: &fedlink_core::portal::SourceSpec,
+    ) -> Result<Vec<String>, String> {
         use freenet_stdlib::prelude::ContractInstanceId;
         use std::str::FromStr;
         let instance = |id: &str| {

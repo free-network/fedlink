@@ -158,9 +158,13 @@ async fn portal_status(app: &App) -> anyhow::Result<PortalStatus> {
     }
     let mut pending = Vec::new();
     for r in app.db.pending_requests().await? {
+        // A request of an older protocol version: nothing to decide on.
+        let Ok(request) = serde_json::from_str(&r.request) else {
+            continue;
+        };
         pending.push(PendingRequest {
             subdomain: subdomains.get(&r.persona).cloned().flatten(),
-            request: serde_json::from_str(&r.request)?,
+            request,
             app_key: r.app_key,
             id: r.id,
             persona: r.persona,
