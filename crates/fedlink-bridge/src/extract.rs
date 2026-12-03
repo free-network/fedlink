@@ -189,7 +189,10 @@ async fn ensure(
 ) -> Result<()> {
     let key = author.map(str::to_owned);
     if let Some(a) = accounts.get_mut(&key) {
-        if a.config.display_name != display_name || a.config.summary != summary {
+        // A claimed account's profile is its owner's.
+        if a.persona.is_none()
+            && (a.config.display_name != display_name || a.config.summary != summary)
+        {
             data.db
                 .set_profile(&a.config.name, display_name.as_deref(), summary.as_deref())
                 .await?;

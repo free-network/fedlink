@@ -30,6 +30,36 @@ pub const STATE: &str = "state";
 const CONFIG_DOMAIN: &[u8] = b"fedlink-meta/config-v1";
 const REGISTER_DOMAIN: &[u8] = b"fedlink-meta/register-v1";
 
+/// The bridge's pointer to its current meta contract code.
+pub fn meta_pointer_id(bridge: &VerifyingKey) -> freenet_stdlib::prelude::ContractInstanceId {
+    freenet_migrate::pointer::pointer_contract_id(bridge, META_APP_ID)
+        .expect("META_APP_ID is a valid app id")
+}
+
+/// The pointer contract's parameters for a bridge.
+pub fn meta_pointer_params(bridge: &VerifyingKey) -> Vec<u8> {
+    freenet_migrate::pointer::pointer_params(bridge, META_APP_ID)
+        .expect("META_APP_ID is a valid app id")
+}
+
+/// A pointer record naming `code_hash` as the current meta contract code,
+/// signed by the bridge (freenet-migrate's wire format).
+pub fn meta_pointer_state(bridge: &SigningKey, version: u32, code_hash: [u8; 32]) -> Vec<u8> {
+    use ed25519_dalek::Signer;
+    use freenet_migrate::pointer::{PointerRecord, pointer_signing_message};
+    let params = meta_pointer_params(&bridge.verifying_key());
+    let signature = bridge
+        .sign(&pointer_signing_message(&params, version, &code_hash))
+        .to_bytes();
+    PointerRecord {
+        version,
+        code_hash,
+        signature,
+    }
+    .encode()
+    .to_vec()
+}
+
 /// Shard of the bridge's answers to one app key.
 pub fn responses_name(app_key: &VerifyingKey) -> String {
     format!("fedlink/responses/{}", crate::key_to_string(app_key))
@@ -293,6 +323,19 @@ mod tests {
         let r = Registration::new(b"{}".to_vec(), &app, &p);
         r.verify(&app.verifying_key(), &p).unwrap();
         assert!(r.verify(&app.verifying_key(), &other).is_err());
+    }
+
+    #[test]
+    fn pointer_records_verify() {
+        let bridge = SigningKey::from_bytes(&[2; 32]);
+        let state = meta_pointer_state(&bridge, 3, [9; 32]);
+        let r = freenet_migrate::pointer::PointerRecord::decode(&state).unwrap();
+        r.verify(
+            &meta_pointer_params(&bridge.verifying_key()),
+            &bridge.verifying_key(),
+        )
+        .unwrap();
+        assert_eq!((r.version, r.code_hash), (3, [9; 32]));
     }
 
     #[test]

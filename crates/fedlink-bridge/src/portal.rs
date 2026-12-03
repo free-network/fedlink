@@ -1,0 +1,625 @@
+//! The portal (see `fedlink_core::portal`): the bridge publishes the portal
+//! page, its meta contract and the pointer to it; reads the registrations of
+//! badge holders; carries out their requests; and answers in their response
+//! shards.
+//!
+//! Requests that give someone a new name (a subdomain, an account, a claimed
+//! author account) wait for the admin unless the admin turned approvals off.
+
+use std::io::Write as _;
+use std::path::Path;
+
+use activitypub_federation::http_signatures::generate_actor_keypair;
+use anyhow::{Context, Result};
+use chrono::Utc;
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use fedlink_core::admin::SourceConfig;
+use fedlink_core::portal::{
+    Config, MetaState, Outcome, OwnedAccount, PersonaState, REQUESTS, Registration, Request, STATE,
+    Sealed, SignedConfig, meta_params, meta_pointer_params, meta_pointer_state, responses_name,
+};
+use fedlink_core::{Entry, Log, contract_key, key_to_string, parse_key};
+use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
+use serde::Serialize;
+use tracing::{info, warn};
+use viso_auth::{POH_ISSUERS, Proof};
+
+use crate::{App, ap, db};
+
+/// The meta contract code; rebuilt on purpose only (scripts/build-meta-wasm.sh).
+const META_WASM: &[u8] = include_bytes!("../../fedlink-meta-contract/fedlink_meta_contract.wasm");
+/// freenet-migrate's frozen pointer contract.
+const POINTER_WASM: &[u8] = include_bytes!("../pointer-v1.wasm");
+/// freenet-shared's web container contract, fixed so the portal keeps its address.
+const WEB_WASM: &[u8] = include_bytes!("../web-container-contract.wasm");
+/// Suffix of the portal's web container parameters (after the bridge key).
+const WEB_SALT: &[u8] = b"fedlink-portal";
+
+/// Where the portal lives, all derived from the bridge key.
+pub struct Addresses {
+    pub app_path: String,
+    pub meta_params: Vec<u8>,
+    pub meta: ContractInstanceId,
+}
+
+fn web_params(bridge: &VerifyingKey) -> Vec<u8> {
+    let mut p = bridge.to_bytes().to_vec();
+    p.extend_from_slice(WEB_SALT);
+    p
+}
+
+fn instance(code: &[u8], params: &[u8]) -> ContractInstanceId {
+    ContractInstanceId::from_params_and_code(
+        Parameters::from(params.to_vec()),
+        ContractCode::from(code.to_vec()),
+    )
+}
+
+pub fn addresses(bridge: &VerifyingKey) -> Addresses {
+    let web = instance(WEB_WASM, &web_params(bridge));
+    let app_path = format!("/v1/contract/web/{web}/");
+    let meta_params = meta_params(bridge, &app_path);
+    let meta = instance(META_WASM, &meta_params);
+    Addresses {
+        app_path,
+        meta_params,
+        meta,
+    }
+}
+
+/// The contracts to watch: the meta contract and every app key's requests.
+pub async fn watched(app: &App) -> Result<Vec<ContractInstanceId>> {
+    let mut ids = vec![addresses(&app.inbox_key.verifying_key()).meta];
+    for (app_key, ..) in app.db.app_keys().await? {
+        ids.push(*contract_key(&parse_key(&app_key)?, REQUESTS).id());
+    }
+    Ok(ids)
+}
+
+pub async fn auto_approve(db: &db::Db) -> Result<bool> {
+    Ok(db.setting("auto_approve").await?.as_deref() == Some("1"))
+}
+
+/// Publishes what changed, reads new registrations and requests.
+pub async fn sync(app: &App, dir: &Path) -> Result<()> {
+    publish(app, dir).await?;
+    registrations(app).await?;
+    requests(app).await
+}
+
+async fn counter(db: &db::Db, k: &str) -> Result<i64> {
+    Ok(db
+        .setting(k)
+        .await?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0))
+}
+
+/// The web container, the meta contract and the pointer, each only when changed.
+async fn publish(app: &App, dir: &Path) -> Result<()> {
+    let key = &app.inbox_key;
+    let a = addresses(&key.verifying_key());
+    let db = &app.db;
+
+    // The page, with this bridge's settings baked in.
+    let config = serde_json::json!({
+        "bridge": key_to_string(&key.verifying_key()),
+        "domain": app.domain,
+    });
+    let archive = archive(dir, &serde_json::to_vec(&config)?)?;
+    let hash = blake3::hash(&archive).to_hex().to_string();
+    if db.setting("portal_hash").await?.as_deref() != Some(hash.as_str()) {
+        let version = counter(db, "portal_version").await? + 1;
+        let state = web_state(key, version as u32, &archive)?;
+        app.node
+            .put(WEB_WASM, web_params(&key.verifying_key()), state)
+            .await?;
+        db.set_setting("portal_version", &version.to_string())
+            .await?;
+        db.set_setting("portal_hash", &hash).await?;
+        info!(url = %format!("http://127.0.0.1:7509{}", a.app_path), version, "portal published");
+    }
+
+    // The meta contract: config, plus every registration known (a new code
+    // version starts empty).
+    let config = Config {
+        version: counter(db, "config_version").await? as u64,
+        domain: app.domain.clone(),
+        approvals: !auto_approve(db).await?,
+    };
+    let meta_hash = blake3::hash(META_WASM).to_hex().to_string();
+    let published = format!("{meta_hash}:{}", config.version);
+    if db.setting("meta_published").await?.as_deref() != Some(published.as_str()) {
+        let mut registrations = Vec::new();
+        for (_, _, r) in db.app_keys().await? {
+            registrations.push(serde_json::from_str::<Registration>(&r)?);
+        }
+        let state = MetaState {
+            config: SignedConfig::sign(config, key, &a.meta_params),
+            registrations,
+        };
+        app.node
+            .put(
+                META_WASM,
+                a.meta_params.clone(),
+                serde_json::to_vec(&state)?,
+            )
+            .await?;
+        db.set_setting("meta_published", &published).await?;
+        info!(meta = %a.meta, "meta contract published");
+    }
+
+    // The pointer to the meta contract code.
+    if db.setting("pointer_hash").await?.as_deref() != Some(meta_hash.as_str()) {
+        let version = counter(db, "pointer_version").await? + 1;
+        let state = meta_pointer_state(key, version as u32, *blake3::hash(META_WASM).as_bytes());
+        app.node
+            .put(
+                POINTER_WASM,
+                meta_pointer_params(&key.verifying_key()),
+                state,
+            )
+            .await?;
+        db.set_setting("pointer_version", &version.to_string())
+            .await?;
+        db.set_setting("pointer_hash", &meta_hash).await?;
+        info!(version, "meta pointer published");
+    }
+    Ok(())
+}
+
+/// The portal's files plus `config.json`, as the tar.xz a web container
+/// holds. Reproducible: sorted, no times or owners, so unchanged files do
+/// not publish a new version.
+fn archive(dir: &Path, config: &[u8]) -> Result<Vec<u8>> {
+    let mut files = Vec::new();
+    collect(dir, dir, &mut files)?;
+    files.push(("config.json".into(), config.to_vec()));
+    files.sort();
+    let mut tar = tar::Builder::new(Vec::new());
+    for (path, bytes) in files {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(bytes.len() as u64);
+        h.set_mode(0o644);
+        h.set_mtime(0);
+        h.set_cksum();
+        tar.append_data(&mut h, &path, bytes.as_slice())?;
+    }
+    let tar = tar.into_inner()?;
+    let mut xz = xz2::write::XzEncoder::new(Vec::new(), 6);
+    xz.write_all(&tar)?;
+    Ok(xz.finish()?)
+}
+
+fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect(root, &path, out)?;
+        } else {
+            let rel = path.strip_prefix(root)?;
+            // Forward slashes inside the archive on every OS.
+            let name = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((name, std::fs::read(&path)?));
+        }
+    }
+    Ok(())
+}
+
+/// freenet-shared's web container state: `[u64 len][CBOR metadata][u64 len][archive]`,
+/// the metadata signing `version_be ‖ archive`.
+fn web_state(key: &SigningKey, version: u32, archive: &[u8]) -> Result<Vec<u8>> {
+    use ed25519_dalek::Signer;
+    #[derive(Serialize)]
+    struct Metadata {
+        version: u32,
+        signature: ed25519_dalek::Signature,
+    }
+    let mut msg = version.to_be_bytes().to_vec();
+    msg.extend_from_slice(archive);
+    let mut meta = Vec::new();
+    ciborium::into_writer(
+        &Metadata {
+            version,
+            signature: key.sign(&msg),
+        },
+        &mut meta,
+    )?;
+    let mut state = (meta.len() as u64).to_be_bytes().to_vec();
+    state.extend_from_slice(&meta);
+    state.extend_from_slice(&(archive.len() as u64).to_be_bytes());
+    state.extend_from_slice(archive);
+    Ok(state)
+}
+
+/// Records the app keys registered in the meta contract, each checked again here.
+async fn registrations(app: &App) -> Result<()> {
+    let a = addresses(&app.inbox_key.verifying_key());
+    let Some(state) = app.node.get(a.meta).await? else {
+        return Ok(());
+    };
+    let meta: MetaState = serde_json::from_slice(&state)?;
+    for r in meta.registrations {
+        let editor =
+            match fedlink_meta_contract::check_registration(&r, &a.meta_params, POH_ISSUERS) {
+                Ok(e) => e,
+                Err(e) => {
+                    warn!("skipping a registration: {e}");
+                    continue;
+                }
+            };
+        let proof = match editor.proof {
+            Proof::Poh { provider, key_id } => format!("poh:{provider}:{key_id}"),
+            Proof::Ghostkey { fingerprint, .. } => format!("ghostkey:{fingerprint}"),
+        };
+        let app_key = key_to_string(&editor.app_key);
+        let persona = key_to_string(&editor.persona);
+        let now = Utc::now().timestamp();
+        if app
+            .db
+            .add_app_key(&app_key, &persona, &proof, &serde_json::to_string(&r)?, now)
+            .await?
+        {
+            info!(persona, app_key, proof, "registered");
+            app.sources_changed.notify_one();
+            app.inbox_changed.notify_one();
+        }
+    }
+    Ok(())
+}
+
+/// Reads every app key's request shard and handles what is new.
+async fn requests(app: &App) -> Result<()> {
+    let auto = auto_approve(&app.db).await?;
+    for (app_key, persona, _) in app.db.app_keys().await? {
+        let vk = parse_key(&app_key)?;
+        let log = match app.node.read_log::<Sealed>(&vk, REQUESTS).await {
+            Ok((_, log)) => log,
+            Err(e) => {
+                warn!(app_key, "reading requests: {e}");
+                continue;
+            }
+        };
+        for entry in log.entries {
+            if app.db.has_request(&app_key, &entry.id).await? {
+                continue;
+            }
+            let (request, outcome) = match entry.item.open::<Request>(&app.inbox_key, &vk) {
+                Err(e) => (
+                    "null".into(),
+                    Outcome::Failed {
+                        error: format!("unreadable request: {e}"),
+                    },
+                ),
+                Ok(req) => {
+                    let outcome = if needs_approval(&req) && !auto {
+                        Outcome::Pending
+                    } else {
+                        execute(app, &persona, &req).await?
+                    };
+                    (serde_json::to_string(&req)?, outcome)
+                }
+            };
+            info!(app_key, id = entry.id, ?outcome, "request");
+            app.db
+                .add_request(&db::PortalRequest {
+                    app_key: app_key.clone(),
+                    id: entry.id,
+                    persona: persona.clone(),
+                    request,
+                    outcome: serde_json::to_string(&outcome)?,
+                    at: entry.at as i64,
+                })
+                .await?;
+            app.inbox_changed.notify_one();
+        }
+    }
+    Ok(())
+}
+
+/// Requests that give the persona a new name.
+pub fn needs_approval(r: &Request) -> bool {
+    matches!(
+        r,
+        Request::ClaimSubdomain { .. }
+            | Request::CreateAccount { .. }
+            | Request::ClaimAuthor { .. }
+    )
+}
+
+/// The admin's decision on a pending request.
+pub async fn decide(
+    app: &App,
+    app_key: &str,
+    id: &str,
+    approve: bool,
+    reason: Option<String>,
+) -> Result<bool> {
+    let Some(r) = app.db.request(app_key, id).await? else {
+        return Ok(false);
+    };
+    let outcome = if approve {
+        let req: Request = serde_json::from_str(&r.request)?;
+        execute(app, &r.persona, &req).await?
+    } else {
+        Outcome::Rejected {
+            reason: reason.unwrap_or_else(|| "declined by the admin".into()),
+        }
+    };
+    app.db
+        .set_outcome(app_key, id, &serde_json::to_string(&outcome)?)
+        .await?;
+    app.db.touch_persona(&r.persona).await?;
+    app.inbox_changed.notify_one();
+    Ok(true)
+}
+
+/// Carries out a request for `persona`. A request the persona may not make
+/// is rejected; only storage and node failures are errors (and retried).
+pub async fn execute(app: &App, persona: &str, req: &Request) -> Result<Outcome> {
+    let result = run(app, persona, req).await?;
+    app.db.touch_persona(persona).await?;
+    app.sources_changed.notify_one();
+    app.sync_now.notify_one();
+    Ok(match result {
+        Ok(detail) => Outcome::Done { detail },
+        Err(reason) => Outcome::Rejected { reason },
+    })
+}
+
+type Answer = Result<String, String>;
+
+async fn run(app: &App, persona: &str, req: &Request) -> Result<Answer> {
+    let db = &app.db;
+    let domain = &app.domain;
+    let me = db.persona(persona).await?.context("unknown persona")?;
+    Ok(match req {
+        Request::ClaimSubdomain { name } => {
+            if let Some(s) = &me.subdomain {
+                return Ok(Err(format!("you have {s}.{domain} already")));
+            }
+            if !fedlink_core::valid_account(name) {
+                return Ok(Err(
+                    "a subdomain is 1-30 characters of a-z, 0-9 and _".into()
+                ));
+            }
+            if db.persona_of_subdomain(name).await?.is_some() || db.source(name).await?.is_some() {
+                return Ok(Err(format!("{name}.{domain} is taken")));
+            }
+            db.set_subdomain(persona, name).await?;
+            Ok(format!("{name}.{domain}"))
+        }
+        Request::CreateAccount {
+            name,
+            display_name,
+            summary,
+        } => {
+            let Some(sub) = &me.subdomain else {
+                return Ok(Err("claim a subdomain first".into()));
+            };
+            if !fedlink_core::valid_account(name) {
+                return Ok(Err(
+                    "an account name is 1-30 characters of a-z, 0-9 and _".into()
+                ));
+            }
+            let key = format!("{name}.{sub}");
+            if db.source(&key).await?.is_some() {
+                return Ok(Err(format!("{} exists already", ap::handle(domain, &key))));
+            }
+            let config = SourceConfig {
+                name: key.clone(),
+                display_name: display_name.clone(),
+                summary: summary.clone(),
+                enabled: true,
+                ..Default::default()
+            };
+            let keys = tokio::task::spawn_blocking(generate_actor_keypair).await??;
+            db.create_source(&config, &keys.private_key, &keys.public_key)
+                .await?;
+            db.set_owner(&key, Some(persona)).await?;
+            Ok(ap::handle(domain, &key))
+        }
+        Request::UpdateProfile {
+            handle,
+            display_name,
+            summary,
+            enabled,
+        } => {
+            let s = match owned(app, persona, handle).await? {
+                Ok(s) => s,
+                Err(e) => return Ok(Err(e)),
+            };
+            if s.parent.is_some() {
+                // Claimed: the profile is the persona's, the posts the contract's.
+                db.set_profile(&s.config.name, display_name.as_deref(), summary.as_deref())
+                    .await?;
+            } else {
+                let mut c = s.config.clone();
+                c.display_name = display_name.clone();
+                c.summary = summary.clone();
+                c.enabled = *enabled;
+                db.update_source(&c).await?;
+            }
+            Ok(handle.clone())
+        }
+        Request::DeleteAccount { handle } => {
+            let s = match owned(app, persona, handle).await? {
+                Ok(s) => s,
+                Err(e) => return Ok(Err(e)),
+            };
+            if s.parent.is_some() {
+                db.set_owner(&s.config.name, None).await?;
+                Ok(format!("released {handle}"))
+            } else {
+                db.delete_source(&s.config.name).await?;
+                Ok(format!("deleted {handle}"))
+            }
+        }
+        Request::LinkSources {
+            handle,
+            site,
+            feed_path,
+            owner_key,
+        } => {
+            let s = match owned(app, persona, handle).await? {
+                Ok(s) => s,
+                Err(e) => return Ok(Err(e)),
+            };
+            if s.parent.is_some() {
+                return Ok(Err(
+                    "a claimed account publishes its contract's posts".into()
+                ));
+            }
+            let mut c = s.config.clone();
+            c.site = site.clone();
+            c.feed_path = feed_path.clone();
+            c.owner_key = owner_key.clone();
+            // The same checks as the admin's, on the account's own name.
+            let check = SourceConfig {
+                name: ap::account_host(domain, &c.name).0,
+                ..c.clone()
+            };
+            if let Some(p) = check.problem() {
+                return Ok(Err(p));
+            }
+            db.update_source(&c).await?;
+            Ok(handle.clone())
+        }
+        Request::ClaimAuthor { handle } => {
+            let Some(key) = account(domain, handle) else {
+                return Ok(Err(format!("{handle} is not an account of this bridge")));
+            };
+            match db.source(&key).await? {
+                Some(s) if s.parent.is_some() && s.author.is_some() && s.persona.is_none() => {
+                    db.set_owner(&key, Some(persona)).await?;
+                    Ok(format!("claimed {handle}"))
+                }
+                Some(s) if s.persona.is_some() => Err(format!("{handle} is claimed already")),
+                _ => Err(format!(
+                    "{handle} is not an author account of an extracted contract"
+                )),
+            }
+        }
+    })
+}
+
+/// The account name of `@user@host`, if it is ours.
+fn account(domain: &str, handle: &str) -> Option<String> {
+    let (user, host) = handle.trim_start_matches('@').split_once('@')?;
+    ap::account_name(domain, user, host)
+}
+
+async fn owned(app: &App, persona: &str, handle: &str) -> Result<Result<db::Source, String>> {
+    let Some(key) = account(&app.domain, handle) else {
+        return Ok(Err(format!("{handle} is not an account of this bridge")));
+    };
+    Ok(match app.db.source(&key).await? {
+        Some(s) if s.persona.as_deref() == Some(persona) => Ok(s),
+        _ => Err(format!("{handle} is not yours")),
+    })
+}
+
+/// Writes every out-of-date response shard.
+pub async fn publish_responses(app: &App) -> Result<()> {
+    for (app_key, persona, last_version, change) in app.db.dirty_responses().await? {
+        let vk = parse_key(&app_key)?;
+        let key = &app.inbox_key;
+        let mut log = Log::<Sealed>::default();
+        for r in app.db.requests_of(&app_key).await? {
+            let outcome: Outcome = serde_json::from_str(&r.outcome)?;
+            let item = Sealed::seal(&outcome, key, &vk, fedlink_core::node::random());
+            log.entries.push(Entry {
+                id: r.id,
+                at: r.at as u64,
+                item,
+            });
+        }
+        let state = persona_state(app, &persona).await?;
+        let item = Sealed::seal(&state, key, &vk, fedlink_core::node::random());
+        log.entries.push(Entry {
+            id: STATE.into(),
+            at: Utc::now().timestamp() as u64,
+            item,
+        });
+        let version = Utc::now().timestamp_millis().max(last_version + 1);
+        let shard = responses_name(&vk);
+        let bytes = fedlink_core::write(&log, &app.inbox_key, &shard, version as u64)?;
+        app.node
+            .put(
+                fedlink_core::CONTRACT_WASM,
+                fedlink_core::params(&app.inbox_key.verifying_key(), &shard),
+                bytes,
+            )
+            .await?;
+        app.db.responses_written(&app_key, version, change).await?;
+        info!(app_key, entries = log.entries.len(), "responses published");
+    }
+    Ok(())
+}
+
+async fn persona_state(app: &App, persona: &str) -> Result<PersonaState> {
+    let me = app.db.persona(persona).await?;
+    let mut accounts = Vec::new();
+    for s in app.db.owned(persona).await? {
+        let (followers, _, posts, _) = app.db.counts(&s.config.name).await?;
+        accounts.push(OwnedAccount {
+            handle: ap::handle(&app.domain, &s.config.name),
+            display_name: s.config.display_name,
+            summary: s.config.summary,
+            site: s.config.site,
+            feed_path: s.config.feed_path,
+            owner_key: s.config.owner_key,
+            enabled: s.config.enabled,
+            claimed: s.parent.is_some(),
+            posts,
+            followers,
+        });
+    }
+    Ok(PersonaState {
+        subdomain: me.and_then(|p| p.subdomain),
+        accounts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archives_are_reproducible() {
+        let dir = std::env::temp_dir().join(format!("fedlink-portal-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("index.html"), "<p>hi</p>").unwrap();
+        std::fs::write(dir.join("assets").join("a.js"), "x").unwrap();
+        let a = archive(&dir, b"{}").unwrap();
+        assert_eq!(a, archive(&dir, b"{}").unwrap());
+        assert_ne!(a, archive(&dir, b"{\"x\":1}").unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let key = SigningKey::from_bytes(&[4; 32]);
+        let state = web_state(&key, 1, &a).unwrap();
+        assert_eq!(&state[state.len() - a.len()..], a.as_slice());
+        let addresses = addresses(&key.verifying_key());
+        assert!(addresses.app_path.starts_with("/v1/contract/web/"));
+    }
+
+    #[test]
+    fn pointer_wasm_is_the_frozen_one() {
+        let hash = bs58::encode(blake3::hash(POINTER_WASM).as_bytes()).into_string();
+        assert_eq!(hash, freenet_migrate::pointer::POINTER_CODE_HASH_B58);
+    }
+
+    #[test]
+    fn approvals() {
+        assert!(needs_approval(&Request::ClaimSubdomain {
+            name: "a".into()
+        }));
+        assert!(!needs_approval(&Request::DeleteAccount {
+            handle: "@a@b".into()
+        }));
+    }
+}

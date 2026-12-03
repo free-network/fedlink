@@ -21,9 +21,11 @@ pub async fn page(headers: HeaderMap, data: Ctx) -> Result<Response, Error> {
     let domain = &data.domain;
     let mut accounts = Vec::new();
     let mut subdomains = Vec::new();
+    let sources = data.db.sources().await?;
     if host == domain {
-        for s in data.db.sources().await? {
-            if !s.config.enabled || s.parent.is_some() {
+        for s in &sources {
+            // Accounts on subdomains are named `user.sub`.
+            if !s.config.enabled || s.parent.is_some() || s.config.name.contains('.') {
                 continue;
             }
             if s.is_extracted() {
@@ -32,17 +34,28 @@ pub async fn page(headers: HeaderMap, data: Ctx) -> Result<Response, Error> {
                     s.config.display_name.clone(),
                 ));
             } else {
-                accounts.push(entry(&data, &s).await?);
+                accounts.push(entry(&data, s).await?);
             }
         }
+        for p in data.db.personas().await? {
+            if let Some(sub) = p.subdomain {
+                subdomains.push((format!("{sub}.{domain}"), None));
+            }
+        }
+        subdomains.sort();
     } else if let Some(sub) = host
         .strip_suffix(domain.as_str())
         .and_then(|h| h.strip_suffix('.'))
         .filter(|s| fedlink_core::valid_account(s))
     {
-        for s in data.db.accounts(sub).await? {
-            if s.config.enabled {
-                accounts.push(entry(&data, &s).await?);
+        // An extracted contract's accounts, or a portal persona's.
+        let suffix = format!(".{sub}");
+        for s in &sources {
+            if s.config.enabled
+                && (s.parent.as_deref() == Some(sub)
+                    || s.config.name.ends_with(&suffix) && s.parent.is_none())
+            {
+                accounts.push(entry(&data, s).await?);
             }
         }
         // The group account first.

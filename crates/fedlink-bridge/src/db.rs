@@ -26,6 +26,8 @@ pub struct Source {
     pub parent: Option<String>,
     /// The author an extracted account posts for; `None` on the group account.
     pub author: Option<String>,
+    /// The portal persona that made or claimed this account.
+    pub persona: Option<String>,
 }
 
 impl Source {
@@ -71,7 +73,7 @@ pub struct RemoteActor {
     pub fetched_at: i64,
 }
 
-const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, contract, kind, enabled, private_key, public_key, last_sync, last_error, detected_kind, parent, author";
+const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, contract, kind, enabled, private_key, public_key, last_sync, last_error, detected_kind, parent, author, persona";
 
 fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
     Ok(Source {
@@ -93,6 +95,7 @@ fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
         detected_kind: r.try_get("detected_kind")?,
         parent: r.try_get("parent")?,
         author: r.try_get("author")?,
+        persona: r.try_get("persona")?,
     })
 }
 
@@ -661,6 +664,272 @@ impl Db {
     }
 }
 
+/// A portal persona (see `crate::portal`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Persona {
+    pub persona: String,
+    pub subdomain: Option<String>,
+    pub proof: String,
+}
+
+/// A portal request as stored.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortalRequest {
+    pub app_key: String,
+    pub id: String,
+    pub persona: String,
+    pub request: String,
+    pub outcome: String,
+    pub at: i64,
+}
+
+fn request_from_row(r: &sqlx::any::AnyRow) -> Result<PortalRequest, sqlx::Error> {
+    Ok(PortalRequest {
+        app_key: r.try_get("app_key")?,
+        id: r.try_get("id")?,
+        persona: r.try_get("persona")?,
+        request: r.try_get("request")?,
+        outcome: r.try_get("outcome")?,
+        at: r.try_get("at")?,
+    })
+}
+
+fn persona_from_row(r: &sqlx::any::AnyRow) -> Result<Persona, sqlx::Error> {
+    Ok(Persona {
+        persona: r.try_get("persona")?,
+        subdomain: r.try_get("subdomain")?,
+        proof: r.try_get("proof")?,
+    })
+}
+
+// The portal.
+impl Db {
+    pub async fn setting(&self, k: &str) -> Result<Option<String>> {
+        Ok(sqlx::query("SELECT v FROM meta WHERE k = $1")
+            .bind(k)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|r| r.try_get("v"))
+            .transpose()?)
+    }
+
+    pub async fn set_setting(&self, k: &str, v: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO meta (k, v) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+        )
+        .bind(k)
+        .bind(v)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Records a registered app key (and its persona, the first time).
+    /// Returns whether the app key is new.
+    pub async fn add_app_key(
+        &self,
+        app_key: &str,
+        persona: &str,
+        proof: &str,
+        registration: &str,
+        now: i64,
+    ) -> Result<bool> {
+        sqlx::query("INSERT INTO personas (persona, proof, created) VALUES ($1, $2, $3) ON CONFLICT (persona) DO NOTHING")
+            .bind(persona)
+            .bind(proof)
+            .bind(now)
+            .execute(&self.pool)
+            .await?;
+        let done = sqlx::query("INSERT INTO app_keys (app_key, persona, registration) VALUES ($1, $2, $3) ON CONFLICT (app_key) DO NOTHING")
+            .bind(app_key)
+            .bind(persona)
+            .bind(registration)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// (app key, persona, registration JSON) of every registered app key.
+    pub async fn app_keys(&self) -> Result<Vec<(String, String, String)>> {
+        let rows =
+            sqlx::query("SELECT app_key, persona, registration FROM app_keys ORDER BY app_key")
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.try_get("app_key")?,
+                    r.try_get("persona")?,
+                    r.try_get("registration")?,
+                ))
+            })
+            .collect::<Result<_, sqlx::Error>>()?)
+    }
+
+    pub async fn persona(&self, persona: &str) -> Result<Option<Persona>> {
+        let row = sqlx::query("SELECT persona, subdomain, proof FROM personas WHERE persona = $1")
+            .bind(persona)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(persona_from_row).transpose()?)
+    }
+
+    pub async fn personas(&self) -> Result<Vec<Persona>> {
+        let rows = sqlx::query("SELECT persona, subdomain, proof FROM personas ORDER BY created")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(persona_from_row)
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub async fn persona_of_subdomain(&self, subdomain: &str) -> Result<Option<Persona>> {
+        let row =
+            sqlx::query("SELECT persona, subdomain, proof FROM personas WHERE subdomain = $1")
+                .bind(subdomain)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.as_ref().map(persona_from_row).transpose()?)
+    }
+
+    pub async fn set_subdomain(&self, persona: &str, subdomain: &str) -> Result<()> {
+        sqlx::query("UPDATE personas SET subdomain = $2 WHERE persona = $1")
+            .bind(persona)
+            .bind(subdomain)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The accounts a persona made or claimed.
+    pub async fn owned(&self, persona: &str) -> Result<Vec<Source>> {
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT {SOURCE_COLUMNS} FROM sources WHERE persona = $1 ORDER BY name"
+        )))
+        .bind(persona)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(source_from_row).collect::<Result<_, _>>()?)
+    }
+
+    pub async fn set_owner(&self, name: &str, persona: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE sources SET persona = $2 WHERE name = $1")
+            .bind(name)
+            .bind(persona)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn has_request(&self, app_key: &str, id: &str) -> Result<bool> {
+        Ok(
+            sqlx::query("SELECT 1 AS one FROM requests WHERE app_key = $1 AND id = $2")
+                .bind(app_key)
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?
+                .is_some(),
+        )
+    }
+
+    pub async fn add_request(&self, r: &PortalRequest) -> Result<()> {
+        sqlx::query("INSERT INTO requests (app_key, id, persona, request, outcome, at) VALUES ($1, $2, $3, $4, $5, $6)")
+            .bind(&r.app_key)
+            .bind(&r.id)
+            .bind(&r.persona)
+            .bind(&r.request)
+            .bind(&r.outcome)
+            .bind(r.at)
+            .execute(&self.pool)
+            .await?;
+        self.touch_persona(&r.persona).await
+    }
+
+    pub async fn set_outcome(&self, app_key: &str, id: &str, outcome: &str) -> Result<()> {
+        sqlx::query("UPDATE requests SET outcome = $3 WHERE app_key = $1 AND id = $2")
+            .bind(app_key)
+            .bind(id)
+            .bind(outcome)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn request(&self, app_key: &str, id: &str) -> Result<Option<PortalRequest>> {
+        let row = sqlx::query("SELECT * FROM requests WHERE app_key = $1 AND id = $2")
+            .bind(app_key)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(request_from_row).transpose()?)
+    }
+
+    /// Requests of one app key, oldest first.
+    pub async fn requests_of(&self, app_key: &str) -> Result<Vec<PortalRequest>> {
+        let rows = sqlx::query("SELECT * FROM requests WHERE app_key = $1 ORDER BY at, id")
+            .bind(app_key)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(request_from_row)
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Requests waiting for the admin, oldest first.
+    pub async fn pending_requests(&self) -> Result<Vec<PortalRequest>> {
+        let rows = sqlx::query("SELECT * FROM requests WHERE outcome = $1 ORDER BY at, id")
+            .bind(r#"{"status":"pending"}"#)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(request_from_row)
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Marks the response shards of a persona's app keys out of date.
+    pub async fn touch_persona(&self, persona: &str) -> Result<()> {
+        sqlx::query("UPDATE app_keys SET response_change = response_change + 1 WHERE persona = $1")
+            .bind(persona)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// (app key, persona, version written, change to write) of out-of-date response shards.
+    pub async fn dirty_responses(&self) -> Result<Vec<(String, String, i64, i64)>> {
+        let rows = sqlx::query("SELECT app_key, persona, response_version, response_change FROM app_keys WHERE response_change > response_published")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.try_get("app_key")?,
+                    r.try_get("persona")?,
+                    r.try_get("response_version")?,
+                    r.try_get("response_change")?,
+                ))
+            })
+            .collect::<Result<_, sqlx::Error>>()?)
+    }
+
+    pub async fn responses_written(&self, app_key: &str, version: i64, change: i64) -> Result<()> {
+        sqlx::query(
+            "UPDATE app_keys SET response_version = $2, response_published = $3 WHERE app_key = $1",
+        )
+        .bind(app_key)
+        .bind(version)
+        .bind(change)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,6 +1050,73 @@ mod tests {
             .unwrap();
         assert!(db.delete_source("room").await.unwrap());
         assert!(db.accounts("room").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn portal() {
+        let db = db().await;
+        assert!(
+            db.add_app_key("app1", "p1", "poh:github", "{}", 1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.add_app_key("app1", "p1", "poh:github", "{}", 1)
+                .await
+                .unwrap()
+        );
+        db.add_app_key("app2", "p1", "poh:github", "{}", 2)
+            .await
+            .unwrap();
+        assert_eq!(db.personas().await.unwrap().len(), 1);
+        db.set_subdomain("p1", "ada").await.unwrap();
+        assert_eq!(
+            db.persona_of_subdomain("ada")
+                .await
+                .unwrap()
+                .unwrap()
+                .persona,
+            "p1"
+        );
+        db.add_app_key("app3", "p2", "ghostkey", "{}", 3)
+            .await
+            .unwrap();
+        assert!(
+            db.set_subdomain("p2", "ada").await.is_err(),
+            "subdomains are unique"
+        );
+
+        // Every app key starts out with its (empty) responses to publish.
+        assert_eq!(db.dirty_responses().await.unwrap().len(), 3);
+        db.responses_written("app1", 5, 1).await.unwrap();
+        assert_eq!(db.dirty_responses().await.unwrap().len(), 2);
+        let r = PortalRequest {
+            app_key: "app1".into(),
+            id: "r1".into(),
+            persona: "p1".into(),
+            request: "{}".into(),
+            outcome: r#"{"status":"pending"}"#.into(),
+            at: 9,
+        };
+        db.add_request(&r).await.unwrap();
+        assert!(db.has_request("app1", "r1").await.unwrap());
+        assert_eq!(db.pending_requests().await.unwrap(), vec![r]);
+        let dirty = db.dirty_responses().await.unwrap();
+        assert!(
+            dirty.iter().any(|d| d.0 == "app1" && d.2 == 5),
+            "a request changes the persona's responses"
+        );
+        db.set_outcome("app1", "r1", r#"{"status":"done","detail":""}"#)
+            .await
+            .unwrap();
+        assert!(db.pending_requests().await.unwrap().is_empty());
+
+        db.set_setting("auto_approve", "1").await.unwrap();
+        db.set_setting("auto_approve", "0").await.unwrap();
+        assert_eq!(
+            db.setting("auto_approve").await.unwrap().as_deref(),
+            Some("0")
+        );
         assert_eq!(db.counts("alice.room").await.unwrap().0, 0);
     }
 }

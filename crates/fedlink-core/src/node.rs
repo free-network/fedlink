@@ -339,9 +339,14 @@ pub fn now() -> u64 {
 
 /// 16 random bytes, hex.
 pub fn new_id() -> String {
-    let mut b = [0u8; 16];
+    hex::encode(random::<16>())
+}
+
+/// `N` bytes of OS randomness.
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
     getrandom::fill(&mut b).expect("OS randomness");
-    hex::encode(b)
+    b
 }
 
 /// A new signing key from OS randomness.

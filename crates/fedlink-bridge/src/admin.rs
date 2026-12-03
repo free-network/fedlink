@@ -14,11 +14,14 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
-use fedlink_core::admin::{AccountStatus, SourceConfig, SourceStatus, Status};
+use fedlink_core::admin::{
+    AccountStatus, Decision, PendingRequest, PersonaStatus, PortalSettings, PortalStatus,
+    SourceConfig, SourceStatus, Status,
+};
 use fedlink_core::{contract_key, inbox_name, key_to_string};
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::{App, ap, extract};
+use crate::{App, ap, extract, portal};
 
 type AppState = State<Arc<App>>;
 
@@ -28,6 +31,8 @@ pub fn router(app: Arc<App>, ui: Option<PathBuf>) -> Router {
         .route("/api/sources", post(create))
         .route("/api/sources/:name", put(update).delete(remove))
         .route("/api/sync", post(sync))
+        .route("/api/portal/settings", put(portal_settings))
+        .route("/api/portal/requests/:app_key/:id", post(decide))
         .with_state(app);
     let api = match ui {
         Some(dir) => api
@@ -124,7 +129,92 @@ async fn status(State(app): AppState) -> Result<Json<Status>, ApiError> {
         bridge_key: key_to_string(&bridge),
         sources,
         kinds: extract::kinds(),
+        portal: match &app.portal {
+            Some(_) => Some(portal_status(&app).await?),
+            None => None,
+        },
     }))
+}
+
+async fn portal_status(app: &App) -> anyhow::Result<PortalStatus> {
+    let a = portal::addresses(&app.inbox_key.verifying_key());
+    let mut personas = Vec::new();
+    let mut subdomains = std::collections::HashMap::new();
+    for p in app.db.personas().await? {
+        let accounts = app
+            .db
+            .owned(&p.persona)
+            .await?
+            .iter()
+            .map(|s| ap::handle(&app.domain, &s.config.name))
+            .collect();
+        subdomains.insert(p.persona.clone(), p.subdomain.clone());
+        personas.push(PersonaStatus {
+            persona: p.persona,
+            subdomain: p.subdomain,
+            proof: p.proof,
+            accounts,
+        });
+    }
+    let mut pending = Vec::new();
+    for r in app.db.pending_requests().await? {
+        pending.push(PendingRequest {
+            subdomain: subdomains.get(&r.persona).cloned().flatten(),
+            request: serde_json::from_str(&r.request)?,
+            app_key: r.app_key,
+            id: r.id,
+            persona: r.persona,
+            at: r.at,
+        });
+    }
+    Ok(PortalStatus {
+        url: format!("http://127.0.0.1:7509{}", a.app_path),
+        meta: a.meta.to_string(),
+        settings: PortalSettings {
+            auto_approve: portal::auto_approve(&app.db).await?,
+        },
+        personas,
+        pending,
+    })
+}
+
+async fn portal_settings(
+    State(app): AppState,
+    Json(s): Json<PortalSettings>,
+) -> Result<StatusCode, ApiError> {
+    if app.portal.is_none() {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "no portal configured".into(),
+        ));
+    }
+    app.db
+        .set_setting("auto_approve", if s.auto_approve { "1" } else { "0" })
+        .await?;
+    // The portal shows whether requests wait: a new config for the meta contract.
+    let version: i64 = app
+        .db
+        .setting("config_version")
+        .await?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    app.db
+        .set_setting("config_version", &(version + 1).to_string())
+        .await?;
+    app.sync_now.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn decide(
+    State(app): AppState,
+    Path((app_key, id)): Path<(String, String)>,
+    Json(d): Json<Decision>,
+) -> Result<StatusCode, ApiError> {
+    if portal::decide(&app, &app_key, &id, d.approve, d.reason).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError(StatusCode::NOT_FOUND, format!("no request {id}")))
+    }
 }
 
 fn check(config: &SourceConfig) -> Result<(), ApiError> {

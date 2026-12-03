@@ -2,7 +2,9 @@
 //!
 //! `GET /api/status` → [`Status`]; `POST /api/sources` and
 //! `PUT /api/sources/{name}` take a [`SourceConfig`]; `DELETE /api/sources/{name}`;
-//! `POST /api/sync` runs a sync now. Errors are plain-text bodies.
+//! `POST /api/sync` runs a sync now. With a portal: `PUT /api/portal/settings`
+//! takes [`PortalSettings`], `POST /api/portal/requests/{app_key}/{id}` a
+//! [`Decision`]. Errors are plain-text bodies.
 
 use serde::{Deserialize, Serialize};
 
@@ -119,6 +121,58 @@ pub struct Status {
     /// Extractor kinds a contract can be read as.
     #[serde(default)]
     pub kinds: Vec<String>,
+    /// Set when the bridge publishes a portal.
+    #[serde(default)]
+    pub portal: Option<PortalStatus>,
+}
+
+/// The portal where badge holders ask for accounts.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PortalStatus {
+    /// The portal page on a local node.
+    pub url: String,
+    /// Instance id of the meta contract.
+    pub meta: String,
+    pub settings: PortalSettings,
+    pub personas: Vec<PersonaStatus>,
+    /// Requests waiting for a decision, oldest first.
+    pub pending: Vec<PendingRequest>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct PortalSettings {
+    /// Carry out account requests without asking the admin.
+    pub auto_approve: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PersonaStatus {
+    /// Viso persona key (base58).
+    pub persona: String,
+    pub subdomain: Option<String>,
+    /// The badge that admitted it.
+    pub proof: String,
+    /// Handles of its accounts.
+    pub accounts: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PendingRequest {
+    pub app_key: String,
+    pub id: String,
+    pub persona: String,
+    pub subdomain: Option<String>,
+    /// `fedlink_core::portal::Request`.
+    pub request: crate::portal::Request,
+    /// Unix seconds.
+    pub at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Decision {
+    pub approve: bool,
+    /// Told to the requester on a rejection.
+    pub reason: Option<String>,
 }
 
 #[cfg(test)]

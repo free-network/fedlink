@@ -20,7 +20,7 @@ use freenet_stdlib::prelude::ContractInstanceId;
 use tracing::{debug, info, warn};
 
 use crate::ap::{self, DbActor};
-use crate::{App, Ctx, db, extract, site};
+use crate::{App, Ctx, db, extract, portal, site};
 
 pub async fn run(data: Ctx, every: Duration) {
     loop {
@@ -50,6 +50,11 @@ pub async fn run(data: Ctx, every: Duration) {
                 }
             }
             Err(e) => warn!("listing sources: {e:#}"),
+        }
+        if let Some(dir) = &data.portal
+            && let Err(e) = portal::sync(&data, dir).await
+        {
+            warn!("portal: {e:#}");
         }
         tokio::select! {
             _ = tokio::time::sleep(every) => {}
@@ -139,6 +144,9 @@ async fn watched(app: &App) -> Result<Vec<ContractInstanceId>> {
         if let Some(owner) = &s.config.owner_key {
             ids.push(*fedlink_core::contract_key(&parse_key(owner)?, OUTBOX).id());
         }
+    }
+    if app.portal.is_some() {
+        ids.extend(portal::watched(app).await?);
     }
     Ok(ids)
 }
@@ -334,6 +342,11 @@ pub async fn publish_inboxes(app: Arc<App>) {
     loop {
         if let Err(e) = publish_dirty(&app).await {
             warn!("publishing inboxes: {e:#}");
+        }
+        if app.portal.is_some()
+            && let Err(e) = portal::publish_responses(&app).await
+        {
+            warn!("publishing portal responses: {e:#}");
         }
         tokio::select! {
             // Also retries after a failure.

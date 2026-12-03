@@ -21,6 +21,8 @@ tokio = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 getrandom = { version = "0.3", optional = true }
 hex = { workspace = true, optional = true }
+# The portal's meta contract is found through a freenet-migrate pointer.
+freenet-migrate = { version = "0.8", default-features = false }
 # The portal's encrypted requests and responses (X25519 + XChaCha20-Poly1305).
 crypto_box = { version = "0.9.1", default-features = false, features = ["alloc", "chacha20"] }
 

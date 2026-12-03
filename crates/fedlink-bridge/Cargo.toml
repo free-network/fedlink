@@ -22,6 +22,13 @@ ammonia = "4"
 # Extracted contracts: the extractors and classification of clover-search (AGPL-3.0-or-later).
 clover-extract = { git = "https://github.com/free-network/clover-search", rev = "9f6c966bba9b4f222ac9122714e4b3e9e674c086" }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+# The portal: Viso credentials (AGPL), the meta contract's checks, the web
+# container's CBOR metadata, freenet-migrate's pointer constants.
+viso-auth.workspace = true
+fedlink-meta-contract = { path = "../fedlink-meta-contract", default-features = false }
+ciborium = "0.2"
+freenet-migrate = { version = "0.8", default-features = false }
+bs58.workspace = true
 tar = "0.4"
 xz2 = "0.1"
 blake3 = "1"
@@ -30,7 +37,7 @@ async-trait = "0.1"
 enum_delegate = "0.2"
 url = { version = "2", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-ed25519-dalek.workspace = true
+ed25519-dalek = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 toml = "0.8"

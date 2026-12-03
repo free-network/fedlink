@@ -1,5 +1,8 @@
 use dioxus::prelude::*;
-use fedlink_core::admin::{SourceConfig, SourceStatus, Status};
+use fedlink_core::admin::{
+    Decision, PortalSettings, PortalStatus, SourceConfig, SourceStatus, Status,
+};
+use fedlink_core::portal::Request as PortalRequestKind;
 use gloo_net::http::{Request, Response};
 
 const CSS: &str = r#"
@@ -15,6 +18,7 @@ pre { background: #ecebe6; padding: .6rem; border-radius: 4px; white-space: pre-
 .error { color: #a4161a; }
 .stats span { margin-right: 1rem; }
 .accounts { margin: .3rem 0 0; padding-left: 1.2rem; }
+.pending { margin: .3rem 0; }
 button { font: inherit; padding: .35rem .8rem; border: 1px solid #b9b8af; border-radius: 4px; background: #fff; cursor: pointer; }
 button.primary { background: #2b4c7e; border-color: #2b4c7e; color: #fff; }
 button.danger { color: #a4161a; }
@@ -66,6 +70,23 @@ async fn remove(name: String) -> Result<(), String> {
     )
     .await
     .map(drop)
+}
+
+async fn set_auto_approve(auto_approve: bool) -> Result<(), String> {
+    let req = Request::put("/api/portal/settings").json(&PortalSettings { auto_approve });
+    check(req.map_err(|e| e.to_string())?.send().await)
+        .await
+        .map(drop)
+}
+
+async fn decide(app_key: String, id: String, approve: bool) -> Result<(), String> {
+    let req = Request::post(&format!("/api/portal/requests/{app_key}/{id}")).json(&Decision {
+        approve,
+        reason: None,
+    });
+    check(req.map_err(|e| e.to_string())?.send().await)
+        .await
+        .map(drop)
 }
 
 async fn sync_now() -> Result<(), String> {
@@ -126,6 +147,15 @@ pub fn App() -> Element {
                             if saved {
                                 status.restart();
                             }
+                        },
+                    }
+                }
+                if let Some(portal) = s.portal.clone() {
+                    PortalCard {
+                        portal,
+                        on_change: move |result: Result<(), String>| {
+                            notice.set(result.err());
+                            status.restart();
                         },
                     }
                 }
@@ -245,6 +275,99 @@ fn SourceCard(
                     button { onclick: move |_| confirm.set(false), "Keep" }
                 } else {
                     button { class: "danger", onclick: move |_| confirm.set(true), "Delete" }
+                }
+            }
+        }
+    }
+}
+
+/// What a portal request asks for, in a few words.
+fn describe(r: &PortalRequestKind) -> String {
+    match r {
+        PortalRequestKind::ClaimSubdomain { name } => format!("subdomain {name}"),
+        PortalRequestKind::CreateAccount { name, .. } => format!("account {name}"),
+        PortalRequestKind::ClaimAuthor { handle } => format!("claim {handle}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Who asked, and when.
+fn requester(r: &fedlink_core::admin::PendingRequest) -> String {
+    let short: String = r.persona.chars().take(8).collect();
+    match &r.subdomain {
+        Some(sub) => format!(" · {sub} · {short}… · {}", ago(r.at)),
+        None => format!(" · {short}… · {}", ago(r.at)),
+    }
+}
+
+#[component]
+fn PortalCard(portal: PortalStatus, on_change: EventHandler<Result<(), String>>) -> Element {
+    let auto = portal.settings.auto_approve;
+    rsx! {
+        div { class: "card",
+            div { class: "row",
+                strong { "Portal" }
+                a { href: "{portal.url}", target: "_blank", "open on your node" }
+            }
+            p { class: "muted", "Badge holders sign in with Viso and ask for a subdomain and accounts. Meta contract " code { "{portal.meta}" } }
+            label {
+                input {
+                    r#type: "checkbox",
+                    checked: auto,
+                    onchange: move |e| async move { on_change.call(set_auto_approve(e.checked()).await) },
+                }
+                " Approve requests automatically"
+            }
+            if portal.pending.is_empty() {
+                p { class: "muted", "No requests waiting." }
+            } else {
+                h3 { "Waiting for you" }
+                for r in portal.pending.clone() {
+                    div { class: "row pending",
+                        span {
+                            strong { {describe(&r.request)} }
+                            span { class: "muted", {requester(&r)} }
+                        }
+                        span { class: "actions",
+                            button {
+                                class: "primary",
+                                onclick: {
+                                    let (k, i) = (r.app_key.clone(), r.id.clone());
+                                    move |_| {
+                                        let (k, i) = (k.clone(), i.clone());
+                                        async move { on_change.call(decide(k, i, true).await) }
+                                    }
+                                },
+                                "Approve"
+                            }
+                            button {
+                                class: "danger",
+                                onclick: {
+                                    let (k, i) = (r.app_key.clone(), r.id.clone());
+                                    move |_| {
+                                        let (k, i) = (k.clone(), i.clone());
+                                        async move { on_change.call(decide(k, i, false).await) }
+                                    }
+                                },
+                                "Reject"
+                            }
+                        }
+                    }
+                }
+            }
+            if !portal.personas.is_empty() {
+                details {
+                    summary { class: "muted", "{portal.personas.len()} signed-in personas" }
+                    ul { class: "accounts",
+                        for p in portal.personas.iter() {
+                            li {
+                                code { {p.persona.chars().take(12).collect::<String>()} "…" }
+                                span { class: "muted", " · {p.proof}" }
+                                if let Some(sub) = &p.subdomain { span { " · {sub}" } }
+                                if !p.accounts.is_empty() { span { class: "muted", {format!(" · {}", p.accounts.join(", "))} } }
+                            }
+                        }
+                    }
                 }
             }
         }

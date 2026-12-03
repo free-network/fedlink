@@ -6,6 +6,7 @@ mod ap;
 mod db;
 mod extract;
 mod home;
+mod portal;
 mod site;
 mod sync;
 
@@ -53,6 +54,9 @@ struct Config {
     /// Seconds between syncs.
     #[serde(default = "default_poll")]
     poll_secs: u64,
+    /// The portal page (output of `nix build .#fedlink-portal`): published on
+    /// Freenet with the meta contract, so badge holders can ask for accounts.
+    portal: Option<PathBuf>,
     /// Allow plain-http actors and webfinger (local testing only).
     #[serde(default)]
     debug: bool,
@@ -85,8 +89,10 @@ pub struct App {
     pub sync_now: Notify,
     /// Makes the watcher resubscribe.
     pub sources_changed: Notify,
-    /// Wakes the inbox publisher.
+    /// Wakes the inbox publisher (and the portal's responses).
     pub inbox_changed: Notify,
+    /// The portal's built files, if the bridge publishes a portal.
+    pub portal: Option<PathBuf>,
 }
 
 pub type Ctx = activitypub_federation::config::Data<Arc<App>>;
@@ -118,6 +124,7 @@ async fn main() -> Result<()> {
         sync_now: Notify::new(),
         sources_changed: Notify::new(),
         inbox_changed: Notify::new(),
+        portal: config.portal.clone(),
     });
 
     let federation = FederationConfig::builder()
