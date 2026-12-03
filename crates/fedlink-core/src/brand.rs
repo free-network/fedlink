@@ -8,7 +8,7 @@ pub const LOGO_SVG: &str = include_str!("../logo.svg");
 pub const CSS: &str = include_str!("../style.css");
 
 /// The headline and the line under it.
-pub const HEADLINE: &str = "fedlink: Feds? No, federation!";
+pub const HEADLINE: &str = "fedlink: Federate your freenets";
 pub const TAGLINE: &str =
     "Give your Freenet presence an ActivityPub (Mastodon-compatible) presence on the internet.";
 

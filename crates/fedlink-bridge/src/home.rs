@@ -417,6 +417,6 @@ mod tests {
         assert!(!html.contains("<script>"));
         assert!(html.contains("<p>hi</p>"));
         assert!(html.contains("https://room.b/"));
-        assert!(html.contains("fedlink: Feds? No, federation!"));
+        assert!(html.contains(fedlink_core::brand::HEADLINE));
     }
 }
