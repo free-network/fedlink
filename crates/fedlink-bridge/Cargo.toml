@@ -20,7 +20,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 ammonia = "4"
 # Extracted contracts: the extractors and classification of clover-search (AGPL-3.0-or-later).
 fedlink-extract = { path = "../fedlink-extract" }
-clover-extract = { git = "https://github.com/free-network/clover-search", rev = "9f6c966bba9b4f222ac9122714e4b3e9e674c086" }
+clover-extract = { git = "https://github.com/free-network/clover-search", rev = "ea1e8364b2ea45f02abefb217d0bf12fd00c836c" }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 # The portal: Viso credentials (AGPL), the meta contract's checks, the web
 # container's CBOR metadata, freenet-migrate's pointer constants.
@@ -36,6 +36,7 @@ schemars = "1"
 tar = "0.4"
 xz2 = "0.1"
 blake3 = "1"
+base64 = "0.22"
 hex.workspace = true
 async-trait = "0.1"
 enum_delegate = "0.2"

@@ -170,6 +170,8 @@ pub struct DbActor {
     pub public_key: String,
     pub private_key: Option<String>,
     pub fetched_at: Option<DateTime<Utc>>,
+    /// A local account's avatar: a media ref.
+    pub avatar: Option<String>,
 }
 
 impl DbActor {
@@ -189,6 +191,7 @@ impl DbActor {
             public_key: s.public_key.clone(),
             private_key: Some(s.private_key.clone()),
             fetched_at: None,
+            avatar: s.avatar.clone(),
         }
     }
 
@@ -225,6 +228,8 @@ pub struct Person {
     followers: Option<Url>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     endpoints: Option<Endpoints>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<Value>,
     public_key: PublicKey,
 }
 
@@ -280,6 +285,7 @@ impl Object for DbActor {
             public_key: a.public_key,
             private_key: None,
             fetched_at: Utc.timestamp_opt(a.fetched_at, 0).single(),
+            avatar: None,
         }))
     }
 
@@ -296,6 +302,10 @@ impl Object for DbActor {
             endpoints: Some(Endpoints {
                 shared_inbox: self.shared_inbox.clone(),
             }),
+            icon: self
+                .avatar
+                .as_ref()
+                .map(|r| json!({"type": "Image", "url": crate::media::url(&data.domain, r)})),
             public_key: self.public_key(),
         })
     }
@@ -321,6 +331,7 @@ impl Object for DbActor {
             public_key: json.public_key.public_key_pem,
             private_key: None,
             fetched_at: Some(Utc::now()),
+            avatar: None,
         };
         data.db
             .upsert_actor(&db::RemoteActor {
@@ -372,6 +383,13 @@ pub fn note_json(domain: &str, name: &str, p: &db::Post) -> Value {
     }
     if let Some(u) = &p.url {
         note["url"] = json!(u);
+    }
+    if !p.attachments.is_empty() {
+        note["attachment"] = p
+            .attachments
+            .iter()
+            .map(|r| json!({"type": "Document", "url": crate::media::url(domain, r)}))
+            .collect();
     }
     if p.sensitive {
         note["sensitive"] = json!(true);
@@ -1001,6 +1019,7 @@ pub fn router() -> Router {
         .route("/users/:name/outbox", get(outbox))
         .route("/users/:name/followers", get(followers))
         .route("/users/:name/posts/:id", get(note))
+        .route("/media/:ref", get(crate::media::serve))
 }
 
 /// An enabled account (not an extracted contract's own row).

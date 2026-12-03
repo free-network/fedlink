@@ -912,7 +912,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "clover-extract"
 version = "0.1.0"
-source = "git+https://github.com/free-network/clover-search?rev=9f6c966bba9b4f222ac9122714e4b3e9e674c086#9f6c966bba9b4f222ac9122714e4b3e9e674c086"
+source = "git+https://github.com/free-network/clover-search?rev=ea1e8364b2ea45f02abefb217d0bf12fd00c836c#ea1e8364b2ea45f02abefb217d0bf12fd00c836c"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -948,7 +948,7 @@ dependencies = [
 [[package]]
 name = "clover-index"
 version = "0.1.0"
-source = "git+https://github.com/free-network/clover-search?rev=9f6c966bba9b4f222ac9122714e4b3e9e674c086#9f6c966bba9b4f222ac9122714e4b3e9e674c086"
+source = "git+https://github.com/free-network/clover-search?rev=ea1e8364b2ea45f02abefb217d0bf12fd00c836c#ea1e8364b2ea45f02abefb217d0bf12fd00c836c"
 dependencies = [
  "blake3",
  "ciborium",
@@ -2512,6 +2512,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum 0.7.9",
+ "base64 0.22.1",
  "blake3",
  "bs58",
  "chrono",

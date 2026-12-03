@@ -28,6 +28,8 @@ pub struct Source {
     pub author: Option<String>,
     /// The portal persona that made or claimed this account.
     pub persona: Option<String>,
+    /// A media ref (see `crate::media`).
+    pub avatar: Option<String>,
 }
 
 impl Source {
@@ -81,6 +83,8 @@ pub struct Post {
     pub deleted: bool,
     /// Not safe for work: sent with a content warning.
     pub sensitive: bool,
+    /// Media refs (see `crate::media`).
+    pub attachments: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -94,7 +98,7 @@ pub struct RemoteActor {
     pub fetched_at: i64,
 }
 
-const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, contract, kind, enabled, private_key, public_key, last_sync, last_error, detected_kind, parent, author, persona, portal_outbox";
+const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, contract, kind, enabled, private_key, public_key, last_sync, last_error, detected_kind, parent, author, persona, portal_outbox, avatar";
 
 fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
     Ok(Source {
@@ -118,6 +122,7 @@ fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
         parent: r.try_get("parent")?,
         author: r.try_get("author")?,
         persona: r.try_get("persona")?,
+        avatar: r.try_get("avatar")?,
     })
 }
 
@@ -131,6 +136,10 @@ fn post_from_row(r: &sqlx::any::AnyRow) -> Result<Post, sqlx::Error> {
         published: r.try_get("published")?,
         deleted: r.try_get::<i64, _>("deleted")? != 0,
         sensitive: r.try_get::<i64, _>("sensitive")? != 0,
+        attachments: match r.try_get::<Option<String>, _>("attachments")? {
+            Some(j) => serde_json::from_str(&j).map_err(|e| sqlx::Error::Decode(e.into()))?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -530,10 +539,11 @@ impl Db {
 
     pub async fn upsert_post(&self, name: &str, p: &Post) -> Result<()> {
         sqlx::query(
-            "INSERT INTO posts (source, post, ap_id, content, url, in_reply_to, published, deleted, sensitive)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            "INSERT INTO posts (source, post, ap_id, content, url, in_reply_to, published, deleted, sensitive, attachments)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              ON CONFLICT (source, post) DO UPDATE SET content = excluded.content, url = excluded.url,
-               in_reply_to = excluded.in_reply_to, deleted = excluded.deleted, sensitive = excluded.sensitive",
+               in_reply_to = excluded.in_reply_to, deleted = excluded.deleted, sensitive = excluded.sensitive,
+               attachments = excluded.attachments",
         )
         .bind(name)
         .bind(&p.post)
@@ -544,9 +554,54 @@ impl Db {
         .bind(p.published)
         .bind(p.deleted as i64)
         .bind(p.sensitive as i64)
+        .bind((!p.attachments.is_empty()).then(|| serde_json::to_string(&p.attachments).expect("strings serialize")))
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn set_avatar(&self, name: &str, avatar: Option<&str>) -> Result<()> {
+        sqlx::query("UPDATE sources SET avatar = $2 WHERE name = $1")
+            .bind(name)
+            .bind(avatar)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    // Media (see `crate::media`).
+
+    /// Records a media ref; an inline one with its MIME type and base64 bytes.
+    pub async fn add_media(&self, r: &str, inline: Option<(&str, &str)>) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO media (ref, mime, data) VALUES ($1, $2, $3) ON CONFLICT (ref) DO NOTHING",
+        )
+        .bind(r)
+        .bind(inline.map(|i| i.0))
+        .bind(inline.map(|i| i.1))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// A recorded media ref: `Some(None)` for a media contract, `Some(Some((mime, base64)))` inline.
+    pub async fn media(&self, r: &str) -> Result<Option<Option<(String, String)>>> {
+        let row = sqlx::query("SELECT mime, data FROM media WHERE ref = $1")
+            .bind(r)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(match row {
+            None => None,
+            Some(row) => Some(
+                match (
+                    row.try_get::<Option<String>, _>("mime")?,
+                    row.try_get::<Option<String>, _>("data")?,
+                ) {
+                    (Some(m), Some(d)) => Some((m, d)),
+                    _ => None,
+                },
+            ),
+        })
     }
 
     // Outbox commands.
@@ -1095,6 +1150,11 @@ mod tests {
             published: i / 2, // pairs share a timestamp
             deleted: false,
             sensitive: false,
+            attachments: if i == 3 {
+                vec!["m1".into(), "m2".into()]
+            } else {
+                Vec::new()
+            },
         };
         for i in 0..7 {
             db.upsert_post("pv", &post(i)).await.unwrap();
@@ -1114,6 +1174,23 @@ mod tests {
             before = Some((last.published, last.ap_id.clone()));
         }
         assert_eq!(seen, ["p6", "p5", "p4", "p3", "p2", "p1", "p0"]);
+        assert_eq!(db.post("pv", "p3").await.unwrap(), Some(post(3)));
+        assert_eq!(db.post("pv", "p2").await.unwrap(), Some(post(2)));
+
+        // Media: only recorded refs; inline ones with their bytes.
+        db.add_media("pv-c", None).await.unwrap();
+        db.add_media("pv-i", Some(("image/png", "AAAA")))
+            .await
+            .unwrap();
+        db.add_media("pv-i", Some(("image/gif", "BBBB")))
+            .await
+            .unwrap();
+        assert_eq!(db.media("pv-c").await.unwrap(), Some(None));
+        assert_eq!(
+            db.media("pv-i").await.unwrap(),
+            Some(Some(("image/png".into(), "AAAA".into())))
+        );
+        assert_eq!(db.media("pv-x").await.unwrap(), None);
 
         for a in ["https://r/c", "https://r/a", "https://r/b"] {
             db.add_follower("pv", a, "https://r/inbox").await.unwrap();

@@ -11,9 +11,15 @@
 //!
 //! Profile docs name the authors and are not posted. Docs their authors opted
 //! out of indexing (`noindex`) are not bridged either.
+//!
+//! A Radica log (the `directory` every persona greets) fans out: the bridge
+//! reads the feed of each author in it, and of everyone commenting there, so
+//! all of Radica becomes one subdomain. Comments are replies to their post;
+//! images and avatars are served from `/media` (see `crate::media`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use activitypub_federation::http_signatures::generate_actor_keypair;
 use anyhow::{Context, Result, anyhow, bail};
@@ -21,7 +27,7 @@ use chrono::Utc;
 use clover_extract::classify::{Kind, Resolved, classify};
 use clover_extract::{Doc, DocKind, kinds, river};
 use freenet_stdlib::prelude::ContractInstanceId;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::ap::{self, DbActor};
 use crate::sync::{Wanted, publish, retract};
@@ -29,13 +35,25 @@ use crate::{App, Ctx, db};
 
 pub use fedlink_extract::{is_index, is_user_allowed};
 
+/// How long a Radica feed the network did not deliver is left out.
+const MISS_RETRY: Duration = Duration::from_secs(3600);
+
 /// Every kind an extracted contract can be read as, for the admin UI.
 pub fn kinds() -> Vec<String> {
     fedlink_extract::kinds()
 }
 
+/// What an extracted source's contract holds.
+pub struct Read {
+    pub kind: String,
+    pub docs: Vec<Doc>,
+    /// Parts not read this time (Radica feeds): the item keys they prefix
+    /// are not retracted.
+    pub unread: HashSet<String>,
+}
+
 /// The docs of an extracted source's contract, and the kind read.
-pub async fn docs(app: &App, s: &db::Source) -> Result<(String, Vec<Doc>)> {
+pub async fn docs(app: &App, s: &db::Source) -> Result<Read> {
     let name = &s.config.name;
     let contract = s
         .config
@@ -59,13 +77,108 @@ pub async fn docs(app: &App, s: &db::Source) -> Result<(String, Vec<Doc>)> {
     if kind == kinds::UNKNOWN {
         bail!("cannot tell what kind of contract {contract} is: pick its kind");
     }
+    if kind == kinds::RADICA_LOG {
+        let (docs, unread) = radica_docs(app, contract, &state).await?;
+        return Ok(Read { kind, docs, unread });
+    }
     let docs = clover_extract::read::read(&kind, contract, &code_hash, &state, &params)?;
-    Ok((kind, docs))
+    Ok(Read {
+        kind,
+        docs,
+        unread: HashSet::new(),
+    })
+}
+
+/// Every feed of a Radica log's authors, and of the authors of what those
+/// feeds hold (commenters), until no new author shows up. Item keys are
+/// prefixed with their feed, as post ids are only unique within one.
+///
+/// Opt-out: a persona with `#noindex` in its bio is left out everywhere,
+/// comments on others' feeds included; so is one whose feed was not read.
+///
+/// Feeds are read one after another (the node client serializes requests),
+/// so one the network cannot deliver holds up the rest until the node's
+/// timeout: it is skipped for [`MISS_RETRY`] after that.
+async fn radica_docs(app: &App, log: &str, state: &[u8]) -> Result<(Vec<Doc>, HashSet<String>)> {
+    use clover_extract::radica;
+    let mut queue: Vec<String> = radica::extract_log(log, state)?
+        .discovered
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    let mut seen: HashSet<String> = queue.iter().cloned().collect();
+    let mut docs = Vec::new();
+    let mut unread = HashSet::new();
+    // Authors whose own feed was read and who did not opt out.
+    let mut shown: HashSet<String> = HashSet::new();
+    let mut opted_out: HashSet<String> = HashSet::new();
+    while let Some(feed) = queue.pop() {
+        let missed = app
+            .feed_misses
+            .lock()
+            .expect("not poisoned")
+            .get(&feed)
+            .copied();
+        if missed.is_some_and(|at| at.elapsed() < MISS_RETRY) {
+            unread.insert(feed);
+            continue;
+        }
+        let read = async {
+            let id = ContractInstanceId::from_str(&feed).map_err(|e| anyhow!("{feed}: {e}"))?;
+            match app.node.get(id).await? {
+                Some(state) => radica::extract_feed(&feed, &state).map(Some),
+                None => Ok(None),
+            }
+        };
+        let ex = match read.await {
+            Ok(Some(ex)) => {
+                app.feed_misses.lock().expect("not poisoned").remove(&feed);
+                ex
+            }
+            outcome => {
+                match outcome {
+                    Err(e) => warn!(feed, "Radica feed not read: {e:#}"),
+                    _ => info!(feed, "Radica feed not on the network"),
+                }
+                app.feed_misses
+                    .lock()
+                    .expect("not poisoned")
+                    .insert(feed.clone(), Instant::now());
+                unread.insert(feed);
+                continue;
+            }
+        };
+        for mut d in ex.docs {
+            // The feed owner's own docs (its profile, its posts) carry its opt-out.
+            let own = d.item_key == "profile" || d.item_key.starts_with("post/");
+            if own && let Some(a) = &d.author {
+                if d.noindex {
+                    opted_out.insert(a.clone());
+                } else {
+                    shown.insert(a.clone());
+                }
+            }
+            if let Some(f) = d.author.as_deref().and_then(radica::feed_id)
+                && seen.insert(f.clone())
+            {
+                queue.push(f);
+            }
+            d.item_key = format!("{feed}/{}", d.item_key);
+            d.reply_to = d.reply_to.map(|k| format!("{feed}/{k}"));
+            docs.push(d);
+        }
+    }
+    docs.retain(|d| {
+        d.author
+            .as_ref()
+            .is_some_and(|a| shown.contains(a) && !opted_out.contains(a))
+    });
+    Ok((docs, unread))
 }
 
 pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
     let name = &s.config.name;
-    let (kind, docs) = docs(data, s).await?;
+    let Read { kind, docs, unread } = docs(data, s).await?;
 
     let profiles: HashMap<&str, &Doc> = docs
         .iter()
@@ -87,7 +200,7 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
         }
         let actor = DbActor::local(&data.domain, s);
         let posts = posts.into_iter().map(|d| (&actor, d)).collect();
-        return post_all(data, &kind, posts, &[&actor], None).await;
+        return post_all(data, &kind, posts, &[&actor], None, &unread).await;
     }
 
     // Accounts by author (`None`: the group), made as authors show up.
@@ -112,6 +225,7 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
         ),
         s.config.summary.clone(),
     );
+    let before = accounts.len();
     ensure(data, s, &mut accounts, &mut taken, None, group_profile).await?;
     for author in posts.iter().filter_map(|d| d.author.as_deref()) {
         let profile = profiles.get(author);
@@ -119,6 +233,7 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
         let summary = profile
             .filter(|p| !p.text.is_empty())
             .map(|p| render_text(&p.text));
+        let avatar = profile.and_then(|p| p.attachments.first().cloned());
         ensure(
             data,
             s,
@@ -128,6 +243,9 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
             (Some(display), summary),
         )
         .await?;
+        if let Some(a) = accounts.get_mut(&Some(author.to_owned())) {
+            set_avatar(data, a, avatar.as_deref()).await?;
+        }
     }
 
     let actors: BTreeMap<Option<String>, DbActor> = accounts
@@ -136,18 +254,45 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
         .collect();
     let posts = posts.into_iter().map(|d| (&actors[&d.author], d)).collect();
     let all: Vec<&DbActor> = actors.values().collect();
-    post_all(data, &kind, posts, &all, Some(&actors[&None])).await
+    let made = actors.len() > before;
+    let result = post_all(data, &kind, posts, &all, Some(&actors[&None]), &unread).await;
+    // New Radica personas' feeds are watched from now on.
+    if made {
+        data.sources_changed.notify_one();
+    }
+    result
+}
+
+/// Keep an unclaimed account's avatar current (`raw`: see `crate::media`).
+async fn set_avatar(data: &Ctx, a: &mut db::Source, raw: Option<&str>) -> Result<()> {
+    let r = raw.and_then(crate::media::ref_of);
+    if a.persona.is_some() || a.avatar == r {
+        return Ok(());
+    }
+    if let Some(raw) = raw {
+        crate::media::add(&data.db, raw).await?;
+    }
+    data.db.set_avatar(&a.config.name, r.as_deref()).await?;
+    a.avatar = r;
+    Ok(())
 }
 
 /// Publishes `posts` (each with the account posting it), boosted by `group`
-/// when there is one, and retracts what the `accounts` posted before that is gone.
+/// when there is one, and retracts what the `accounts` posted before that is
+/// gone, unless an `unread` part prefixes its key. A reply answers the post
+/// its `reply_to` names.
 async fn post_all(
     data: &Ctx,
     kind: &str,
     posts: Vec<(&DbActor, &Doc)>,
     accounts: &[&DbActor],
     group: Option<&DbActor>,
+    unread: &HashSet<String>,
 ) -> Result<()> {
+    let by_key: HashMap<&str, &DbActor> = posts
+        .iter()
+        .map(|(a, d)| (d.item_key.as_str(), *a))
+        .collect();
     let now = Utc::now().timestamp();
     let mut problems = Vec::new();
     let mut wanted: HashSet<(String, String)> = HashSet::new();
@@ -157,10 +302,15 @@ async fn post_all(
             post: d.item_key.clone(),
             content: render(d),
             url: link(kind, &d.link),
-            in_reply_to: None,
+            in_reply_to: d.reply_to.as_deref().and_then(|k| {
+                by_key
+                    .get(k)
+                    .map(|a| ap::post_url(&data.domain, &a.key, k).to_string())
+            }),
             // Without a time: when first seen (later syncs keep it).
             published: d.ts.map_or(now, |ms| (ms / 1000) as i64),
             sensitive: d.nsfw,
+            attachments: d.attachments.clone(),
         };
         match publish(data, actor, w).await {
             Ok(Some(created)) => {
@@ -177,7 +327,12 @@ async fn post_all(
     // Gone from the contract: retracted.
     for actor in accounts {
         for p in data.db.live_posts(&actor.key).await? {
-            if !wanted.contains(&(actor.key.clone(), p.post.clone()))
+            let kept = p
+                .post
+                .split_once('/')
+                .is_some_and(|(part, _)| unread.contains(part));
+            if !kept
+                && !wanted.contains(&(actor.key.clone(), p.post.clone()))
                 && let Err(e) = retract(data, actor, &p.post).await
             {
                 problems.push(format!("retracting: {e:#}"));
@@ -318,10 +473,10 @@ fn render_text(markdown: &str) -> String {
     ammonia::clean(&html)
 }
 
-/// A website page's link, opened through the reader's own node (as feed posts are).
+/// A website page's link, opened through the public gateway (as feed posts are).
 fn link(kind: &str, link: &str) -> Option<String> {
     let rest = link.strip_prefix("freenet:")?;
-    (kind == kinds::WEBSITE).then(|| format!("http://127.0.0.1:7509/v1/contract/web/{rest}"))
+    (kind == kinds::WEBSITE).then(|| format!("{}/v1/contract/web/{rest}", crate::sync::GATEWAY))
 }
 
 /// An author without a profile: keys are shortened.
@@ -395,6 +550,8 @@ mod tests {
             nsfw: false,
             preview: None,
             media: None,
+            reply_to: None,
+            attachments: Vec::new(),
         };
         assert_eq!(
             render(&doc(DocKind::Peep, "Ada", "hi **there**<script>x</script>")),
@@ -406,7 +563,7 @@ mod tests {
         );
         assert_eq!(
             link(kinds::WEBSITE, "freenet:ID/a.html").as_deref(),
-            Some("http://127.0.0.1:7509/v1/contract/web/ID/a.html")
+            Some("https://try.freenet.org/v1/contract/web/ID/a.html")
         );
         assert_eq!(link(kinds::RIVER_ROOM, "freenet:ID/x"), None);
     }

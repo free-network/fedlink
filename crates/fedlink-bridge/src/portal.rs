@@ -590,8 +590,8 @@ pub async fn check_proofs(app: &App) -> Result<()> {
                         continue;
                     };
                     match crate::extract::docs(app, &source).await {
-                        Ok((_, d)) => {
-                            docs.insert(parent.clone(), d);
+                        Ok(read) => {
+                            docs.insert(parent.clone(), read.docs);
                         }
                         Err(e) => {
                             warn!(handle, "reading the contract for a proof: {e:#}");

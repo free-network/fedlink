@@ -64,7 +64,19 @@ The bridge detects the kind, or you pick one when detection fails.
   has one. The group account `@room@room.bridge.example.org` (an ActivityPub
   `Group`) boosts every author's posts, so one follow covers the whole
   contract; posts without an author come from the group itself.
-- Single-author contracts (a Freebird or Radica feed, a Pixie album, a
+- Radica's `directory` log (`B9yiawF7J2p7tPoRDickzgRFxFafeZHtkaGCgJBJQYZ7`)
+  mirrors all of Radica: added like any multi-user source (say as `radica`),
+  it fans out to the feed of every persona in the directory and of everyone
+  commenting on them. Each persona is `@name@radica.bridge.example.org`, with
+  their avatar; comments are replies to their post; post images are
+  attached. Personas opt out with `#noindex` in their bio (their comments on
+  others' posts go too) and take over their account by claiming it in the
+  portal, which needs no proof as the Radica key is theirs. Feeds the network
+  cannot deliver are skipped for an hour, and their posts are kept meanwhile.
+- Images (Radica's media contracts and older inline images) are served from
+  `https://bridge.example.org/media/<ref>`, only those a post or avatar
+  names.
+- Single-author contracts (a Freebird feed, a Pixie album, a
   website) are not the admin's: their owners link them to an account on
   their user subdomain in the portal. Users can only link kinds on an
   allowlist (`extract::is_user_allowed`), so new kinds stay off until listed.

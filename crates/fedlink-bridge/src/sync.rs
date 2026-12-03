@@ -146,11 +146,43 @@ async fn watched(app: &App) -> Result<Vec<ContractInstanceId>> {
         if let Some(owner) = &s.config.owner_key {
             ids.push(*fedlink_core::contract_key(&parse_key(owner)?, OUTBOX).id());
         }
+        // A Radica log's mirrored personas: their feeds.
+        if s.kind() == Some(clover_extract::kinds::RADICA_LOG) {
+            for a in app.db.accounts(&s.config.name).await? {
+                if let Some(id) = a
+                    .author
+                    .as_deref()
+                    .and_then(clover_extract::radica::feed_id)
+                {
+                    ids.push(
+                        ContractInstanceId::from_str(&id)
+                            .map_err(|e| anyhow!("Radica feed {id}: {e}"))?,
+                    );
+                }
+            }
+        }
     }
     if app.portal.is_some() {
         ids.extend(portal::watched(app).await?);
     }
     Ok(ids)
+}
+
+/// Where fediverse readers open Freenet pages: a public gateway, as they
+/// have no node of their own.
+pub const GATEWAY: &str = "https://try.freenet.org";
+
+/// `text` with links into a local node (`localhost:7509`, `127.0.0.1:7509`)
+/// pointing at [`GATEWAY`] instead.
+pub fn public_links(text: &str) -> String {
+    [
+        "http://localhost:7509",
+        "http://127.0.0.1:7509",
+        "https://localhost:7509",
+        "https://127.0.0.1:7509",
+    ]
+    .iter()
+    .fold(text.to_owned(), |t, local| t.replace(local, GATEWAY))
 }
 
 /// A post a source wants published.
@@ -161,6 +193,8 @@ pub struct Wanted {
     pub in_reply_to: Option<String>,
     pub published: i64,
     pub sensitive: bool,
+    /// Media contract ids and `data:` image URIs (see `crate::media`).
+    pub attachments: Vec<String>,
 }
 
 /// Publish what is new, changed or retracted in one source; carry out its commands.
@@ -181,6 +215,7 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
                 in_reply_to: None,
                 published: p.published,
                 sensitive: false,
+                attachments: Vec::new(),
             })),
             Err(e) => problems.push(format!("site: {e:#}")),
         }
@@ -229,6 +264,7 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
                         in_reply_to,
                         published: entry.at as i64,
                         sensitive: false,
+                        attachments: Vec::new(),
                     });
                     continue;
                 }
@@ -274,8 +310,8 @@ async fn site_posts(data: &Ctx, site: &str, path: &str) -> Result<Vec<fedlink_ex
         .await?
         .with_context(|| format!("site {site} is not on the network"))?;
     let mut posts = fedlink_extract::parse_feed(&fedlink_extract::file_in_website(&state, path)?)?;
-    // Relative links point into the site: make them links a reader's own node can open.
-    let base = url::Url::parse(&format!("http://127.0.0.1:7509/v1/contract/web/{site}/"))?;
+    // Relative links point into the site: make them links the gateway opens.
+    let base = url::Url::parse(&format!("{GATEWAY}/v1/contract/web/{site}/"))?;
     for p in &mut posts {
         p.url = p
             .url
@@ -312,12 +348,17 @@ pub async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<Option<db
     let post = db::Post {
         ap_id: ap::post_url(&data.domain, name, &w.post).to_string(),
         post: w.post,
-        content: w.content,
-        url: w.url,
+        content: public_links(&w.content),
+        url: w.url.as_deref().map(public_links),
         in_reply_to: w.in_reply_to,
         published: w.published,
         deleted: false,
         sensitive: w.sensitive,
+        attachments: w
+            .attachments
+            .iter()
+            .filter_map(|a| crate::media::ref_of(a))
+            .collect(),
     };
     let kind = match &existing {
         None => "Create",
@@ -326,12 +367,14 @@ pub async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<Option<db
             if old.content == post.content
                 && old.in_reply_to == post.in_reply_to
                 && old.url == post.url
-                && old.sensitive == post.sensitive =>
+                && old.sensitive == post.sensitive
+                && old.attachments == post.attachments =>
         {
             return Ok(None);
         }
         Some(_) => "Update",
     };
+    crate::media::add_all(&data.db, &w.attachments).await?;
     data.db.upsert_post(name, &post).await?;
     ap::send_post(data, actor, kind, &post).await?;
     info!(source = %name, post = %post.post, "{kind}");
@@ -407,4 +450,17 @@ async fn publish_dirty(app: &App) -> Result<()> {
         info!(source = %name, entries = log.entries.len(), "inbox published");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn local_links_go_to_the_gateway() {
+        assert_eq!(
+            super::public_links(
+                r#"<a href="http://127.0.0.1:7509/v1/contract/web/X/">x</a> http://localhost:7509/v1/a"#
+            ),
+            r#"<a href="https://try.freenet.org/v1/contract/web/X/">x</a> https://try.freenet.org/v1/a"#
+        );
+    }
 }

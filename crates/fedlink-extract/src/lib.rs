@@ -36,6 +36,8 @@ pub fn is_index(kind: &str) -> bool {
             | kinds::FREEBIRD_DIRECTORY
             | kinds::ATLAS_INDEX
             | kinds::ASOCIAL_STORE
+            // Fans out to every author's feed (the bridge's `extract.rs`).
+            | kinds::RADICA_LOG
     )
 }
 
@@ -47,7 +49,6 @@ pub fn is_user_allowed(kind: &str) -> bool {
         kinds::WEBSITE
             | kinds::DELTA_SITE
             | kinds::FREEBIRD_FEED
-            | kinds::RADICA_FEED
             | kinds::PIXIE_ALBUM
             | kinds::PIXIE_IMAGE
     )

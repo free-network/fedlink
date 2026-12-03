@@ -6,6 +6,7 @@ mod ap;
 mod db;
 mod extract;
 mod home;
+mod media;
 mod moderation;
 mod portal;
 mod probe;
@@ -115,6 +116,9 @@ pub struct App {
     pub moderator: Option<moderation::Moderator>,
     /// What each device's response shard last held (`portal::refresh_responses`).
     pub responses: tokio::sync::Mutex<std::collections::HashMap<String, portal::Written>>,
+    /// Radica feeds the network did not deliver, and when to try them again
+    /// (`extract::radica_docs`).
+    pub feed_misses: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 pub type Ctx = activitypub_federation::config::Data<Arc<App>>;
@@ -164,6 +168,7 @@ async fn main() -> Result<()> {
         inbox_changed: Notify::new(),
         portal: config.portal.clone(),
         responses: Default::default(),
+        feed_misses: Default::default(),
         moderator: match &config.moderation {
             Some(m) => Some(moderation::Moderator::new(m).context("[moderation]")?),
             None => None,

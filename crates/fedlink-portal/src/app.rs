@@ -495,7 +495,7 @@ impl SourceKind {
                 "A website's feed plus an owner outbox on the same account: feed entries go out automatically, and you can post, follow and delete on top of them."
             }
             Self::Contract => {
-                "Something of yours that already lives on Freenet: a Freebird or Radica feed, a Pixie album, or a website. The bridge reads its posts directly, no feed file needed. Give its contract id; only single-author contracts can be linked here."
+                "Something of yours that already lives on Freenet: a Freebird feed, a Pixie album, or a website. The bridge reads its posts directly, no feed file needed. Give its contract id; only single-author contracts can be linked here. Radica personas are mirrored already: claim yours instead."
             }
         }
     }
@@ -906,7 +906,7 @@ fn Wizard(
                 }
                 if kind() == SourceKind::Contract {
                     label { "Contract of yours"
-                        span { class: "hint", "A Freebird or Radica feed, a Pixie album, a website" }
+                        span { class: "hint", "A Freebird feed, a Pixie album, a website" }
                         input { r#type: "text", value: "{contract}", oninput: move |e| contract.set(e.value()) }
                     }
                 }
