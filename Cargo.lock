@@ -2224,6 +2224,7 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "feed-rs",
  "freenet-fedlink-core",
+ "lzma-rust2",
  "tar",
  "xz2",
 ]

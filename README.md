@@ -161,6 +161,20 @@ then checks that posts arrive, that replies, likes and the user's own posts
 reach the Freenet inbox, that the bridge can follow back, and that deletes and
 unfollows work.
 
+## Testing a source
+
+`fedlink-bridge test` reads sources from a node with the same code the
+portal and the bridge use, and says whether they can be linked:
+
+```sh
+fedlink-bridge test --contract <id>                 # kind, linkable?, and for a website every feed inside it
+fedlink-bridge test --site <id> --feed feed.xml     # one website feed
+fedlink-bridge test --owner <public key>            # an owner outbox
+fedlink-bridge test --node ws://127.0.0.1:7611/v1/contract/command?encodingProtocol=native --contract <id>
+```
+
+It exits non-zero when a source does not work.
+
 ## Owner CLI
 
 ```sh

@@ -7,6 +7,7 @@ mod db;
 mod extract;
 mod home;
 mod portal;
+mod probe;
 mod sync;
 
 use std::net::SocketAddr;
@@ -28,6 +29,14 @@ struct Cli {
     /// Configuration file.
     #[arg(long, short, env = "FEDLINK_CONFIG", default_value = "fedlink.toml")]
     config: PathBuf,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Test sources against a node, as the portal does before linking them.
+    Test(probe::Test),
 }
 
 /// The infrastructure; sources are managed in the admin UI.
@@ -105,6 +114,9 @@ async fn main() -> Result<()> {
         )
         .init();
     let cli = Cli::parse();
+    if let Some(Command::Test(t)) = cli.command {
+        return probe::run(t).await;
+    }
     let text = std::fs::read_to_string(&cli.config)
         .with_context(|| format!("reading {}", cli.config.display()))?;
     let config: Config =

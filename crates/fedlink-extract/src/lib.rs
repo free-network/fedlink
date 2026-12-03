@@ -70,6 +70,56 @@ pub fn file_in_website(state: &[u8], path: &str) -> Result<Vec<u8>> {
         .with_context(|| format!("the website has no file {want}"))
 }
 
+/// The paths of the files in a website contract's state.
+pub fn website_files(state: &[u8]) -> Result<Vec<String>> {
+    let section = |at: usize| -> Result<(usize, usize)> {
+        let len: [u8; 8] = state
+            .get(at..at + 8)
+            .and_then(|b| b.try_into().ok())
+            .context("not a website: state too short")?;
+        Ok((at + 8, usize::try_from(u64::from_be_bytes(len))?))
+    };
+    let (meta_at, meta_len) = section(0)?;
+    let (web_at, web_len) = section(meta_at.checked_add(meta_len).context("bad length")?)?;
+    let web = state
+        .get(web_at..web_at.checked_add(web_len).context("bad length")?)
+        .context("not a website: archive truncated")?;
+    let mut tar = tar::Archive::new(lzma_rust2::XzReader::new(web, true));
+    let mut files = Vec::new();
+    for entry in tar.entries().context("reading the website archive")? {
+        let entry = entry.context("reading the website archive")?;
+        if entry.header().entry_type().is_file() {
+            files.push(
+                entry
+                    .path()?
+                    .to_string_lossy()
+                    .trim_start_matches("./")
+                    .to_string(),
+            );
+        }
+    }
+    Ok(files)
+}
+
+/// The files of a website that look like feeds (RSS, Atom, JSON Feed), each
+/// tested as [`check_website`] would.
+pub fn feeds_in_website(state: &[u8]) -> Result<Vec<(String, Result<Found>)>> {
+    Ok(website_files(state)?
+        .into_iter()
+        .filter(|p| {
+            let l = p.to_lowercase();
+            l.ends_with(".xml") && !l.ends_with("sitemap.xml")
+                || l.ends_with(".rss")
+                || l.ends_with(".atom")
+                || l.ends_with("feed.json")
+        })
+        .map(|p| {
+            let found = check_website(state, &p);
+            (p, found)
+        })
+        .collect())
+}
+
 /// Posts of an RSS, Atom or JSON feed.
 pub fn parse_feed(bytes: &[u8]) -> Result<Vec<FeedPost>> {
     let feed = feed_rs::parser::parse(bytes).context("parsing the feed")?;
@@ -108,6 +158,61 @@ fn escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// HTML character references in text: numeric ones and the named ones feeds
+/// use most. ponytail: other named references stay as they are.
+fn decode(text: &str) -> String {
+    const NAMED: &[(&str, &str)] = &[
+        ("lt", "<"),
+        ("gt", ">"),
+        ("quot", "\""),
+        ("apos", "'"),
+        ("amp", "&"),
+        ("nbsp", " "),
+        ("ldquo", "\u{201c}"),
+        ("rdquo", "\u{201d}"),
+        ("lsquo", "\u{2018}"),
+        ("rsquo", "\u{2019}"),
+        ("hellip", "\u{2026}"),
+        ("mdash", "\u{2014}"),
+        ("ndash", "\u{2013}"),
+    ];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(end) = rest
+            .char_indices()
+            .take(12)
+            .find(|(_, c)| *c == ';')
+            .map(|(i, _)| i)
+        else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let name = &rest[1..end];
+        let num = name
+            .strip_prefix("#x")
+            .or_else(|| name.strip_prefix("#X"))
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .or_else(|| name.strip_prefix('#').and_then(|d| d.parse().ok()))
+            .and_then(char::from_u32);
+        match (num, NAMED.iter().find(|(n, _)| *n == name)) {
+            (Some(c), _) => out.push(c),
+            (None, Some((_, v))) => out.push_str(v),
+            (None, None) => {
+                out.push('&');
+                rest = &rest[1..];
+                continue;
+            }
+        }
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Text of some HTML, shortened: what a test shows of a post.
 fn snippet(html: &str) -> String {
     let mut text = String::new();
@@ -123,15 +228,7 @@ fn snippet(html: &str) -> String {
             _ => {}
         }
     }
-    let text = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&");
+    let text = decode(&text.split_whitespace().collect::<Vec<_>>().join(" "));
     match text.char_indices().nth(80) {
         Some((i, _)) => format!("{}…", &text[..i]),
         None => text,
@@ -291,6 +388,14 @@ mod tests {
         assert!(file_in_website(&state, "missing.xml").is_err());
         assert!(file_in_website(&state[..10], "feed.xml").is_err());
 
+        assert_eq!(
+            website_files(&state).unwrap(),
+            vec!["index.html", "feed.xml"]
+        );
+        let feeds = feeds_in_website(&state).unwrap();
+        assert_eq!(feeds.len(), 1);
+        assert_eq!(feeds[0].0, "feed.xml");
+        assert!(feeds[0].1.is_ok());
         let found = check_website(&state, "feed.xml").unwrap();
         assert_eq!(
             found,
@@ -306,6 +411,15 @@ mod tests {
         assert!(
             check_website(&empty, "feed.xml").is_err(),
             "a feed without posts fails"
+        );
+    }
+
+    #[test]
+    fn entities() {
+        assert_eq!(decode("&äöüäöüäöü end"), "&äöüäöüäöü end", "multibyte text");
+        assert_eq!(
+            decode("a &ldquo;b&rdquo; &amp; c&#39;s &#x41; &bogus; & d"),
+            "a \u{201c}b\u{201d} & c's A &bogus; & d"
         );
     }
 

@@ -95,6 +95,10 @@ undo.
 
 ## Tests
 
+- Is a contract or feed usable? `cargo run -p fedlink-bridge -- test --contract <id>`
+  (also `--site <id> --feed <path>`, `--owner <key>`, `--node <ws url>`): kind,
+  whether a user can link it, and every feed file inside a website.
+
 - `cargo test --workspace` (in `nix develop`); Postgres: `FEDLINK_TEST_DATABASE=postgres://… cargo test -p fedlink-bridge db::`.
 - A throwaway node, nothing on the real network:
   `freenet local --ws-api-port 7611 --config-dir <tmp>/config --data-dir <tmp>/data`,
