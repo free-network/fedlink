@@ -5,8 +5,8 @@
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fedlink_core::delegate::{Request as Ask, Response as Reply};
 use fedlink_core::portal::{
-    Answer, MetaState, Outcome, PersonaState, REQUESTS, Registration, Request, STATE, Sealed,
-    meta_params, meta_pointer_id, meta_pointer_params, responses_name,
+    ACCOUNT_PREFIX, Answer, DEVICES, MetaState, Outcome, PersonaState, REQUESTS, Registration,
+    Request, SUBDOMAIN, Sealed, meta_params, meta_pointer_id, meta_pointer_params, responses_name,
 };
 use fedlink_core::{CONTRACT_WASM, Entry, Log, params, parse_key, read, write};
 use fedlink_meta_contract::MetaDelta;
@@ -364,6 +364,22 @@ impl Portal {
         Ok(entry)
     }
 
+    /// Watches this device's response shard: `changes` yields when the
+    /// bridge rewrites it. Call again now and then: a lost connection ends it.
+    pub async fn watch(&self, id: &Identity) -> Result<(), String> {
+        let name = responses_name(&id.app().verifying_key());
+        self.site
+            .subscribe(*fedlink_core::contract_key(&self.bridge, &name).id())
+            .await
+    }
+
+    pub fn changes(
+        &self,
+    ) -> futures::channel::mpsc::UnboundedReceiver<freenet_stdlib::prelude::ContractInstanceId>
+    {
+        self.site.changes()
+    }
+
     /// The persona as the bridge sees it, and every request of the persona
     /// (from any of its sign-ins) with its outcome (`None`: not answered yet),
     /// newest first.
@@ -386,11 +402,25 @@ impl Portal {
             .unwrap_or_default();
         let (_, responses) =
             read::<Sealed>(&state, &self.bridge, &name).map_err(|e| e.to_string())?;
-        let mut persona = None;
+        // The persona's state comes in parts; any part makes it known.
+        let mut persona: Option<PersonaState> = None;
         let mut list = Vec::new();
         for e in responses.entries {
-            if e.id == STATE {
-                persona = e.item.open::<PersonaState>(&app, &self.bridge).ok();
+            let open = |e: &Entry<Sealed>| e.item.open::<serde_json::Value>(&app, &self.bridge);
+            if e.id == SUBDOMAIN {
+                persona.get_or_insert_default().subdomain = open(&e)
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .flatten();
+            } else if e.id == DEVICES {
+                persona.get_or_insert_default().devices = open(&e)
+                    .ok()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+            } else if e.id.starts_with(ACCOUNT_PREFIX) {
+                if let Some(a) = open(&e).ok().and_then(|v| serde_json::from_value(v).ok()) {
+                    persona.get_or_insert_default().accounts.push(a);
+                }
             } else if let Ok(a) = e.item.open::<Answer>(&app, &self.bridge) {
                 list.push((e.at, e.id, a.request, Some(a.outcome)));
             }

@@ -2255,6 +2255,7 @@ dependencies = [
  "freenet-fedlink-site",
  "freenet-migrate",
  "freenet-stdlib 0.12.2",
+ "futures",
  "gloo-net",
  "hex",
  "js-sys",

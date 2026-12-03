@@ -88,7 +88,11 @@ pub fn App() -> Element {
         }
         identity.set(Some(id.clone()));
         phase.set(Phase::Ready);
+        // The bridge pushes changes to this device's response shard.
+        let mut changes = p.changes();
         loop {
+            // Again each round: a lost connection ends a subscription.
+            let _ = p.watch(&id).await;
             match p.meta().await {
                 Ok((_, _, m)) => config.set(Some(m.config.config)),
                 Err(e) => notice.set(Some(e)),
@@ -127,6 +131,11 @@ pub fn App() -> Element {
             let before = *poke.peek();
             for _ in 0..if waiting { 3 } else { 20 } {
                 sleep(1000).await;
+                // Pushed by the bridge: refresh now.
+                if changes.try_recv().is_ok() {
+                    while changes.try_recv().is_ok() {}
+                    break;
+                }
                 if *poke.peek() != before {
                     break;
                 }

@@ -51,10 +51,12 @@ pub async fn run(data: Ctx, every: Duration) {
             }
             Err(e) => warn!("listing sources: {e:#}"),
         }
-        if let Some(dir) = &data.portal
-            && let Err(e) = portal::sync(&data, dir).await
-        {
-            warn!("portal: {e:#}");
+        if let Some(dir) = &data.portal {
+            if let Err(e) = portal::sync(&data, dir).await {
+                warn!("portal: {e:#}");
+            }
+            // Post and follower counts may have moved: devices hear of it.
+            data.inbox_changed.notify_one();
         }
         tokio::select! {
             _ = tokio::time::sleep(every) => {}
@@ -368,7 +370,7 @@ pub async fn publish_inboxes(app: Arc<App>) {
             warn!("publishing inboxes: {e:#}");
         }
         if app.portal.is_some()
-            && let Err(e) = portal::publish_responses(&app).await
+            && let Err(e) = portal::refresh_responses(&app).await
         {
             warn!("publishing portal responses: {e:#}");
         }

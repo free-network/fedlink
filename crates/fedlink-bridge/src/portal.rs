@@ -16,9 +16,9 @@ use chrono::Utc;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fedlink_core::admin::SourceConfig;
 use fedlink_core::portal::{
-    Answer, Config, Device, MetaState, Outcome, OwnedAccount, PersonaState, REQUESTS, Registration,
-    Request, STATE, Sealed, SignedConfig, SourceSpec, meta_params, meta_pointer_params,
-    meta_pointer_state, portal_outbox_name, responses_name,
+    Answer, Config, DEVICES, Device, MetaState, Outcome, OwnedAccount, PersonaState, REQUESTS,
+    Registration, Request, SUBDOMAIN, Sealed, SignedConfig, SourceSpec, account_entry, meta_params,
+    meta_pointer_params, meta_pointer_state, portal_outbox_name, responses_name,
 };
 use fedlink_core::{Entry, Log, contract_key, key_to_string, parse_key};
 use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
@@ -91,19 +91,8 @@ pub async fn auto_approve(db: &db::Db) -> Result<bool> {
     Ok(db.setting("auto_approve").await?.as_deref() == Some("1"))
 }
 
-/// The shape of what response shards hold ([`PersonaState`], [`Answer`]).
-/// Raise it when that changes: every shard is then written again.
-const RESPONSES_FORMAT: &str = "2";
-
 /// Publishes what changed, reads new registrations and requests.
 pub async fn sync(app: &App, dir: &Path) -> Result<()> {
-    if app.db.setting("responses_format").await?.as_deref() != Some(RESPONSES_FORMAT) {
-        app.db.touch_all_responses().await?;
-        app.db
-            .set_setting("responses_format", RESPONSES_FORMAT)
-            .await?;
-        app.inbox_changed.notify_one();
-    }
     publish(app, dir).await?;
     registrations(app).await?;
     requests(app).await
@@ -830,38 +819,96 @@ async fn owned(app: &App, persona: &str, handle: &str) -> Result<Result<db::Sour
     })
 }
 
-/// Writes every out-of-date response shard.
-pub async fn publish_responses(app: &App) -> Result<()> {
-    for (app_key, persona, last_version, change) in app.db.dirty_responses().await? {
+/// One device's response entries as last written: id -> (JSON, sealed entry).
+pub type Written = HashMap<String, (String, Entry<Sealed>)>;
+
+/// The entries a device should see now: every request of its persona with
+/// its outcome, and the persona's state, one entry per part.
+async fn entries(app: &App, persona: &str) -> Result<Vec<(String, u64, serde_json::Value)>> {
+    let now = Utc::now().timestamp() as u64;
+    let mut out = Vec::new();
+    for r in app.db.requests_of_persona(persona).await? {
+        let Ok(request) = serde_json::from_str::<Request>(&r.request) else {
+            continue; // unreadable when it came in
+        };
+        let answer = Answer {
+            request,
+            outcome: serde_json::from_str(&r.outcome)?,
+        };
+        out.push((r.id, r.at as u64, serde_json::to_value(answer)?));
+    }
+    let state = persona_state(app, persona).await?;
+    out.push((
+        SUBDOMAIN.into(),
+        now,
+        serde_json::to_value(&state.subdomain)?,
+    ));
+    out.push((DEVICES.into(), now, serde_json::to_value(&state.devices)?));
+    for a in state.accounts {
+        out.push((account_entry(&a.name), now, serde_json::to_value(&a)?));
+    }
+    Ok(out)
+}
+
+/// The log to write for `fresh`, reusing `written` entries whose JSON did not
+/// change (same bytes, same time); `None` when nothing changed.
+fn delta(
+    written: &Written,
+    fresh: Vec<(String, u64, serde_json::Value)>,
+    mut seal: impl FnMut(&serde_json::Value) -> Sealed,
+) -> Option<(Written, Log<Sealed>)> {
+    let fresh: Vec<(String, u64, serde_json::Value, String)> = fresh
+        .into_iter()
+        .map(|(id, at, v)| {
+            let json = v.to_string();
+            (id, at, v, json)
+        })
+        .collect();
+    let unchanged = fresh.len() == written.len()
+        && fresh
+            .iter()
+            .all(|(id, _, _, json)| written.get(id).is_some_and(|(old, _)| old == json));
+    if unchanged {
+        return None;
+    }
+    let mut next = Written::new();
+    let mut log = Log::default();
+    for (id, at, value, json) in fresh {
+        let entry = match written.get(&id) {
+            Some((old, entry)) if *old == json => entry.clone(),
+            _ => Entry {
+                id: id.clone(),
+                at,
+                item: seal(&value),
+            },
+        };
+        log.entries.push(entry.clone());
+        next.insert(id, (json, entry));
+    }
+    Some((next, log))
+}
+
+/// Pushes what changed to every linked device: post and follower counts,
+/// another device's requests, a new device. Each shard is rewritten only
+/// when one of its entries changed. Unlinked devices get nothing.
+///
+/// ponytail: every device's entries are recomputed on each call; cache per
+/// persona if there are many devices.
+pub async fn refresh_responses(app: &App) -> Result<()> {
+    let mut cache = app.responses.lock().await;
+    for (app_key, persona, _) in app.db.app_keys().await? {
         let vk = parse_key(&app_key)?;
+        let fresh = entries(app, &persona).await?;
+        let written = cache.get(&app_key).cloned().unwrap_or_default();
         let key = &app.inbox_key;
-        let mut log = Log::<Sealed>::default();
-        // Every request of the persona, whichever app key sent it.
-        for r in app.db.requests_of_persona(&persona).await? {
-            let Ok(request) = serde_json::from_str::<Request>(&r.request) else {
-                continue; // unreadable when it came in
-            };
-            let answer = Answer {
-                request,
-                outcome: serde_json::from_str(&r.outcome)?,
-            };
-            let item = Sealed::seal(&answer, key, &vk, fedlink_core::node::random());
-            log.entries.push(Entry {
-                id: r.id,
-                at: r.at as u64,
-                item,
-            });
-        }
-        let state = persona_state(app, &persona).await?;
-        let item = Sealed::seal(&state, key, &vk, fedlink_core::node::random());
-        log.entries.push(Entry {
-            id: STATE.into(),
-            at: Utc::now().timestamp() as u64,
-            item,
-        });
-        let version = Utc::now().timestamp_millis().max(last_version + 1);
+        let Some((next, log)) = delta(&written, fresh, |v| {
+            Sealed::seal(v, key, &vk, fedlink_core::node::random())
+        }) else {
+            continue;
+        };
         let shard = responses_name(&vk);
-        let bytes = fedlink_core::write(&log, &app.inbox_key, &shard, version as u64)?;
+        let version = Utc::now().timestamp_millis() as u64;
+        let bytes = fedlink_core::write(&log, &app.inbox_key, &shard, version)?;
         app.node
             .put(
                 fedlink_core::CONTRACT_WASM,
@@ -869,8 +916,18 @@ pub async fn publish_responses(app: &App) -> Result<()> {
                 bytes,
             )
             .await?;
-        app.db.responses_written(&app_key, version, change).await?;
-        info!(app_key, entries = log.entries.len(), "responses published");
+        let changed = log
+            .entries
+            .iter()
+            .filter(|e| written.get(&e.id).is_none_or(|(_, old)| old.item != e.item))
+            .count();
+        info!(
+            app_key,
+            entries = log.entries.len(),
+            changed,
+            "responses published"
+        );
+        cache.insert(app_key, next);
     }
     Ok(())
 }
@@ -949,6 +1006,56 @@ mod tests {
         assert!(author_is_persona(&hex_key, &persona), "Radica's hex");
         assert!(!author_is_persona("Ada", &persona));
         assert!(!author_is_persona(&hex_key, "not a key"));
+    }
+
+    #[test]
+    fn deltas_keep_unchanged_entries() {
+        let v = |n: i64| serde_json::json!({ "posts": n });
+        let mut sealed = 0;
+        let seal = |_: &serde_json::Value| {
+            sealed += 1;
+            Sealed {
+                nonce: [sealed as u8; 24],
+                data: vec![],
+            }
+        };
+        let fresh = |a, b| {
+            vec![
+                ("account:a".to_string(), 1, v(a)),
+                ("account:b".to_string(), 1, v(b)),
+            ]
+        };
+        let (written, log) = delta(&Written::new(), fresh(1, 1), seal).unwrap();
+        assert_eq!(log.entries.len(), 2);
+        let mut sealed = 10;
+        let seal = |_: &serde_json::Value| {
+            sealed += 1;
+            Sealed {
+                nonce: [sealed as u8; 24],
+                data: vec![],
+            }
+        };
+        assert!(
+            delta(&written, fresh(1, 1), seal).is_none(),
+            "nothing changed"
+        );
+        let (_, log) = delta(&written, fresh(1, 2), |_| Sealed {
+            nonce: [99; 24],
+            data: vec![],
+        })
+        .unwrap();
+        assert_eq!(
+            log.entries[0].item, written["account:a"].1.item,
+            "a is kept as it was"
+        );
+        assert_eq!(log.entries[1].item.nonce, [99; 24], "b is sealed anew");
+        let (_, log) = delta(
+            &written,
+            vec![("account:a".to_string(), 1, v(1))],
+            |_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(log.entries.len(), 1, "a removed entry changes the shard");
     }
 
     #[test]

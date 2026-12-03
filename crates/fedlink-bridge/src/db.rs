@@ -971,50 +971,12 @@ impl Db {
             .collect::<Result<_, _>>()?)
     }
 
-    /// Marks every response shard out of date.
-    pub async fn touch_all_responses(&self) -> Result<()> {
-        sqlx::query("UPDATE app_keys SET response_change = response_change + 1")
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
     /// Marks the response shards of a persona's app keys out of date.
     pub async fn touch_persona(&self, persona: &str) -> Result<()> {
         sqlx::query("UPDATE app_keys SET response_change = response_change + 1 WHERE persona = $1")
             .bind(persona)
             .execute(&self.pool)
             .await?;
-        Ok(())
-    }
-
-    /// (app key, persona, version written, change to write) of out-of-date response shards.
-    pub async fn dirty_responses(&self) -> Result<Vec<(String, String, i64, i64)>> {
-        let rows = sqlx::query("SELECT app_key, persona, response_version, response_change FROM app_keys WHERE response_change > response_published AND unlinked = 0")
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .iter()
-            .map(|r| {
-                Ok((
-                    r.try_get("app_key")?,
-                    r.try_get("persona")?,
-                    r.try_get("response_version")?,
-                    r.try_get("response_change")?,
-                ))
-            })
-            .collect::<Result<_, sqlx::Error>>()?)
-    }
-
-    pub async fn responses_written(&self, app_key: &str, version: i64, change: i64) -> Result<()> {
-        sqlx::query(
-            "UPDATE app_keys SET response_version = $2, response_published = $3 WHERE app_key = $1",
-        )
-        .bind(app_key)
-        .bind(version)
-        .bind(change)
-        .execute(&self.pool)
-        .await?;
         Ok(())
     }
 }
@@ -1190,10 +1152,6 @@ mod tests {
             "subdomains are unique"
         );
 
-        // Every app key starts out with its (empty) responses to publish.
-        assert_eq!(db.dirty_responses().await.unwrap().len(), 3);
-        db.responses_written("app1", 5, 1).await.unwrap();
-        assert_eq!(db.dirty_responses().await.unwrap().len(), 2);
         let r = PortalRequest {
             app_key: "app1".into(),
             id: "r1".into(),
@@ -1205,11 +1163,6 @@ mod tests {
         db.add_request(&r).await.unwrap();
         assert!(db.has_request("app1", "r1").await.unwrap());
         assert_eq!(db.pending_requests().await.unwrap(), vec![r]);
-        let dirty = db.dirty_responses().await.unwrap();
-        assert!(
-            dirty.iter().any(|d| d.0 == "app1" && d.2 == 5),
-            "a request changes the persona's responses"
-        );
         db.set_outcome(
             "app1",
             "r1",

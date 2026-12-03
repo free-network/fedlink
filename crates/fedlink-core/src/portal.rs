@@ -11,8 +11,10 @@
 //!   [`Sealed`] entries, encrypted between the app key and the bridge key
 //!   (X25519 of the two ed25519 keys). Every app key of a persona gets the
 //!   same answers: an [`Answer`] per request of any of them (entry id = the
-//!   request's), and the entry [`STATE`], the persona's [`PersonaState`]. So
-//!   signing in again shows the same subdomain, accounts and requests.
+//!   request's), plus the persona's state split into entries
+//!   ([`SUBDOMAIN`], [`DEVICES`], [`account_entry`]). The bridge rewrites a
+//!   shard only when an entry changed, and keeps unchanged entries as they
+//!   were. So signing in again shows the same subdomain, accounts and requests.
 //!
 //! Credentials are opaque here: `viso-auth` (AGPL) parses and checks them in
 //! the contract, the bridge and the portal.
@@ -33,8 +35,16 @@ pub const REQUESTS: &str = "fedlink/requests";
 pub fn portal_outbox_name(account: &str) -> String {
     format!("fedlink/outbox/{account}")
 }
-/// Response entry holding the persona's [`PersonaState`].
-pub const STATE: &str = "state";
+/// Response entries of the persona's state, one per part so a change
+/// rewrites only its part: the subdomain (`Option<String>`), the devices
+/// (`Vec<Device>`), and one per account ([`account_entry`], an [`OwnedAccount`]).
+pub const SUBDOMAIN: &str = "subdomain";
+pub const DEVICES: &str = "devices";
+pub const ACCOUNT_PREFIX: &str = "account:";
+
+pub fn account_entry(name: &str) -> String {
+    format!("{ACCOUNT_PREFIX}{name}")
+}
 /// Domain tags of the signatures in the meta contract.
 const CONFIG_DOMAIN: &[u8] = b"fedlink-meta/config-v1";
 const REGISTER_DOMAIN: &[u8] = b"fedlink-meta/register-v1";
@@ -277,7 +287,8 @@ pub struct Answer {
     pub outcome: Outcome,
 }
 
-/// The persona as the bridge sees it: the [`STATE`] response entry.
+/// The persona as the bridge sees it, put together from the
+/// [`SUBDOMAIN`], [`DEVICES`] and [`account_entry`] response entries.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct PersonaState {
     pub subdomain: Option<String>,

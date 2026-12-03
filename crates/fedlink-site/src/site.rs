@@ -77,6 +77,30 @@ impl Site {
         }
     }
 
+    /// Subscribes to a contract: [`Site::changes`] yields its id when it changes.
+    /// A lost connection ends subscriptions: subscribe again now and then.
+    pub async fn subscribe(&self, id: ContractInstanceId) -> Result<(), String> {
+        let answer = self
+            .node
+            .request(ClientRequest::ContractOp(ContractRequest::Subscribe {
+                key: id,
+                summary: None,
+            }))
+            .await;
+        match answer {
+            Ok(HostResponse::ContractResponse(ContractResponse::SubscribeResponse {
+                subscribed: true,
+                ..
+            })) => Ok(()),
+            other => Err(unexpected("SUBSCRIBE", other)),
+        }
+    }
+
+    /// Ids of subscribed contracts as they change.
+    pub fn changes(&self) -> futures::channel::mpsc::UnboundedReceiver<ContractInstanceId> {
+        self.node.changes()
+    }
+
     /// A contract's state; `None` if the network does not have it.
     pub async fn get(&self, id: ContractInstanceId) -> Result<Option<Vec<u8>>, String> {
         let answer = self

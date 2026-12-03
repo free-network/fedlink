@@ -7,8 +7,11 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use freenet_stdlib::client_api::{ClientError, ClientRequest, ErrorKind, HostResponse, WebApi};
-use futures::channel::oneshot;
+use freenet_stdlib::client_api::{
+    ClientError, ClientRequest, ContractResponse, ErrorKind, HostResponse, WebApi,
+};
+use freenet_stdlib::prelude::ContractInstanceId;
+use futures::channel::{mpsc, oneshot};
 use futures::future::{Either, select};
 use futures::lock::Mutex;
 use wasm_bindgen::JsValue;
@@ -34,10 +37,23 @@ struct Shared {
     lost: Cell<bool>,
     /// Bumped per connection, so a replaced socket's callbacks do nothing.
     current: Cell<u64>,
+    /// Where update notifications of subscribed contracts go.
+    changed: RefCell<Option<mpsc::UnboundedSender<ContractInstanceId>>>,
 }
 
 impl Shared {
     fn answer(&self, a: Answer) {
+        // A subscribed contract changed: not an answer to a request.
+        if let Ok(HostResponse::ContractResponse(ContractResponse::UpdateNotification {
+            key,
+            ..
+        })) = &a
+        {
+            if let Some(tx) = &*self.changed.borrow() {
+                let _ = tx.unbounded_send(*key.id());
+            }
+            return;
+        }
         if let Some(tx) = self.waiting.borrow_mut().take() {
             let _ = tx.send(a);
         }
@@ -51,6 +67,14 @@ pub struct Node {
 }
 
 impl Node {
+    /// The ids of subscribed contracts as they change. A new call replaces
+    /// the previous receiver.
+    pub fn changes(&self) -> mpsc::UnboundedReceiver<ContractInstanceId> {
+        let (tx, rx) = mpsc::unbounded();
+        *self.shared.changed.borrow_mut() = Some(tx);
+        rx
+    }
+
     pub async fn request(&self, req: ClientRequest<'static>) -> Answer {
         let mut api = self.api.lock().await;
         if api.is_none() || self.shared.lost.get() {

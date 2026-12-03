@@ -101,6 +101,8 @@ pub struct App {
     pub inbox_changed: Notify,
     /// The portal's built files, if the bridge publishes a portal.
     pub portal: Option<PathBuf>,
+    /// What each device's response shard last held (`portal::refresh_responses`).
+    pub responses: tokio::sync::Mutex<std::collections::HashMap<String, portal::Written>>,
 }
 
 pub type Ctx = activitypub_federation::config::Data<Arc<App>>;
@@ -136,6 +138,7 @@ async fn main() -> Result<()> {
         sources_changed: Notify::new(),
         inbox_changed: Notify::new(),
         portal: config.portal.clone(),
+        responses: Default::default(),
     });
 
     let federation = FederationConfig::builder()
