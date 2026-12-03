@@ -166,10 +166,30 @@ pub fn App() -> Element {
         },
         Phase::Ready => {
             let state = me().unwrap_or_default();
+            // A subdomain request still unanswered or waiting for the admin.
+            let asking = requests().into_iter().find_map(|(_, r, o)| match (r, o) {
+                (Request::ClaimSubdomain { name }, None) => Some((name, false)),
+                (Request::ClaimSubdomain { name }, Some(Outcome::Pending)) => Some((name, true)),
+                _ => None,
+            });
             rsx! {
-                match state.subdomain.clone() {
-                    None => rsx! { ClaimSubdomain { domain: domain.clone(), busy, on_send: send } },
-                    Some(sub) => rsx! {
+                match (state.subdomain.clone(), asking) {
+                    (None, Some((name, pending))) => rsx! {
+                        section { class: "card",
+                            div { class: "loading", style: "padding: .25rem 0",
+                                span { class: "spinner big", aria_hidden: "true" }
+                                span {
+                                    strong { "Asking for subdomain {name}.{domain}…" }
+                                    br {}
+                                    span { class: "muted",
+                                        if pending { "Waiting for the bridge's admin to approve it." } else { "Waiting for the bridge." }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    (None, None) => rsx! { ClaimSubdomain { domain: domain.clone(), busy, on_send: send } },
+                    (Some(sub), _) => rsx! {
                         section { class: "card",
                             div { class: "card-header",
                                 div { class: "title",
@@ -178,6 +198,7 @@ pub fn App() -> Element {
                                 }
                                 a { class: "button", href: "https://{sub}.{domain}/", target: "_blank", "Public page" }
                             }
+                            p { class: "muted", style: "margin-top: 0", "Your subdomain is permanent and cannot be changed." }
                             CreateAccount { busy, on_send: send }
                         }
                     },
@@ -305,6 +326,7 @@ fn ClaimSubdomain(domain: String, busy: bool, on_send: EventHandler<Request>) ->
             div { class: "card-header", h2 { "Choose your subdomain" } }
             label { "Subdomain"
                 span { class: "hint", "a-z, 0-9 and _. Your accounts will be @name@" strong { "{name}.{domain}" } }
+                span { class: "hint", strong { "Subdomains are permanent and cannot be changed." } }
                 input { r#type: "text", value: "{name}", oninput: move |e| name.set(e.value()) }
             }
             div { class: "actions", Submit { busy, label: "Request subdomain", primary: true } }

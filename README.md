@@ -85,7 +85,8 @@ the bridge publishes a Freenet page where people get accounts themselves:
 
 1. They sign in with their [Viso](https://github.com/scobru/viso) persona. A
    verified badge (GitHub, Google or a Freenet ghostkey) is required.
-2. They claim a user subdomain, e.g. `ada.bridge.example.org`, and create
+2. They claim a user subdomain, e.g. `ada.bridge.example.org` (permanent: one
+   per persona, never changed; a second request is refused at once), and create
    accounts on it (`@blog@ada.bridge.example.org`). Each account links a
    website feed, an owner outbox, or one of their single-author contracts.
 3. They can claim an author account the bridge made on an extractor

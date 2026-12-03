@@ -298,7 +298,9 @@ async fn requests(app: &App) -> Result<()> {
                     },
                 ),
                 Ok(req) => {
-                    let outcome = if needs_approval(&req) && !auto {
+                    let outcome = if let Some(reason) = refused(app, &persona, &req).await? {
+                        Outcome::Rejected { reason }
+                    } else if needs_approval(&req) && !auto {
                         Outcome::Pending
                     } else {
                         execute(app, &persona, &req).await?
@@ -321,6 +323,31 @@ async fn requests(app: &App) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A request refused at once, before the admin sees it: a second subdomain
+/// (subdomains are permanent), or one while another is still waiting.
+async fn refused(app: &App, persona: &str, req: &Request) -> Result<Option<String>> {
+    let Request::ClaimSubdomain { .. } = req else {
+        return Ok(None);
+    };
+    if let Some(sub) = app.db.persona(persona).await?.and_then(|p| p.subdomain) {
+        return Ok(Some(format!(
+            "you have {sub}.{} already; subdomains are permanent",
+            app.domain
+        )));
+    }
+    for r in app.db.pending_requests().await? {
+        if r.persona == persona
+            && let Ok(Request::ClaimSubdomain { name }) = serde_json::from_str(&r.request)
+        {
+            return Ok(Some(format!(
+                "you asked for {name}.{} already; wait for the admin",
+                app.domain
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Requests that give the persona a new name.
@@ -382,7 +409,9 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Answer> {
     Ok(match req {
         Request::ClaimSubdomain { name } => {
             if let Some(s) = &me.subdomain {
-                return Ok(Err(format!("you have {s}.{domain} already")));
+                return Ok(Err(format!(
+                    "you have {s}.{domain} already; subdomains are permanent"
+                )));
             }
             if !fedlink_core::valid_account(name) {
                 return Ok(Err(
