@@ -308,7 +308,9 @@ impl Portal {
 
     /// Registers this app key with the meta contract, after making sure its
     /// request log exists (so the bridge can subscribe to it at once).
-    pub async fn register(&self, id: &Identity) -> Result<(), String> {
+    /// `again`: send it even if this node's copy has it already (an update the
+    /// bridge's node missed; the contract drops repeats).
+    pub async fn register(&self, id: &Identity, again: bool) -> Result<(), String> {
         let app = id.app();
         let requests = *fedlink_core::contract_key(&app.verifying_key(), REQUESTS).id();
         if self.site.get(requests).await?.is_none() {
@@ -332,10 +334,11 @@ impl Portal {
             },
         };
         let credential = serde_json::to_vec(&credential).map_err(|e| e.to_string())?;
-        if meta
-            .registrations
-            .iter()
-            .any(|r| r.credential == credential)
+        if !again
+            && meta
+                .registrations
+                .iter()
+                .any(|r| r.credential == credential)
         {
             return Ok(());
         }

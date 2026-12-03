@@ -77,14 +77,16 @@ pub fn App() -> Element {
             }
         }
         phase.set(Phase::Loading("Registering with the bridge…"));
-        if let Err(e) = p.register(&id).await {
+        if let Err(e) = p.register(&id, false).await {
             return phase.set(Phase::Failed(e));
         }
         identity.set(Some(id.clone()));
         phase.set(Phase::Ready);
         // The bridge pushes changes to this device's response shard.
         let mut changes = p.changes();
+        let mut round = 0u32;
         loop {
+            round += 1;
             // Again each round: a lost connection ends a subscription.
             let _ = p.watch(&id).await;
             match p.meta().await {
@@ -111,6 +113,11 @@ pub fn App() -> Element {
                                 },
                             )
                             .await;
+                    }
+                    // The bridge has not answered this device yet: maybe its
+                    // node missed the registration. Send it again now and then.
+                    if state.is_none() && round % 10 == 0 {
+                        let _ = p.register(&id, true).await;
                     }
                     me.set(state);
                     requests.set(list);
