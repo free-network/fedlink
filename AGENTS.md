@@ -1,6 +1,9 @@
 # fedlink: notes for agents
 
-Design and usage are in README.md. Crates:
+Design and usage are in README.md. Running a bridge locally (state,
+ports, portal, resets, tests): `.agents/skills/fedlink-local/SKILL.md`.
+
+Crates:
 
 - `fedlink-core`: shard names, log types (`Command`, `Inbound`), admin API and
   delegate message types; `node` feature = native node client.
