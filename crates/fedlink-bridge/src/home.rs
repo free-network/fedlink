@@ -125,6 +125,17 @@ pub struct PostPreview {
     images: Vec<String>,
     /// What it answers, if it is a reply.
     reply: Option<ReplyPreview>,
+    /// Its own page (`/@user/posts/<id>`).
+    link: String,
+    /// Who wrote it, where posts of several accounts are listed (a thread).
+    by: Option<Author>,
+}
+
+#[derive(Serialize)]
+pub struct Author {
+    name: String,
+    handle: String,
+    profile: String,
 }
 
 #[derive(Serialize)]
@@ -134,9 +145,72 @@ pub struct ReplyPreview {
     /// When it is one of ours: its author and the start of its text.
     handle: Option<String>,
     name: Option<String>,
-    /// The author's profile, when on this host.
+    /// The author's profile.
     profile: Option<String>,
+    /// The post's own page.
+    link: Option<String>,
     excerpt: Option<String>,
+}
+
+/// Where `path` on `account_host` is linked from a page on `host`.
+fn href(host: &str, account_host: &str, path: &str) -> String {
+    if host == account_host {
+        path.to_owned()
+    } else {
+        format!("https://{account_host}{path}")
+    }
+}
+
+/// The page of post `ap_id` of account `name`, linked from `host`.
+fn post_link(data: &Ctx, host: &str, name: &str, ap_id: &str) -> String {
+    let (user, account_host) = ap::account_host(&data.domain, name);
+    let id = ap_id.rsplit('/').next().unwrap_or_default();
+    href(host, &account_host, &format!("/@{user}/posts/{id}"))
+}
+
+/// A post as the preview pages show it, seen from `host`.
+async fn preview(
+    data: &Ctx,
+    host: &str,
+    name: &str,
+    p: db::Post,
+    with_author: bool,
+) -> Result<PostPreview, Error> {
+    let reply = match &p.in_reply_to {
+        Some(r) => Some(reply_preview(data, host, r).await?),
+        None => None,
+    };
+    let by = if with_author {
+        let (user, account_host) = ap::account_host(&data.domain, name);
+        let handle = ap::handle(&data.domain, name);
+        let display = data
+            .db
+            .source(name)
+            .await?
+            .and_then(|s| s.config.display_name);
+        Some(Author {
+            name: display.unwrap_or_else(|| handle.clone()),
+            profile: href(host, &account_host, &format!("/@{user}")),
+            handle,
+        })
+    } else {
+        None
+    };
+    Ok(PostPreview {
+        content: ammonia::clean(&p.content),
+        link: post_link(data, host, name, &p.ap_id),
+        url: p.url,
+        id: p.ap_id,
+        published: p.published,
+        sensitive: p.sensitive,
+        images: p
+            .attachments
+            .iter()
+            .map(|r| format!("/media/{r}"))
+            .collect(),
+        reply,
+        by,
+    })
 }
 
 /// Plain text of post HTML, cut to `max` characters.
@@ -175,6 +249,7 @@ async fn reply_preview(data: &Ctx, host: &str, in_reply_to: &str) -> Result<Repl
         handle: None,
         name: None,
         profile: None,
+        link: None,
         excerpt: None,
     };
     if let Some((name, post)) = data.db.post_by_ap_id(in_reply_to).await?
@@ -184,7 +259,8 @@ async fn reply_preview(data: &Ctx, host: &str, in_reply_to: &str) -> Result<Repl
         let (user, account_host) = ap::account_host(&data.domain, &name);
         r.handle = Some(ap::handle(&data.domain, &name));
         r.name = s.config.display_name;
-        r.profile = (account_host == host).then(|| format!("/@{user}"));
+        r.profile = Some(href(host, &account_host, &format!("/@{user}")));
+        r.link = Some(post_link(data, host, &name, &post.ap_id));
         r.excerpt = Some(excerpt(&post.content, 140));
     }
     Ok(r)
@@ -221,23 +297,7 @@ pub async fn posts_api(
     let host = ap::request_host(&headers).to_owned();
     let mut items = Vec::with_capacity(posts.len());
     for p in posts {
-        let reply = match &p.in_reply_to {
-            Some(r) => Some(reply_preview(&data, &host, r).await?),
-            None => None,
-        };
-        items.push(PostPreview {
-            content: ammonia::clean(&p.content),
-            url: p.url,
-            id: p.ap_id,
-            published: p.published,
-            sensitive: p.sensitive,
-            images: p
-                .attachments
-                .iter()
-                .map(|r| format!("/media/{r}"))
-                .collect(),
-            reply,
-        });
+        items.push(preview(&data, &host, &source.config.name, p, false).await?);
     }
     Ok(Json(Page { items, next }))
 }
@@ -319,6 +379,65 @@ async fn profile_page(
     .into_response())
 }
 
+/// `GET /@:user/posts/:id`: one post, what it answers (linked) and the
+/// replies to it, so a thread can be walked both ways.
+pub async fn post_page(
+    Path((user, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<Response, Error> {
+    let host = ap::request_host(&headers).to_owned();
+    let source = match user.strip_prefix('@') {
+        Some(u) => ap::requested(&data, &headers, u).await.ok(),
+        None => None,
+    };
+    let found = match &source {
+        Some(s) => {
+            let ap_id = format!("{}/posts/{id}", ap::actor_url(&data.domain, &s.config.name));
+            data.db
+                .post_by_ap_id(&ap_id)
+                .await?
+                .filter(|(owner, p)| *owner == s.config.name && !p.deleted)
+        }
+        None => None,
+    };
+    let Some((name, p)) = found else {
+        let body = "<section class=\"card\"><p class=\"muted\" style=\"margin:0\">No such post here.</p></section>";
+        return Ok((
+            StatusCode::NOT_FOUND,
+            Html(shell(&host, &data.domain, None, body)),
+        )
+            .into_response());
+    };
+    let replies = data.db.replies(&p.ap_id).await?;
+    let main = preview(&data, &host, &name, p, true).await?;
+    let mut shown = Vec::with_capacity(replies.len());
+    for (n, r) in replies {
+        shown.push(preview(&data, &host, &n, r, true).await?);
+    }
+    // Inside <script>: no "</" may end it early.
+    let json = serde_json::to_string(&serde_json::json!({ "post": main, "replies": shown }))?
+        .replace("</", "<\\/");
+    let body = format!(
+        r#"<section class="card"><ul class="list feed" id="post"></ul></section>
+<section class="card"><div class="card-header"><h2>Replies</h2><span class="muted">{n}</span></div><ul class="list feed" id="replies"></ul>{empty}</section>
+<script>{RENDER_JS}
+const DATA = {json};
+document.getElementById('post').append(post(DATA.post));
+// They all answer the post above: no need to say so.
+for (const r of DATA.replies) {{ r.reply = null; document.getElementById('replies').append(post(r)); }}
+</script>"#,
+        n = shown.len(),
+        empty = if shown.is_empty() {
+            "<p class=\"muted\" style=\"margin:0\">No replies yet.</p>"
+        } else {
+            ""
+        },
+    );
+    let theme = theme(&data, &host).await?;
+    Ok(Html(shell(&host, &data.domain, theme, &body)).into_response())
+}
+
 fn profile_body(e: &Entry, followers: bool) -> String {
     let user = esc(&e.user);
     let (title, api) = if followers {
@@ -340,7 +459,7 @@ fn profile_body(e: &Entry, followers: bool) -> String {
     format!(
         r#"<section class="card"><div class="card-header"><div class="title">{avatar}<div><h2>{name}</h2><span class="muted">{handle}</span></div></div><span class="muted">{tabs}</span></div>{summary}<p class="muted" style="margin:.5rem 0 0">Search <strong>{handle}</strong> in Mastodon or any fediverse app to follow it. <a href="/">All accounts</a></p></section>
 <section class="card"><div class="card-header"><h2>{title}</h2></div><ul class="list feed" id="items" data-api="{api}" data-kind="{kind}"></ul><div id="end" class="loading"><span class="spinner"></span>Loading…</div></section>
-<script>{SCROLL_JS}</script>"#,
+<script>{RENDER_JS}{SCROLL_JS}</script>"#,
         name = e.name.as_deref().map(esc).unwrap_or_else(|| user.clone()),
         handle = esc(&e.handle),
         summary = e
@@ -357,18 +476,17 @@ fn profile_body(e: &Entry, followers: bool) -> String {
     )
 }
 
-/// Fetches the next page when the end of the list comes into view.
-/// Post content is sanitized by the bridge; everything else goes in as text.
-const SCROLL_JS: &str = r#"
-const list = document.getElementById('items'), end = document.getElementById('end');
-let next = null, done = false, busy = false;
+/// Renders posts and followers. Post content is sanitized by the bridge;
+/// everything else goes in as text.
+const RENDER_JS: &str = r#"
 function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 function reply(r) {
   const box = el('div', 'reply-to muted');
   box.append('↪ Replying to ');
   if (r.handle) {
-    const who = el(r.profile ? 'a' : 'strong', null, r.name || r.handle);
-    if (r.profile) who.href = r.profile;
+    // The post answered: its page; its author on hover.
+    const who = el('a', null, (r.name || r.handle) + '\u2019s post');
+    who.href = r.link || r.profile;
     who.title = r.handle;
     box.append(who);
     if (r.excerpt) box.append(el('q', null, r.excerpt));
@@ -381,6 +499,12 @@ function reply(r) {
 }
 function post(p) {
   const li = el('li'), body = el('div', 'post');
+  if (p.by) {
+    const who = el('div', 'by'), a = el('a', null, p.by.name);
+    a.href = p.by.profile;
+    who.append(a, ' ', el('span', 'muted', p.by.handle));
+    li.append(who);
+  }
   if (p.reply) li.append(reply(p.reply));
   body.innerHTML = p.content;
   if (p.images.length) {
@@ -395,7 +519,10 @@ function post(p) {
   if (p.sensitive) { const d = el('details'); d.append(el('summary', null, 'Sensitive content'), body); li.append(d); } else li.append(body);
   const meta = el('div', 'muted');
   const when = new Date(p.published * 1000).toLocaleString();
-  if (p.url) { const a = el('a', null, when); a.href = p.url; a.rel = 'nofollow noopener'; meta.append(a); } else meta.textContent = when;
+  const a = el('a', null, when);
+  a.href = p.link;
+  meta.append(a);
+  if (p.url) { const o = el('a', null, 'original'); o.href = p.url; o.rel = 'nofollow noopener'; meta.append(' \u00b7 ', o); }
   li.append(meta);
   return li;
 }
@@ -406,6 +533,12 @@ function follower(f) {
   if (f.name) li.append(el('span', 'muted', f.name));
   return li;
 }
+"#;
+
+/// Fetches the next page when the end of the list comes into view.
+const SCROLL_JS: &str = r#"
+const list = document.getElementById('items'), end = document.getElementById('end');
+let next = null, done = false, busy = false;
 async function more() {
   if (done || busy) return;
   busy = true;

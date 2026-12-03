@@ -1007,6 +1007,7 @@ pub fn router() -> Router {
         .route("/", get(crate::home::page))
         .route("/:user", get(crate::home::profile))
         .route("/:user/followers", get(crate::home::followers))
+        .route("/:user/posts/:id", get(crate::home::post_page))
         .route("/api/preview/:user/posts", get(crate::home::posts_api))
         .route(
             "/api/preview/:user/followers",

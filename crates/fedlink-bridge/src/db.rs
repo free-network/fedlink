@@ -540,6 +540,21 @@ impl Db {
         })
     }
 
+    /// The live posts answering `ap_id` and their accounts, oldest first.
+    ///
+    /// ponytail: no index on in_reply_to; add one if threads get slow.
+    pub async fn replies(&self, ap_id: &str) -> Result<Vec<(String, Post)>> {
+        let rows = sqlx::query(
+            "SELECT * FROM posts WHERE in_reply_to = $1 AND deleted = 0 ORDER BY published, ap_id",
+        )
+        .bind(ap_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("source")?, post_from_row(r)?)))
+            .collect()
+    }
+
     pub async fn upsert_post(&self, name: &str, p: &Post) -> Result<()> {
         sqlx::query(
             "INSERT INTO posts (source, post, ap_id, content, url, in_reply_to, published, deleted, sensitive, attachments)
@@ -1204,6 +1219,16 @@ mod tests {
         }
         assert_eq!(seen, ["p6", "p5", "p4", "p3", "p2", "p1", "p0"]);
         assert_eq!(db.post("pv", "p3").await.unwrap(), Some(post(3)));
+        // Replies to a post: live ones, oldest first.
+        let mut r = post(10);
+        r.in_reply_to = Some("https://b/p1".into());
+        db.upsert_post("pv", &r).await.unwrap();
+        let mut gone = post(11);
+        gone.in_reply_to = Some("https://b/p1".into());
+        gone.deleted = true;
+        db.upsert_post("pv", &gone).await.unwrap();
+        let replies = db.replies("https://b/p1").await.unwrap();
+        assert_eq!(replies, [("pv".to_owned(), r)]);
         assert_eq!(db.post("pv", "p2").await.unwrap(), Some(post(2)));
 
         // Media: only recorded refs; inline ones with their bytes.
