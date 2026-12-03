@@ -111,6 +111,16 @@
         };
         # The widget module plus the owner-key delegate it registers (level 2).
         # Copy the output into the site as `fedlink/`.
+        # The portal page the bridge publishes on Freenet (`portal` in its
+        # config), with the delegate that keeps its Viso sign-in.
+        fedlink-portal = web {
+          pname = "fedlink-portal";
+          extraPackages = [ "fedlink-delegate" ];
+          extraFiles = ''
+            cp crates/fedlink-portal/index.html $out/
+            cp target/wasm32-unknown-unknown/release/fedlink_delegate.wasm $out/
+          '';
+        };
         # Also the npm package: `cd result && npm publish`.
         fedlink-site = web {
           pname = "fedlink-site";
@@ -139,7 +149,7 @@
       {
         packages = {
           default = fedlink-bridge;
-          inherit fedlink-bridge fedlink-cli fedlink-admin fedlink-site;
+          inherit fedlink-bridge fedlink-cli fedlink-admin fedlink-site fedlink-portal;
         };
 
         checks = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

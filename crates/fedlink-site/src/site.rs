@@ -10,10 +10,10 @@ use freenet_stdlib::client_api::{
     ErrorKind, HostResponse, RequestError,
 };
 use freenet_stdlib::prelude::{
-    ApplicationMessage, ContractCode, ContractContainer, ContractInstanceId,
+    ApplicationMessage, ContractCode, ContractContainer, ContractInstanceId, ContractKey,
     ContractWasmAPIVersion, Delegate, DelegateCode, DelegateContainer, DelegateKey,
-    DelegateWasmAPIVersion, InboundDelegateMsg, OutboundDelegateMsg, Parameters, WrappedContract,
-    WrappedState,
+    DelegateWasmAPIVersion, InboundDelegateMsg, OutboundDelegateMsg, Parameters, StateDelta,
+    UpdateData, WrappedContract, WrappedState,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -37,7 +37,8 @@ impl Site {
         Self::default()
     }
 
-    async fn get(&self, id: ContractInstanceId) -> Result<Option<Vec<u8>>, String> {
+    /// A contract's state; `None` if the network does not have it.
+    pub async fn get(&self, id: ContractInstanceId) -> Result<Option<Vec<u8>>, String> {
         let answer = self
             .node
             .request(ClientRequest::ContractOp(ContractRequest::Get {
@@ -106,7 +107,8 @@ impl Site {
         }
     }
 
-    async fn ask(&self, request: &Request) -> Result<Response, String> {
+    /// Sends one request to the loaded delegate ([`Site::load_delegate`]).
+    pub async fn ask(&self, request: &Request) -> Result<Response, String> {
         let key = self
             .delegate
             .borrow()
@@ -194,15 +196,22 @@ impl Site {
             Response::Signed { state } => state,
             other => return Err(format!("unexpected answer {other:?}")),
         };
-        let code = Arc::new(ContractCode::from(fedlink_core::CONTRACT_WASM.to_vec()));
-        let params = Parameters::from(params(&owner, OUTBOX));
+        self.put(fedlink_core::CONTRACT_WASM, params(&owner, OUTBOX), signed)
+            .await
+            .map_err(|e| format!("publishing the outbox: {e}"))?;
+        Ok(id)
+    }
+
+    /// Stores `state` in the contract with `code` and `params`, creating it if needed.
+    pub async fn put(&self, code: &[u8], params: Vec<u8>, state: Vec<u8>) -> Result<(), String> {
+        let code = Arc::new(ContractCode::from(code.to_vec()));
         let answer = self
             .node
             .request(ClientRequest::ContractOp(ContractRequest::Put {
                 contract: ContractContainer::from(ContractWasmAPIVersion::V1(
-                    WrappedContract::new(code, params),
+                    WrappedContract::new(code, Parameters::from(params)),
                 )),
-                state: WrappedState::new(signed),
+                state: WrappedState::new(state),
                 related_contracts: Default::default(),
                 subscribe: false,
                 blocking_subscribe: false,
@@ -211,8 +220,23 @@ impl Site {
         match answer {
             Ok(HostResponse::ContractResponse(
                 ContractResponse::PutResponse { .. } | ContractResponse::UpdateResponse { .. },
-            )) => Ok(id),
-            other => Err(unexpected("publishing the outbox", other)),
+            )) => Ok(()),
+            other => Err(unexpected("PUT", other)),
+        }
+    }
+
+    /// Sends a delta to an existing contract, which merges it.
+    pub async fn update(&self, key: ContractKey, delta: Vec<u8>) -> Result<(), String> {
+        let answer = self
+            .node
+            .request(ClientRequest::ContractOp(ContractRequest::Update {
+                key,
+                data: UpdateData::Delta(StateDelta::from(delta)),
+            }))
+            .await;
+        match answer {
+            Ok(HostResponse::ContractResponse(ContractResponse::UpdateResponse { .. })) => Ok(()),
+            other => Err(unexpected("UPDATE", other)),
         }
     }
 }

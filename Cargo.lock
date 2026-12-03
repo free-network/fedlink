@@ -2228,6 +2228,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "fedlink-portal"
+version = "0.1.0"
+dependencies = [
+ "bs58",
+ "dioxus",
+ "ed25519-dalek 2.2.0",
+ "fedlink-meta-contract",
+ "freenet-fedlink-core",
+ "freenet-fedlink-site",
+ "freenet-migrate",
+ "freenet-stdlib 0.12.2",
+ "gloo-net",
+ "hex",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "viso-auth",
+ "viso-core",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "feed-rs"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

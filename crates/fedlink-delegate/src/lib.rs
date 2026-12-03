@@ -3,6 +3,7 @@
 //! A website stores its owner key once ([`Request::ImportKey`]); afterwards it
 //! can only ask for outbox states signed with it. Keys are stored per website
 //! (the node attests which one sent a message), so no other site can use them.
+//! A site can also keep one value of its own ([`Request::Store`]).
 
 use ed25519_dalek::SigningKey;
 use fedlink_core::delegate::{Request, Response};
@@ -13,6 +14,12 @@ pub struct FedlinkDelegate;
 
 fn secret_name(site: &ContractInstanceId) -> Vec<u8> {
     let mut name = b"fedlink/owner-key/".to_vec();
+    name.extend_from_slice(site.as_bytes());
+    name
+}
+
+fn value_name(site: &ContractInstanceId) -> Vec<u8> {
+    let mut name = b"fedlink/value/".to_vec();
     name.extend_from_slice(site.as_bytes());
     name
 }
@@ -43,6 +50,13 @@ fn handle(stored: Option<SigningKey>, request: Request) -> (Response, Option<Sig
         Request::PublicKey => (
             Response::Key {
                 public: stored.map(|k| key_to_string(&k.verifying_key())),
+            },
+            None,
+        ),
+        // Handled with the store in `process`.
+        Request::Store { .. } | Request::Load => (
+            Response::Error {
+                message: "not a key request".into(),
             },
             None,
         ),
@@ -87,6 +101,45 @@ impl DelegateInterface for FedlinkDelegate {
         };
         let request: Request = serde_json::from_slice(&msg.payload)
             .map_err(|e| DelegateError::Deser(e.to_string()))?;
+        let response = match &request {
+            Request::Store { value: Some(v) } if v.len() > fedlink_core::delegate::MAX_STORED => {
+                Some(Response::Error {
+                    message: "value too large".into(),
+                })
+            }
+            Request::Store { value } => {
+                let name = value_name(&site);
+                let stored = match value {
+                    Some(v) => ctx.set_secret(&name, v),
+                    None => {
+                        ctx.remove_secret(&name);
+                        true
+                    }
+                };
+                Some(if stored {
+                    Response::Value {
+                        value: value.clone(),
+                    }
+                } else {
+                    Response::Error {
+                        message: "could not store the value".into(),
+                    }
+                })
+            }
+            Request::Load => Some(Response::Value {
+                value: ctx.get_secret(&value_name(&site)),
+            }),
+            _ => None,
+        };
+        if let Some(response) = response {
+            let payload =
+                serde_json::to_vec(&response).map_err(|e| DelegateError::Deser(e.to_string()))?;
+            return Ok(vec![OutboundDelegateMsg::ApplicationMessage(
+                ApplicationMessage::new(payload)
+                    .with_context(msg.context)
+                    .processed(true),
+            )]);
+        }
         let name = secret_name(&site);
         let stored = ctx
             .get_secret(&name)

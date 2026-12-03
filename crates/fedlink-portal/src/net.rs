@@ -1,0 +1,414 @@
+//! Everything the portal does on Freenet: its sign-in kept in fedlink-delegate,
+//! the meta contract found through the bridge's pointer, and the encrypted
+//! request and response logs (`fedlink_core::portal`).
+
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use fedlink_core::delegate::{Request as Ask, Response as Answer};
+use fedlink_core::portal::{
+    MetaState, Outcome, PersonaState, REQUESTS, Registration, Request, STATE, Sealed, meta_params,
+    meta_pointer_id, meta_pointer_params, responses_name,
+};
+use fedlink_core::{CONTRACT_WASM, Entry, Log, params, parse_key, read, write};
+use fedlink_meta_contract::MetaDelta;
+use fedlink_site::Site;
+use freenet_migrate::pointer::PointerRecord;
+use freenet_stdlib::prelude::{ContractKey, Parameters};
+use serde::{Deserialize, Serialize};
+use viso_auth::{Badge, Cert, Credential};
+use wasm_bindgen::JsValue;
+
+/// Viso's site (its connect flow) and identity contract code (Viso's docs).
+const VISO_SITE: &str = "GzHy3jnEtj26EoGqMsBpoawcY378hK9kp91rTcNYiAac";
+const VISO_IDENTITY_CODE_HASH: &str = "3DWnYfkZE9BZrAjNNpSWcYKk5wJ3bhSHWfrjksfEztkg";
+
+/// What the bridge baked into this page (`config.json`).
+#[derive(Deserialize, Clone, PartialEq)]
+pub struct Instance {
+    pub bridge: String,
+    pub domain: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Identity {
+    pub persona: [u8; 32],
+    pub app_secret: [u8; 32],
+    pub cert: Cert,
+    pub badge: Option<Badge>,
+}
+
+impl Identity {
+    pub fn app(&self) -> SigningKey {
+        SigningKey::from_bytes(&self.app_secret)
+    }
+}
+
+/// The one value this page keeps in fedlink-delegate.
+#[derive(Serialize, Deserialize)]
+enum Stored {
+    /// A Viso sign-in under way.
+    Pending {
+        challenge: String,
+        app_secret: [u8; 32],
+        base: String,
+    },
+    SignedIn(Identity),
+}
+
+pub struct Portal {
+    pub site: Site,
+    pub instance: Instance,
+    pub bridge: VerifyingKey,
+    /// `/v1/contract/web/<id>/`: what sign-ins are bound to.
+    pub app_path: String,
+}
+
+fn window() -> web_sys::Window {
+    web_sys::window().expect("a browser window")
+}
+
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    window()
+        .crypto()
+        .and_then(|c| c.get_random_values_with_u8_array(&mut b))
+        .expect("the browser's RNG");
+    b
+}
+
+fn now_ms() -> u64 {
+    js_sys::Date::now() as u64
+}
+
+fn app_path() -> String {
+    let path = window().location().pathname().unwrap_or_default();
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        ["", v, "contract", "web", id, ..] => format!("/{v}/contract/web/{id}/"),
+        _ => path,
+    }
+}
+
+pub async fn open() -> Result<Portal, String> {
+    let instance: Instance = gloo_net::http::Request::get("config.json")
+        .send()
+        .await
+        .map_err(|e| format!("reading config.json: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("reading config.json: {e}"))?;
+    let bridge = parse_key(&instance.bridge).map_err(|e| e.to_string())?;
+    let site = Site::new();
+    site.load_delegate("fedlink_delegate.wasm").await?;
+    Ok(Portal {
+        site,
+        instance,
+        bridge,
+        app_path: app_path(),
+    })
+}
+
+impl Portal {
+    async fn stored(&self) -> Result<Option<Stored>, String> {
+        match self.site.ask(&Ask::Load).await? {
+            Answer::Value { value: Some(v) } => Ok(serde_json::from_slice(&v).ok()),
+            Answer::Value { value: None } => Ok(None),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    async fn store(&self, s: Option<&Stored>) -> Result<(), String> {
+        let value = s.map(|s| serde_json::to_vec(s).expect("serializes"));
+        match self.site.ask(&Ask::Store { value }).await? {
+            Answer::Value { .. } => Ok(()),
+            other => Err(format!("could not save the sign-in: {other:?}")),
+        }
+    }
+
+    /// The signed-in identity, finishing a Viso sign-in this page started.
+    pub async fn identity(&self) -> Result<Option<Identity>, String> {
+        let q = web_sys::UrlSearchParams::new_with_str(
+            &window().location().search().unwrap_or_default(),
+        )
+        .map_err(|_| "bad address")?;
+        let stored = self.stored().await?;
+        let result = match (q.get("viso").as_deref(), stored) {
+            (
+                Some("ok"),
+                Some(Stored::Pending {
+                    challenge,
+                    app_secret,
+                    base,
+                }),
+            ) => self.finish(&q, challenge, app_secret, base).await.map(Some),
+            (Some("denied"), _) => Err("sign-in cancelled in Viso".into()),
+            (_, Some(Stored::SignedIn(id))) => Ok(Some(id)),
+            _ => Ok(None),
+        };
+        if q.get("viso").is_some() {
+            // Drop Viso's answer from the address bar.
+            let l = window().location();
+            let clean = l.pathname().unwrap_or_default();
+            if let Ok(h) = window().history() {
+                let _ = h.replace_state_with_url(&JsValue::NULL, "", Some(&clean));
+            }
+        }
+        result
+    }
+
+    async fn finish(
+        &self,
+        q: &web_sys::UrlSearchParams,
+        pending: String,
+        app_secret: [u8; 32],
+        base: String,
+    ) -> Result<Identity, String> {
+        let field = |k: &str| q.get(k).ok_or(format!("Viso's answer lacks {k}"));
+        let challenge = field("challenge")?;
+        if challenge != pending {
+            return Err("Viso answered another sign-in".into());
+        }
+        let ts: u64 = field("ts")?.parse().map_err(|_| "bad ts")?;
+        if now_ms().abs_diff(ts) > 10 * 60 * 1000 {
+            return Err("Viso's answer is stale".into());
+        }
+        let persona: [u8; 32] = hex::decode(field("pk")?)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or("bad persona key")?;
+        let cert = Cert {
+            base,
+            challenge,
+            ts,
+            sig: field("sig")?,
+        };
+        let app = SigningKey::from_bytes(&app_secret);
+        if viso_auth::owner_app_key(&persona, &self.app_path, &cert)? != app.verifying_key() {
+            return Err("Viso signed for another app key".into());
+        }
+        let id = Identity {
+            persona,
+            app_secret,
+            cert,
+            badge: None,
+        };
+        self.store(Some(&Stored::SignedIn(id.clone()))).await?;
+        Ok(id)
+    }
+
+    /// Starts "Sign in with Viso": a fresh app key, then Viso's connect page.
+    pub async fn sign_in(&self) -> Result<(), String> {
+        let app = SigningKey::from_bytes(&random());
+        let challenge = format!(
+            "wd1.{}.{}",
+            hex::encode(app.verifying_key().as_bytes()),
+            hex::encode(random::<16>())
+        );
+        let l = window().location();
+        let origin = l.origin().unwrap_or_default();
+        let base = format!("{origin}{}", l.pathname().unwrap_or_default());
+        self.store(Some(&Stored::Pending {
+            challenge: challenge.clone(),
+            app_secret: app.to_bytes(),
+            base: base.clone(),
+        }))
+        .await?;
+        let ret = js_sys::encode_uri_component(&base);
+        navigate(&format!(
+            "{origin}/v1/contract/web/{VISO_SITE}/?connect=v1&challenge={challenge}&return={ret}"
+        ));
+        Ok(())
+    }
+
+    pub async fn sign_out(&self) -> Result<(), String> {
+        self.store(None).await
+    }
+
+    /// Looks for a badge in the persona's Viso identity, as the meta contract
+    /// will check it. Saves and returns whether one was found.
+    pub async fn find_badge(&self, id: &mut Identity) -> Result<bool, String> {
+        use viso_core::state::{IdentityParamsV1, IdentityStateV1, check_slot};
+        let pk = VerifyingKey::from_bytes(&id.persona).map_err(|e| e.to_string())?;
+        let params = viso_core::to_cbor(&IdentityParamsV1 {
+            version: 1,
+            pubkey: pk,
+        })
+        .map_err(|e| e.to_string())?;
+        let key = ContractKey::from_params(VISO_IDENTITY_CODE_HASH, Parameters::from(params))
+            .map_err(|e| e.to_string())?;
+        let Some(bytes) = self.site.get(*key.id()).await? else {
+            return Ok(false);
+        };
+        let state: IdentityStateV1 = viso_core::from_cbor(&bytes).map_err(|e| e.to_string())?;
+        let slot = |name: &str| {
+            state
+                .slots
+                .get(name)
+                .filter(|s| check_slot(s, name, &pk).is_ok() && !s.bytes.is_empty())
+                .map(|s| s.bytes.clone())
+        };
+        let badges = [
+            slot("poh:github").map(Badge::Poh),
+            slot("poh:google").map(Badge::Poh),
+            slot("ghostkey").map(Badge::Ghostkey),
+        ];
+        for badge in badges.into_iter().flatten() {
+            let c = Credential {
+                persona: id.persona,
+                cert: id.cert.clone(),
+                badge: badge.clone(),
+            };
+            if c.check(&self.app_path).is_ok() {
+                id.badge = Some(badge);
+                self.store(Some(&Stored::SignedIn(id.clone()))).await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The meta contract: its key, parameters and state, found through the
+    /// bridge's pointer.
+    ///
+    /// ponytail: the pointer's current record is trusted once its signature
+    /// checks; no anti-rollback floor is kept between visits.
+    pub async fn meta(&self) -> Result<(ContractKey, Vec<u8>, MetaState), String> {
+        let pointer = self
+            .site
+            .get(meta_pointer_id(&self.bridge))
+            .await?
+            .ok_or("the bridge has not published its meta pointer yet")?;
+        let record = PointerRecord::decode(&pointer).map_err(|e| e.to_string())?;
+        record
+            .verify(&meta_pointer_params(&self.bridge), &self.bridge)
+            .map_err(|e| e.to_string())?;
+        let params = meta_params(&self.bridge, &self.app_path);
+        let code = bs58::encode(record.code_hash).into_string();
+        let key = ContractKey::from_params(&code, Parameters::from(params.clone()))
+            .map_err(|e| e.to_string())?;
+        let state = self
+            .site
+            .get(*key.id())
+            .await?
+            .ok_or("the bridge has not published its meta contract yet")?;
+        let meta = serde_json::from_slice(&state).map_err(|e| e.to_string())?;
+        Ok((key, params, meta))
+    }
+
+    /// Registers this app key with the meta contract, after making sure its
+    /// request log exists (so the bridge can subscribe to it at once).
+    pub async fn register(&self, id: &Identity) -> Result<(), String> {
+        let app = id.app();
+        let requests = *fedlink_core::contract_key(&app.verifying_key(), REQUESTS).id();
+        if self.site.get(requests).await?.is_none() {
+            let state =
+                write(&Log::<Sealed>::default(), &app, REQUESTS, 1).map_err(|e| e.to_string())?;
+            self.site
+                .put(CONTRACT_WASM, params(&app.verifying_key(), REQUESTS), state)
+                .await?;
+        }
+        let (key, params, meta) = self.meta().await?;
+        let credential = Credential {
+            persona: id.persona,
+            cert: id.cert.clone(),
+            badge: id.badge.clone().ok_or("no badge")?,
+        };
+        let credential = serde_json::to_vec(&credential).map_err(|e| e.to_string())?;
+        if meta
+            .registrations
+            .iter()
+            .any(|r| r.credential == credential)
+        {
+            return Ok(());
+        }
+        let delta = MetaDelta {
+            config: None,
+            registrations: vec![Registration::new(credential, &app, &params)],
+        };
+        self.site
+            .update(key, serde_json::to_vec(&delta).map_err(|e| e.to_string())?)
+            .await
+    }
+
+    async fn request_log(&self, app: &SigningKey) -> Result<(u64, Log<Sealed>), String> {
+        let id = *fedlink_core::contract_key(&app.verifying_key(), REQUESTS).id();
+        let state = self.site.get(id).await?.unwrap_or_default();
+        read::<Sealed>(&state, &app.verifying_key(), REQUESTS).map_err(|e| e.to_string())
+    }
+
+    /// Appends a request; returns its id.
+    pub async fn send(&self, id: &Identity, request: &Request) -> Result<String, String> {
+        let app = id.app();
+        let (version, mut log) = self.request_log(&app).await?;
+        let entry = hex::encode(random::<16>());
+        log.entries.push(Entry {
+            id: entry.clone(),
+            at: now_ms() / 1000,
+            item: Sealed::seal(request, &app, &self.bridge, random()),
+        });
+        let state = write(&log, &app, REQUESTS, version + 1).map_err(|e| e.to_string())?;
+        self.site
+            .put(CONTRACT_WASM, params(&app.verifying_key(), REQUESTS), state)
+            .await?;
+        Ok(entry)
+    }
+
+    /// The persona as the bridge sees it, and every request with its outcome
+    /// (`None`: not answered yet), newest first.
+    pub async fn status(
+        &self,
+        id: &Identity,
+    ) -> Result<
+        (
+            Option<PersonaState>,
+            Vec<(String, Request, Option<Outcome>)>,
+        ),
+        String,
+    > {
+        let app = id.app();
+        let name = responses_name(&app.verifying_key());
+        let state = self
+            .site
+            .get(*fedlink_core::contract_key(&self.bridge, &name).id())
+            .await?
+            .unwrap_or_default();
+        let (_, responses) =
+            read::<Sealed>(&state, &self.bridge, &name).map_err(|e| e.to_string())?;
+        let mut persona = None;
+        let mut outcomes = std::collections::HashMap::new();
+        for e in responses.entries {
+            if e.id == STATE {
+                persona = e.item.open::<PersonaState>(&app, &self.bridge).ok();
+            } else if let Ok(o) = e.item.open::<Outcome>(&app, &self.bridge) {
+                outcomes.insert(e.id, o);
+            }
+        }
+        let (_, log) = self.request_log(&app).await?;
+        let mut requests: Vec<_> = log
+            .entries
+            .into_iter()
+            .filter_map(|e| {
+                // Both ends derive the same key: the page reads its own requests too.
+                let r = e.item.open::<Request>(&app, &self.bridge).ok()?;
+                let o = outcomes.remove(&e.id);
+                Some((e.id, r, o))
+            })
+            .collect();
+        requests.reverse();
+        Ok((persona, requests))
+    }
+}
+
+/// Inside the Freenet shell's iframe, the shell navigates for us.
+fn navigate(url: &str) {
+    let w = window();
+    let top = w.parent().ok().flatten();
+    let framed = top.as_ref().is_some_and(|p| !js_sys::Object::is(p, &w));
+    if let (true, Some(parent)) = (framed, top) {
+        let msg = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&msg, &"__freenet_shell__".into(), &true.into());
+        let _ = js_sys::Reflect::set(&msg, &"type".into(), &"navigate".into());
+        let _ = js_sys::Reflect::set(&msg, &"href".into(), &url.into());
+        let _ = parent.post_message(&msg, "*");
+    } else {
+        let _ = w.location().set_href(url);
+    }
+}
