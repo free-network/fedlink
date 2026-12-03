@@ -23,8 +23,10 @@ pub struct SourceConfig {
     /// Owner public key (base58): their outbox is read for posts and commands.
     pub owner_key: Option<String>,
     /// Instance id (base58) of any Freenet contract whose content is extracted
-    /// (clover-extract): each author gets an account `@author@name.domain`,
-    /// and a group account `@name@name.domain` boosts them all.
+    /// (clover-extract): a multi-user index (a room, a board, a directory) on
+    /// the extractor subdomain `name.domain`, with an account per author,
+    /// `@author@name.domain`, and a group `@name@name.domain`. Single-author
+    /// contracts are linked by their owners on user subdomains (the portal).
     #[serde(default)]
     pub contract: Option<String>,
     /// Extractor kind for `contract` (one of [`Status::kinds`]); unset: detected.

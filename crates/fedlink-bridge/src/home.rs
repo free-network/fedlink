@@ -28,12 +28,12 @@ pub async fn page(headers: HeaderMap, data: Ctx) -> Result<Response, Error> {
             if !s.config.enabled || s.parent.is_some() || s.config.name.contains('.') {
                 continue;
             }
-            if s.is_extracted() {
+            if s.is_index() {
                 subdomains.push((
                     format!("{}.{domain}", s.config.name),
                     s.config.display_name.clone(),
                 ));
-            } else {
+            } else if s.is_account() {
                 accounts.push(entry(&data, s).await?);
             }
         }

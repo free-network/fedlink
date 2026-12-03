@@ -454,8 +454,9 @@ fn SourceForm(editing: Editing, kinds: Vec<String>, on_done: EventHandler<bool>)
                     }
                 }
                 p { class: "muted",
-                    "Authors post as @author@{name}.domain; the group account @{name}@{name}.domain boosts them all. "
-                    "Needs wildcard DNS and TLS for *.domain."
+                    "A multi-user contract (a River room, a Calliope board or thread, a directory) gets the extractor subdomain {name}.domain: "
+                    "an account per author, plus @{name}@{name}.domain boosting them all. Subdomains need wildcard DNS and TLS. "
+                    "Single-author contracts (feeds, profiles, websites) belong to their owners: they link them to an account on their user subdomain in the portal."
                 }
             } else {
                 label { "Freenet website (contract id)"

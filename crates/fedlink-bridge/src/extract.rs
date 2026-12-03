@@ -1,7 +1,13 @@
 //! Extracted contracts: any Freenet contract clover-extract can read (River
 //! rooms, Freebird and Radica feeds, Calliope boards, websites, …) becomes
-//! accounts. Each author posts as `@slug@source.domain`; the group account
-//! `@source@source.domain` boosts every post and posts what has no author.
+//! accounts.
+//!
+//! * A single-author contract (a feed, a profile, a website) is one account,
+//!   `@source@domain`, posting everything.
+//! * A multi-user index ([`is_index`]: a room, a board or thread, a
+//!   directory) gets its own subdomain: each author posts as
+//!   `@slug@source.domain`, and the group account `@source@source.domain`
+//!   boosts every post and posts what has no author.
 //!
 //! Profile docs name the authors and are not posted. Docs their authors opted
 //! out of indexing (`noindex`) are not bridged either.
@@ -19,7 +25,34 @@ use tracing::info;
 
 use crate::ap::{self, DbActor};
 use crate::sync::{Wanted, publish, retract};
-use crate::{Ctx, db};
+use crate::{App, Ctx, db};
+
+/// Kinds with many users, bridged on a subdomain with an account per author.
+pub fn is_index(kind: &str) -> bool {
+    matches!(
+        kind,
+        kinds::RIVER_ROOM
+            | kinds::CALLIOPE_BOARD
+            | kinds::CALLIOPE_THREAD
+            | kinds::FREEBIRD_DIRECTORY
+            | kinds::ATLAS_INDEX
+            | kinds::ASOCIAL_STORE
+    )
+}
+
+/// Single-author kinds a portal user may link to an account. An allowlist,
+/// so a kind clover-extract adds later stays off until it is listed here.
+pub fn is_user_allowed(kind: &str) -> bool {
+    matches!(
+        kind,
+        kinds::WEBSITE
+            | kinds::DELTA_SITE
+            | kinds::FREEBIRD_FEED
+            | kinds::RADICA_FEED
+            | kinds::PIXIE_ALBUM
+            | kinds::PIXIE_IMAGE
+    )
+}
 
 /// Every kind an extracted contract can be read as, for the admin UI.
 pub fn kinds() -> Vec<String> {
@@ -66,6 +99,19 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
         .filter(|d| d.kind != DocKind::Profile && !d.noindex)
         .collect();
 
+    if !is_index(&kind) {
+        // One account: a user's, on their subdomain.
+        if s.persona.is_none() {
+            bail!("{kind} has a single author: link it to an account on a user subdomain instead");
+        }
+        if !is_user_allowed(&kind) {
+            bail!("{kind} contracts cannot be linked to an account");
+        }
+        let actor = DbActor::local(&data.domain, s);
+        let posts = posts.into_iter().map(|d| (&actor, d)).collect();
+        return post_all(data, &kind, posts, &[&actor], None).await;
+    }
+
     // Accounts by author (`None`: the group), made as authors show up.
     let mut accounts: BTreeMap<Option<String>, db::Source> = data
         .db
@@ -110,25 +156,39 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
         .iter()
         .map(|(author, a)| (author.clone(), DbActor::local(&data.domain, a)))
         .collect();
-    let group = &actors[&None];
+    let posts = posts.into_iter().map(|d| (&actors[&d.author], d)).collect();
+    let all: Vec<&DbActor> = actors.values().collect();
+    post_all(data, &kind, posts, &all, Some(&actors[&None])).await
+}
+
+/// Publishes `posts` (each with the account posting it), boosted by `group`
+/// when there is one, and retracts what the `accounts` posted before that is gone.
+async fn post_all(
+    data: &Ctx,
+    kind: &str,
+    posts: Vec<(&DbActor, &Doc)>,
+    accounts: &[&DbActor],
+    group: Option<&DbActor>,
+) -> Result<()> {
     let now = Utc::now().timestamp();
     let mut problems = Vec::new();
     let mut wanted: HashSet<(String, String)> = HashSet::new();
-    for d in posts {
-        let actor = &actors[&d.author];
+    for (actor, d) in posts {
         wanted.insert((actor.key.clone(), d.item_key.clone()));
         let w = Wanted {
             post: d.item_key.clone(),
             content: render(d),
-            url: link(&kind, &d.link),
+            url: link(kind, &d.link),
             in_reply_to: None,
             // Without a time: when first seen (later syncs keep it).
             published: d.ts.map_or(now, |ms| (ms / 1000) as i64),
             sensitive: d.nsfw,
         };
         match publish(data, actor, w).await {
-            Ok(Some(created)) if !actor.group => {
-                if let Err(e) = ap::send_boost(data, group, &created).await {
+            Ok(Some(created)) => {
+                if let Some(g) = group.filter(|_| !actor.group)
+                    && let Err(e) = ap::send_boost(data, g, &created).await
+                {
                     problems.push(format!("boosting: {e:#}"));
                 }
             }
@@ -137,7 +197,7 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
         }
     }
     // Gone from the contract: retracted.
-    for actor in actors.values() {
+    for actor in accounts {
         for p in data.db.live_posts(&actor.key).await? {
             if !wanted.contains(&(actor.key.clone(), p.post.clone()))
                 && let Err(e) = retract(data, actor, &p.post).await
@@ -158,7 +218,19 @@ pub async fn sync(data: &Ctx, s: &db::Source) -> Result<()> {
 ///
 /// ponytail: Atlas and Delta pointers are not resolved, only their known code
 /// hashes; the admin picks the kind for newer ones.
-async fn detect(data: &Ctx, id: &str, code_hash: &str, state: &[u8]) -> Result<String> {
+/// The kind of contract `id` (base58), as [`sync`] will read it.
+pub async fn kind_of(app: &App, id: &str) -> Result<String> {
+    let instance =
+        ContractInstanceId::from_str(id).map_err(|e| anyhow!("contract id {id}: {e}"))?;
+    let (state, _, code_hash) = app
+        .node
+        .get_contract(instance)
+        .await?
+        .with_context(|| format!("contract {id} is not on the network"))?;
+    detect(app, id, &code_hash, &state).await
+}
+
+async fn detect(data: &App, id: &str, code_hash: &str, state: &[u8]) -> Result<String> {
     let kind = classify(id, code_hash, state, &Resolved::default(), || Ok(None))?;
     if kind != Kind::Unknown {
         return Ok(kind.name().into());
@@ -342,5 +414,14 @@ mod tests {
             Some("http://127.0.0.1:7509/v1/contract/web/ID/a.html")
         );
         assert_eq!(link(kinds::RIVER_ROOM, "freenet:ID/x"), None);
+    }
+
+    #[test]
+    fn user_kinds_are_single_author() {
+        for k in clover_extract::classify::KIND_NAMES {
+            assert!(!(is_user_allowed(k) && is_index(k)), "{k}");
+        }
+        assert!(is_user_allowed(kinds::FREEBIRD_FEED));
+        assert!(!is_user_allowed(kinds::UNKNOWN) && !is_user_allowed(kinds::FREEBIRD_INBOX));
     }
 }

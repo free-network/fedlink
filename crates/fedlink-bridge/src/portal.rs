@@ -147,6 +147,8 @@ async fn publish(app: &App, dir: &Path) -> Result<()> {
             .await?;
         db.set_setting("meta_published", &published).await?;
         info!(meta = %a.meta, "meta contract published");
+        // Subscribe to it now that it exists.
+        app.sources_changed.notify_one();
     }
 
     // The pointer to the meta contract code.
@@ -464,6 +466,7 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Answer> {
             site,
             feed_path,
             owner_key,
+            contract,
         } => {
             let s = match owned(app, persona, handle).await? {
                 Ok(s) => s,
@@ -478,6 +481,8 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Answer> {
             c.site = site.clone();
             c.feed_path = feed_path.clone();
             c.owner_key = owner_key.clone();
+            c.contract = contract.clone();
+            c.kind = None;
             // The same checks as the admin's, on the account's own name.
             let check = SourceConfig {
                 name: ap::account_host(domain, &c.name).0,
@@ -485,6 +490,24 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Answer> {
             };
             if let Some(p) = check.problem() {
                 return Ok(Err(p));
+            }
+            // Only single-author contracts: multi-user ones get an extractor
+            // subdomain from the admin.
+            if let Some(id) = &c.contract {
+                match crate::extract::kind_of(app, id).await {
+                    Ok(kind) if crate::extract::is_index(&kind) => {
+                        return Ok(Err(format!(
+                            "{kind} has many authors: ask the bridge's admin for it"
+                        )));
+                    }
+                    Ok(kind) if !crate::extract::is_user_allowed(&kind) => {
+                        return Ok(Err(format!(
+                            "{kind} contracts cannot be linked to an account"
+                        )));
+                    }
+                    Ok(kind) => db.set_detected_kind(&c.name, &kind).await?,
+                    Err(e) => return Ok(Err(format!("reading {id}: {e:#}"))),
+                }
             }
             db.update_source(&c).await?;
             Ok(handle.clone())
@@ -565,6 +588,7 @@ async fn persona_state(app: &App, persona: &str) -> Result<PersonaState> {
     let me = app.db.persona(persona).await?;
     let mut accounts = Vec::new();
     for s in app.db.owned(persona).await? {
+        let kind = s.kind().map(str::to_owned);
         let (followers, _, posts, _) = app.db.counts(&s.config.name).await?;
         accounts.push(OwnedAccount {
             handle: ap::handle(&app.domain, &s.config.name),
@@ -573,6 +597,8 @@ async fn persona_state(app: &App, persona: &str) -> Result<PersonaState> {
             site: s.config.site,
             feed_path: s.config.feed_path,
             owner_key: s.config.owner_key,
+            kind,
+            contract: s.config.contract,
             enabled: s.config.enabled,
             claimed: s.parent.is_some(),
             posts,

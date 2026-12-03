@@ -255,7 +255,7 @@ impl Object for DbActor {
                 .db
                 .source(&name)
                 .await?
-                .filter(|s| !s.is_extracted())
+                .filter(|s| s.is_account())
                 .map(|s| DbActor::local(&data.domain, &s)));
         }
         let Some(a) = data.db.actor(id.as_str()).await? else {
@@ -1001,7 +1001,7 @@ async fn enabled_source(data: &Ctx, name: &str) -> Result<db::Source, Error> {
     data.db
         .source(name)
         .await?
-        .filter(|s| s.config.enabled && !s.is_extracted())
+        .filter(|s| s.config.enabled && s.is_account())
         .ok_or_else(|| not_found(name))
 }
 

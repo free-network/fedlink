@@ -89,7 +89,7 @@ async fn status(State(app): AppState) -> Result<Json<Status>, ApiError> {
         // An extracted contract shows as its group account, with its accounts below.
         let mut accounts = Vec::new();
         let mut account = s.config.name.clone();
-        if s.is_extracted() {
+        if s.is_index() {
             account = format!("{0}.{0}", s.config.name);
             for a in app.db.accounts(&s.config.name).await? {
                 let (followers, _, posts, _) = app.db.counts(&a.config.name).await?;

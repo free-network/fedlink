@@ -12,6 +12,9 @@ Design and usage are in README.md. Crates:
   `source.domain`; `ap::account_host` / `ap::account_name` map between the two.
 - `fedlink-cli` (`fedlink`), `fedlink-admin` (Dioxus), `fedlink-site` (browser
   widget, Rust API, and the `FedlinkSite` TS API in `js.rs`), `fedlink-delegate` (owner key on the node).
+- Portal (AGPL, uses viso-auth): `fedlink-portal` (Dioxus page the bridge
+  publishes), `fedlink-meta-contract` (registrations), `fedlink-bridge/src/portal.rs`
+  (publishing, requests). Protocol types: `fedlink_core::portal`.
 
 Rules:
 
@@ -26,6 +29,13 @@ Rules:
   Migrations and queries must run on both SQLite and Postgres: TEXT/BIGINT
   only, `$N` placeholders. Check with
   `FEDLINK_TEST_DATABASE=postgres://… cargo test -p fedlink-bridge db::`.
+- The meta contract wasm is committed (`scripts/build-meta-wasm.sh`); its code
+  hash is the meta contract's address, so rebuild it only on purpose: the
+  bridge then publishes it under a higher pointer version. `pointer-v1.wasm`
+  (freenet-migrate) and `web-container-contract.wasm` (the portal's address)
+  in `fedlink-bridge` must never change.
+- Users may only link extractor kinds in `extract::is_user_allowed`; add a
+  kind there only if it has a single author.
 - `SHARD_CODE_HASH` in core pins freenet-shared's committed shard wasm. A test
   checks it. Changing it moves every shard key.
 - Keep the browser crates' `dioxus` / `wasm-bindgen` versions in step with

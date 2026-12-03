@@ -55,12 +55,17 @@ River room, a Freebird or Radica feed, a Calliope board or thread, or a
 website. Choose "Extracted contract" in the admin UI and give the contract id.
 The bridge detects the kind, or you pick one when detection fails.
 
-- Every author gets an account on the source's subdomain:
-  `@ada@room.bridge.example.org`. The name comes from the author's profile
-  where the contract has one.
-- The group account `@room@room.bridge.example.org` (an ActivityPub `Group`)
-  boosts every author's posts, so a single follow covers the whole contract.
-  Posts without an author come from the group itself.
+- The admin adds multi-user indexes (a River room, a Calliope board or
+  thread, a directory). Each gets an extractor subdomain. Every author has an
+  account there,
+  `@ada@room.bridge.example.org`, named from their profile where the contract
+  has one. The group account `@room@room.bridge.example.org` (an ActivityPub
+  `Group`) boosts every author's posts, so one follow covers the whole
+  contract; posts without an author come from the group itself.
+- Single-author contracts (a Freebird or Radica feed, a Pixie album, a
+  website) are not the admin's: their owners link them to an account on
+  their user subdomain in the portal. Users can only link kinds on an
+  allowlist (`extract::is_user_allowed`), so new kinds stay off until listed.
 - Markdown is rendered to HTML. Posts the source marks NSFW are sent as
   sensitive. Changed docs send an Update, and vanished docs send a Delete.
 - Docs whose authors opted out of indexing are not bridged.
@@ -70,6 +75,32 @@ subdomains; each subdomain's homepage lists its accounts.
 
 Subdomains need wildcard DNS and a wildcard TLS certificate (`*.bridge.example.org`)
 on the reverse proxy, and the proxy must pass the `Host` header through.
+
+## Portal
+
+With `portal` set in `fedlink.toml` (the output of `nix build .#fedlink-portal`),
+the bridge publishes a Freenet page where people get accounts themselves:
+
+1. They sign in with their [Viso](https://github.com/scobru/viso) persona. A
+   verified badge (GitHub, Google or a Freenet ghostkey) is required.
+2. They claim a user subdomain, e.g. `ada.bridge.example.org`, and create
+   accounts on it (`@blog@ada.bridge.example.org`). Each account links a
+   website feed, an owner outbox, or one of their single-author contracts.
+3. They can claim an author account the bridge made on an extractor
+   subdomain.
+
+New subdomains, accounts and claims wait for the admin. The admin UI lists
+them, and approvals can be switched off there.
+
+How it works: the bridge publishes the page (a web container signed with its
+key), a meta contract and a [freenet-migrate](https://github.com/freenet/freenet-migrate)
+pointer to it, so the meta contract's code can be upgraded. The meta contract
+holds the bridge's signed config and the registrations of signed-in app keys.
+It checks each registration's Viso credential itself
+([viso-auth](https://github.com/free-network/viso-auth)). Each app key writes
+its requests to its own shard, and the bridge answers in a shard of its own.
+Both are encrypted with X25519 derived from the two ed25519 keys. Every
+request has an id, and the page waits until its answer appears.
 
 ## Running the bridge
 

@@ -315,6 +315,7 @@ fn AccountCard(account: OwnedAccount, on_send: EventHandler<Request>) -> Element
     let mut site = use_signal(|| a.site.clone().unwrap_or_default());
     let mut feed = use_signal(|| a.feed_path.clone().unwrap_or_default());
     let mut owner = use_signal(|| a.owner_key.clone().unwrap_or_default());
+    let mut contract = use_signal(|| a.contract.clone().unwrap_or_default());
     let mut confirm = use_signal(|| false);
     let handle = a.handle.clone();
     let (h1, h2, h3) = (handle.clone(), handle.clone(), handle.clone());
@@ -350,11 +351,18 @@ fn AccountCard(account: OwnedAccount, on_send: EventHandler<Request>) -> Element
                             site: opt(site()),
                             feed_path: opt(feed()),
                             owner_key: opt(owner()),
+                            contract: opt(contract()),
                         });
                     },
                     label { "Freenet website (contract id)" input { r#type: "text", value: "{site}", oninput: move |e| site.set(e.value()) } }
                     label { "Feed path inside the website" input { r#type: "text", value: "{feed}", placeholder: "feed.xml", oninput: move |e| feed.set(e.value()) } }
                     label { "Owner public key (posts from its outbox)" input { r#type: "text", value: "{owner}", oninput: move |e| owner.set(e.value()) } }
+                    p { class: "muted", "Or instead of those:" }
+                    label {
+                        "A Freenet contract of yours to extract: a Freebird or Radica feed, a Pixie album, a website"
+                        if let Some(k) = &a.kind { span { class: "muted", " (now: {k})" } }
+                        input { r#type: "text", value: "{contract}", oninput: move |e| contract.set(e.value()) }
+                    }
                     button { r#type: "submit", "Save sources" }
                 }
             }

@@ -31,9 +31,30 @@ pub struct Source {
 }
 
 impl Source {
-    /// An extracted contract's own row: configuration only, not an account.
+    /// Reads an extracted contract (either layout, see `crate::extract`).
     pub fn is_extracted(&self) -> bool {
         self.config.contract.is_some()
+    }
+
+    /// The extractor kind in use: the admin's, else the detected one.
+    pub fn kind(&self) -> Option<&str> {
+        self.config
+            .kind
+            .as_deref()
+            .or(self.detected_kind.as_deref())
+    }
+
+    /// An extracted multi-user index: its row is configuration, its accounts
+    /// live on its subdomain.
+    pub fn is_index(&self) -> bool {
+        self.is_extracted() && self.kind().is_some_and(crate::extract::is_index)
+    }
+
+    /// Served as an actor: everything but an extracted contract's own row,
+    /// except a user's account that extracts a single-author contract.
+    pub fn is_account(&self) -> bool {
+        !self.is_extracted()
+            || self.persona.is_some() && self.kind().is_some_and(crate::extract::is_user_allowed)
     }
 }
 
@@ -1034,7 +1055,22 @@ mod tests {
         let accounts = db.accounts("room").await.unwrap();
         assert_eq!(accounts.len(), 2);
         assert_eq!(accounts[0].author.as_deref(), Some("key1"));
-        assert!(db.source("room").await.unwrap().unwrap().is_extracted());
+        let room = db.source("room").await.unwrap().unwrap();
+        assert!(
+            room.is_extracted() && !room.is_account(),
+            "kind not known yet"
+        );
+        db.set_detected_kind("room", "river-room").await.unwrap();
+        let room = db.source("room").await.unwrap().unwrap();
+        assert!(room.is_index() && !room.is_account());
+        db.set_detected_kind("room", "freebird-feed").await.unwrap();
+        let room = db.source("room").await.unwrap().unwrap();
+        assert!(
+            !room.is_index() && !room.is_account(),
+            "single-author: users only"
+        );
+        db.set_owner("room", Some("p1")).await.unwrap();
+        assert!(db.source("room").await.unwrap().unwrap().is_account());
 
         c.enabled = false;
         db.update_source(&c).await.unwrap();

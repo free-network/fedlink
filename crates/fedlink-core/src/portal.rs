@@ -185,12 +185,16 @@ pub enum Request {
     DeleteAccount {
         handle: String,
     },
-    /// What an owned account publishes: a website feed and/or an owner outbox.
+    /// What an owned account publishes: a website feed and/or an owner
+    /// outbox, or a single-author contract to extract (a feed, a profile, a
+    /// website; multi-user ones are the admin's).
     LinkSources {
         handle: String,
         site: Option<String>,
         feed_path: Option<String>,
         owner_key: Option<String>,
+        #[serde(default)]
+        contract: Option<String>,
     },
     /// Take over the account the bridge made for an author of an extracted
     /// contract (the admin decides).
@@ -237,6 +241,11 @@ pub struct OwnedAccount {
     pub site: Option<String>,
     pub feed_path: Option<String>,
     pub owner_key: Option<String>,
+    /// A single-author contract this account extracts, and its kind.
+    #[serde(default)]
+    pub contract: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
     pub enabled: bool,
     /// Claimed from an extracted contract (profile only).
     pub claimed: bool,
