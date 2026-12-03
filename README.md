@@ -95,9 +95,9 @@ on the reverse proxy, and the proxy must pass the `Host` header through.
 With `portal` set in `fedlink.toml` (the output of `nix build .#fedlink-portal`),
 the bridge publishes a Freenet page where people get accounts themselves:
 
-1. They sign in with their [Viso](https://github.com/scobru/viso) persona. A
-   verified badge (GitHub, Google or a Freenet ghostkey) is required.
-2. They claim a user subdomain, e.g. `ada.bridge.example.org` (permanent: one
+1. They sign in with their [Viso](https://github.com/scobru/viso) persona.
+2. With a verified badge on it (GitHub, Google or a Freenet ghostkey) they
+   claim a user subdomain, e.g. `ada.bridge.example.org` (permanent: one
    per persona, never changed; a second request is refused at once), and make
    accounts on it (`@blog@ada.bridge.example.org`) with a wizard: name, what
    it posts, the details, a last look. An account posts from a website feed,

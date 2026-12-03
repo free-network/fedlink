@@ -14,8 +14,6 @@ enum Phase {
     Loading(&'static str),
     Failed(String),
     SignedOut,
-    /// Signed in, but the persona has no badge this bridge accepts.
-    NoBadge,
     Ready,
 }
 
@@ -73,13 +71,9 @@ pub fn App() -> Element {
         };
         if id.badge.is_none() {
             phase.set(Phase::Loading("Looking for your Viso badge…"));
-            match p.find_badge(&mut id).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    identity.set(Some(id));
-                    return phase.set(Phase::NoBadge);
-                }
-                Err(e) => return phase.set(Phase::Failed(e)),
+            // None found: signed in all the same, just without a subdomain.
+            if let Err(e) = p.find_badge(&mut id).await {
+                return phase.set(Phase::Failed(e));
             }
         }
         phase.set(Phase::Loading("Registering with the bridge…"));
@@ -170,7 +164,7 @@ pub fn App() -> Element {
         Phase::SignedOut => rsx! {
             section { class: "card",
                 div { class: "card-header", h2 { "Sign in" } }
-                p { style: "margin-top: 0", "Sign in with your Viso persona. A verified badge (GitHub, Google or a Freenet ghostkey) is needed to get accounts here." }
+                p { style: "margin-top: 0", "Sign in with your Viso persona. A subdomain of your own needs a verified badge on it (GitHub, Google or a Freenet ghostkey); claiming an account the bridge already made does not." }
                 label { "Name this device"
                     span { class: "hint", "Each sign-in is a device; you can unlink devices later" }
                     input { r#type: "text", value: "{device_name}", oninput: move |e| device_name.set(e.value()) }
@@ -189,16 +183,6 @@ pub fn App() -> Element {
                         "Sign in with Viso"
                     }
                 }
-            }
-        },
-        Phase::NoBadge => rsx! {
-            section { class: "card",
-                div { class: "card-header",
-                    h2 { "A badge is needed" }
-                    span { class: "badge warn", "No badge" }
-                }
-                p { style: "margin-top: 0", "Your Viso persona has no verified badge yet. Get one in Viso (GitHub, Google or ghostkey), then reload this page." }
-                SignOut { portal, phase }
             }
         },
         Phase::Ready => {
@@ -262,6 +246,15 @@ pub fn App() -> Element {
                                     }
                                 }
                             }
+                        }
+                    },
+                    (None, None) if identity().is_some_and(|i| i.badge.is_none()) => rsx! {
+                        section { class: "card",
+                            div { class: "card-header",
+                                h2 { "Choose your subdomain" }
+                                span { class: "badge warn", "Badge needed" }
+                            }
+                            p { style: "margin-top: 0", "A subdomain needs a verified badge on your Viso persona: GitHub, Google or a Freenet ghostkey. Get one in Viso, then reload this page. You can claim accounts the bridge made for you below without one." }
                         }
                     },
                     (None, None) => rsx! { ClaimSubdomain { domain: domain.clone(), busy, on_send: send } },

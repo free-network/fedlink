@@ -495,7 +495,7 @@ fn PersonaRow(
                 if p.banned.is_some() { " " span { class: "badge err", "Banned" } }
                 br {}
                 span { class: "muted",
-                    "{p.proof}"
+                    if p.proof.is_empty() { "no badge" } else { "{p.proof}" }
                     if !p.accounts.is_empty() { {format!(" · {}", p.accounts.join(", "))} }
                 }
                 if let Some(r) = &p.banned {

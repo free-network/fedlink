@@ -20,6 +20,7 @@ freenet-main-contract = ["freenet-stdlib/contract"]
 fedlink-core.workspace = true
 freenet-stdlib.workspace = true
 viso-auth.workspace = true
+ed25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

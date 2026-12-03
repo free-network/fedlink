@@ -1,5 +1,5 @@
-//! A fedlink bridge's Freenet page: badge holders sign in with Viso and ask
-//! the bridge for a subdomain and accounts (see `fedlink_core::portal`). The
+//! A fedlink bridge's Freenet page: people sign in with Viso and ask the
+//! bridge for a subdomain (badge holders) and accounts (see `fedlink_core::portal`). The
 //! bridge publishes it with its settings in `config.json`.
 
 #[cfg(target_arch = "wasm32")]

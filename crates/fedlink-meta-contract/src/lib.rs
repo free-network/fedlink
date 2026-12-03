@@ -5,16 +5,19 @@
 //! state or a [`MetaDelta`]: the higher config version wins, registrations
 //! are added (one per persona and app key) and never removed.
 //!
-//! A registration is admitted by its Viso credential: a sign-in certificate
-//! for the portal's app path naming the app key, plus a PoH or ghostkey badge
-//! (`viso_auth::Credential::check`), and the app key's signature.
+//! A registration is admitted by its Viso sign-in certificate for the
+//! portal's app path naming the app key, and the app key's signature. A PoH
+//! or ghostkey badge (`viso_auth::Credential::check`) is optional: the bridge
+//! asks for one before giving out a subdomain. A badged registration replaces
+//! a bare one of the same persona and app key.
 //!
 //! ponytail: registrations only grow, capped at [`MAX_REGISTRATIONS`]; a new
 //! code version (the pointer) starts a fresh list the bridge carries over.
 
+use ed25519_dalek::VerifyingKey;
 use fedlink_core::portal::{MetaState, Registration, SignedConfig, parse_meta_params};
 use serde::{Deserialize, Serialize};
-use viso_auth::{Credential, Editor, PohIssuer};
+use viso_auth::{Cert, Credential, PohIssuer, Proof};
 
 pub const MAX_REGISTRATIONS: usize = 10_000;
 
@@ -25,18 +28,56 @@ pub struct MetaDelta {
     pub registrations: Vec<Registration>,
 }
 
+/// A registration's credential: Viso's, with a badge, or the sign-in
+/// certificate alone.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum AnyCredential {
+    Badged(Credential),
+    Bare { persona: [u8; 32], cert: Cert },
+}
+
+/// Who a registration admits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Registrant {
+    pub persona: VerifyingKey,
+    pub app_key: VerifyingKey,
+    /// The badge, if the credential has one.
+    pub proof: Option<Proof>,
+}
+
+impl Registrant {
+    fn id(&self) -> ([u8; 32], [u8; 32]) {
+        (self.persona.to_bytes(), self.app_key.to_bytes())
+    }
+}
+
 /// Checks one registration for the meta contract of `params`.
 pub fn check_registration(
     r: &Registration,
     params: &[u8],
     issuers: &[PohIssuer<'_>],
-) -> Result<Editor, String> {
+) -> Result<Registrant, String> {
     let (_, app_path) = parse_meta_params(params)?;
-    let credential: Credential =
+    let credential: AnyCredential =
         serde_json::from_slice(&r.credential).map_err(|e| e.to_string())?;
-    let editor = credential.check_with(app_path, issuers)?;
-    r.verify(&editor.app_key, params)?;
-    Ok(editor)
+    let who = match credential {
+        AnyCredential::Badged(c) => {
+            let e = c.check_with(app_path, issuers)?;
+            Registrant {
+                persona: e.persona,
+                app_key: e.app_key,
+                proof: Some(e.proof),
+            }
+        }
+        AnyCredential::Bare { persona, cert } => Registrant {
+            persona: VerifyingKey::from_bytes(&persona).map_err(|e| e.to_string())?,
+            app_key: viso_auth::owner_app_key(&persona, app_path, &cert)?,
+            proof: None,
+        },
+    };
+    r.verify(&who.app_key, params)?;
+    Ok(who)
 }
 
 /// Parses and checks a whole state.
@@ -53,8 +94,7 @@ pub fn check_state(
     }
     let mut seen = Vec::with_capacity(s.registrations.len());
     for r in &s.registrations {
-        let e = check_registration(r, params, issuers)?;
-        let id = (e.persona.to_bytes(), e.app_key.to_bytes());
+        let id = check_registration(r, params, issuers)?.id();
         if seen.contains(&id) {
             return Err("duplicate registration".into());
         }
@@ -89,18 +129,34 @@ pub fn merge(
         },
         (None, None) => return Err("the first update needs the bridge's config".into()),
     };
+    // Per registration: its id and whether it has a badge (stored ones
+    // were checked when added).
     let mut seen: Vec<_> = s
         .registrations
         .iter()
-        .filter_map(|r| check_registration(r, params, issuers).ok())
-        .map(|e| (e.persona.to_bytes(), e.app_key.to_bytes()))
+        .map(|r| {
+            check_registration(r, params, issuers)
+                .map(|e| (e.id(), e.proof.is_some()))
+                .ok()
+        })
         .collect();
     for r in delta.registrations {
         let e = check_registration(&r, params, issuers)?;
-        let id = (e.persona.to_bytes(), e.app_key.to_bytes());
-        if !seen.contains(&id) {
-            seen.push(id);
-            s.registrations.push(r);
+        let entry = Some((e.id(), e.proof.is_some()));
+        match seen
+            .iter()
+            .position(|x| x.is_some_and(|(id, _)| id == e.id()))
+        {
+            None => {
+                seen.push(entry);
+                s.registrations.push(r);
+            }
+            // A badge came later: it replaces the bare registration.
+            Some(i) if e.proof.is_some() && seen[i].is_some_and(|(_, badged)| !badged) => {
+                seen[i] = entry;
+                s.registrations[i] = r;
+            }
+            Some(_) => {}
         }
     }
     if s.registrations.len() > MAX_REGISTRATIONS {
@@ -207,7 +263,7 @@ mod tests {
     const APP: &str = "/v1/contract/web/Portal/";
 
     #[test]
-    fn registrations_need_a_badge_and_the_app_key() {
+    fn registrations_need_the_app_key_and_a_badge_may_come_later() {
         let bridge = SigningKey::generate(&mut OsRng);
         let params = meta_params(&bridge.verifying_key(), APP);
         let config = |version| {
@@ -274,11 +330,61 @@ mod tests {
             registrations: vec![],
         };
         assert!(merge(Some(s.clone()), delta, &params, &issuers).is_err());
+        // Someone else's badge is refused.
         let delta = MetaDelta {
             config: None,
             registrations: vec![person(false)],
         };
         assert!(merge(Some(s.clone()), delta, &params, &issuers).is_err());
+
+        // No badge: admitted on the certificate alone; a badge later replaces it.
+        let persona = SigningKey::generate(&mut OsRng);
+        let app = SigningKey::generate(&mut OsRng);
+        let pk = persona.verifying_key().to_bytes();
+        let bare = AnyCredential::Bare {
+            persona: pk,
+            cert: cert(&persona, &app, APP),
+        };
+        let bare = Registration::new(serde_json::to_vec(&bare).unwrap(), &app, &params);
+        assert_eq!(
+            check_registration(&bare, &params, &issuers).unwrap().proof,
+            None
+        );
+        let add = |s: &MetaState, r: &Registration| {
+            merge(
+                Some(s.clone()),
+                MetaDelta {
+                    config: None,
+                    registrations: vec![r.clone()],
+                },
+                &params,
+                &issuers,
+            )
+            .unwrap()
+        };
+        let s3 = add(&s, &bare);
+        assert_eq!(s3.registrations.len(), 2);
+        let badged = Credential {
+            persona: pk,
+            cert: cert(&persona, &app, APP),
+            badge: Badge::Poh(slot(&iss, &kp, &pk)),
+        };
+        let badged = Registration::new(serde_json::to_vec(&badged).unwrap(), &app, &params);
+        let s4 = add(&s3, &badged);
+        assert_eq!(
+            s4.registrations,
+            [s.registrations[0].clone(), badged.clone()]
+        );
+        // ...and a bare one does not replace a badged one.
+        assert_eq!(add(&s4, &bare), s4);
+        check_state(&serde_json::to_vec(&s4).unwrap(), &params, &issuers).unwrap();
+        // A certificate for another app key is refused.
+        let wrong = AnyCredential::Bare {
+            persona: pk,
+            cert: cert(&persona, &SigningKey::generate(&mut OsRng), APP),
+        };
+        let wrong = Registration::new(serde_json::to_vec(&wrong).unwrap(), &app, &params);
+        assert!(check_registration(&wrong, &params, &issuers).is_err());
 
         // Another portal's meta contract does not accept it.
         let elsewhere = meta_params(&bridge.verifying_key(), "/v1/contract/web/Other/");

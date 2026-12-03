@@ -880,7 +880,22 @@ impl Db {
             .bind(registration)
             .execute(&self.pool)
             .await?;
-        Ok(done.rows_affected() > 0)
+        if proof.is_empty() {
+            return Ok(done.rows_affected() > 0);
+        }
+        // A badge that came later (the meta contract replaced the bare registration).
+        let badged =
+            sqlx::query("UPDATE personas SET proof = $2 WHERE persona = $1 AND proof = ''")
+                .bind(persona)
+                .bind(proof)
+                .execute(&self.pool)
+                .await?;
+        sqlx::query("UPDATE app_keys SET registration = $2 WHERE app_key = $1")
+            .bind(app_key)
+            .bind(registration)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0 || badged.rows_affected() > 0)
     }
 
     /// Every registration JSON, unlinked devices' too (a new meta contract

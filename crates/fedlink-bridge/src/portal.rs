@@ -357,9 +357,11 @@ async fn registrations(app: &App) -> Result<()> {
                     continue;
                 }
             };
+        // Empty: no badge (enough for anything but a subdomain).
         let proof = match editor.proof {
-            Proof::Poh { provider, key_id } => format!("poh:{provider}:{key_id}"),
-            Proof::Ghostkey { fingerprint, .. } => format!("ghostkey:{fingerprint}"),
+            Some(Proof::Poh { provider, key_id }) => format!("poh:{provider}:{key_id}"),
+            Some(Proof::Ghostkey { fingerprint, .. }) => format!("ghostkey:{fingerprint}"),
+            None => String::new(),
         };
         let app_key = key_to_string(&editor.app_key);
         let persona = key_to_string(&editor.persona);
@@ -435,6 +437,9 @@ async fn requests(app: &App) -> Result<()> {
 
 /// A request refused at once, before the admin sees it: a second subdomain
 /// (subdomains are permanent), or one while another is still waiting.
+/// Why a persona without a badge gets no subdomain.
+pub const NO_BADGE: &str = "a subdomain needs a verified badge (GitHub, Google or a Freenet ghostkey) on your Viso persona: get one in Viso, then reload the portal";
+
 async fn refused(app: &App, persona: &str, req: &Request) -> Result<Option<String>> {
     if let Some(reason) = app.db.persona(persona).await?.and_then(|p| p.banned) {
         return Ok(Some(format!("you are banned from this bridge: {reason}")));
@@ -445,7 +450,11 @@ async fn refused(app: &App, persona: &str, req: &Request) -> Result<Option<Strin
     let Request::ClaimSubdomain { .. } = req else {
         return Ok(None);
     };
-    if let Some(sub) = app.db.persona(persona).await?.and_then(|p| p.subdomain) {
+    let p = app.db.persona(persona).await?;
+    if p.as_ref().is_none_or(|p| p.proof.is_empty()) {
+        return Ok(Some(NO_BADGE.into()));
+    }
+    if let Some(sub) = p.and_then(|p| p.subdomain) {
         return Ok(Some(format!(
             "you have {sub}.{} already; subdomains are permanent",
             app.domain

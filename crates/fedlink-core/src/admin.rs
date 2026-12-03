@@ -179,7 +179,7 @@ pub struct PersonaStatus {
     /// Viso persona key (base58).
     pub persona: String,
     pub subdomain: Option<String>,
-    /// The badge that admitted it.
+    /// The badge it signed in with; empty: none (no subdomain then).
     pub proof: String,
     /// Handles of its accounts.
     pub accounts: Vec<String>,

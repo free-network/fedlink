@@ -5,7 +5,7 @@
 //!   bridge's freenet-migrate pointer ([`META_APP_ID`]), so its code can be
 //!   upgraded. Parameters: [`meta_params`]. State: [`MetaState`]: the
 //!   bridge's [`Config`], signed by it, and the [`Registration`]s of
-//!   badge holders, each checked by the contract.
+//!   signed-in personas, each checked by the contract.
 //! * A registered app key writes its requests to its own shard
 //!   [`REQUESTS`]; the bridge answers in [`responses_name`]. Both logs hold
 //!   [`Sealed`] entries, encrypted between the app key and the bridge key
@@ -120,11 +120,11 @@ pub struct SignedConfig {
     pub signature: Signature,
 }
 
-/// A badge holder's app key, admitted by its Viso credential.
+/// A persona's app key, admitted by its Viso sign-in (and badge, if any).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Registration {
-    /// `viso_auth::Credential` as JSON: persona, sign-in certificate naming
-    /// the app key, badge.
+    /// `fedlink_meta_contract::AnyCredential` as JSON: persona, sign-in
+    /// certificate naming the app key, and a badge if the persona has one.
     pub credential: Vec<u8>,
     /// The app key's signature over [`register_message`].
     pub signature: Signature,

@@ -9,7 +9,7 @@ use fedlink_core::portal::{
     Request, SUBDOMAIN, Sealed, meta_params, meta_pointer_id, meta_pointer_params, responses_name,
 };
 use fedlink_core::{CONTRACT_WASM, Entry, Log, params, parse_key, read, write};
-use fedlink_meta_contract::MetaDelta;
+use fedlink_meta_contract::{AnyCredential, MetaDelta};
 use fedlink_site::Site;
 use freenet_migrate::pointer::PointerRecord;
 use freenet_stdlib::prelude::{ContractKey, Parameters};
@@ -319,10 +319,17 @@ impl Portal {
                 .await?;
         }
         let (key, params, meta) = self.meta().await?;
-        let credential = Credential {
-            persona: id.persona,
-            cert: id.cert.clone(),
-            badge: id.badge.clone().ok_or("no badge")?,
+        // Without a badge the certificate alone: enough for all but a subdomain.
+        let credential = match id.badge.clone() {
+            Some(badge) => AnyCredential::Badged(Credential {
+                persona: id.persona,
+                cert: id.cert.clone(),
+                badge,
+            }),
+            None => AnyCredential::Bare {
+                persona: id.persona,
+                cert: id.cert.clone(),
+            },
         };
         let credential = serde_json::to_vec(&credential).map_err(|e| e.to_string())?;
         if meta
