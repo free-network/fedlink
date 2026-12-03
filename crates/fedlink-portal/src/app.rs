@@ -569,6 +569,7 @@ fn Devices(
     on_send: EventHandler<Request>,
 ) -> Element {
     let mut confirm = use_signal(|| None::<String>);
+    let mut renaming = use_signal(|| None::<String>);
     if devices.is_empty() {
         return rsx! {};
     }
@@ -584,6 +585,35 @@ fn Devices(
                             if d.app_key == me { span { class: "badge info", style: "margin-left: .5rem", "This device" } }
                             br {}
                             code { {format!("{}…", &d.app_key[..12.min(d.app_key.len())])} }
+                            // Only this device can name itself.
+                            if d.app_key == me {
+                                if let Some(name) = renaming() {
+                                    span { class: "actions", style: "margin-top: .4rem",
+                                        input { r#type: "text", value: "{name}", oninput: move |e| renaming.set(Some(e.value())) }
+                                        button {
+                                            class: "primary",
+                                            disabled: busy || name.trim().is_empty(),
+                                            onclick: move |_| {
+                                                if let Some(n) = renaming() {
+                                                    on_send.call(Request::NameDevice { name: n.trim().to_owned() });
+                                                }
+                                                renaming.set(None);
+                                            },
+                                            "Save"
+                                        }
+                                        button { onclick: move |_| renaming.set(None), "Cancel" }
+                                    }
+                                } else {
+                                    button {
+                                        style: "margin-left: .5rem",
+                                        onclick: {
+                                            let current = d.name.clone().unwrap_or_default();
+                                            move |_| renaming.set(Some(current.clone()))
+                                        },
+                                        if d.name.is_some() { "Rename" } else { "Name it" }
+                                    }
+                                }
+                            }
                         }
                         if confirm() == Some(d.app_key.clone()) {
                             span { class: "actions",
