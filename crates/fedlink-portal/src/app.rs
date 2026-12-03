@@ -388,6 +388,24 @@ impl SourceKind {
             Self::Contract => "A contract of mine (feed, album, website)",
         }
     }
+
+    /// What the option is, and how to use it.
+    fn explain(self) -> &'static str {
+        match self {
+            Self::Website => {
+                "Your Freenet website already has an RSS, Atom or JSON feed. The bridge reads it and posts each new entry; edited entries are updated. Give the website's contract id and the feed's path inside it. Nothing else changes on your site."
+            }
+            Self::Outbox => {
+                "You write posts (and follows, unfollows, deletes) yourself, signed with your owner key: with the fedlink command line tool, or from your site with the fedlink compose widget. Give the owner public key; the bridge posts what lands in its outbox."
+            }
+            Self::Both => {
+                "A website's feed plus an owner outbox on the same account: feed entries go out automatically, and you can post, follow and delete on top of them."
+            }
+            Self::Contract => {
+                "Something of yours that already lives on Freenet: a Freebird or Radica feed, a Pixie album, or a website. The bridge reads its posts directly, no feed file needed. Give its contract id; only single-author contracts can be linked here."
+            }
+        }
+    }
 }
 
 /// What to post to prove a claim.
@@ -599,7 +617,10 @@ fn AccountCard(
                                     checked: kind() == k,
                                     onchange: move |_| kind.set(k),
                                 }
-                                {k.label()}
+                                span {
+                                    strong { {k.label()} }
+                                    span { class: "hint", {k.explain()} }
+                                }
                             }
                         }
                     }

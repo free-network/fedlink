@@ -103,7 +103,9 @@ input[type=text]:disabled { background: #f2f4f7; color: var(--muted); }
 label.check { display: flex; align-items: center; gap: .5rem; font-weight: 500; }
 fieldset.choices { border: 0; padding: 0; margin: .9rem 0 0; }
 fieldset.choices legend { font-size: .875rem; font-weight: 550; padding: 0; }
-fieldset.choices label.check { margin: .45rem 0 0; }
+fieldset.choices label.check { margin: .6rem 0 0; align-items: flex-start; }
+fieldset.choices label.check input { margin-top: .25rem; }
+fieldset.choices .hint { font-weight: 400; }
 form .actions { margin-top: 1.25rem; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 1.25rem; }
 @media (max-width: 640px) { .form-grid { grid-template-columns: minmax(0, 1fr); } .page { padding: 1.25rem 1rem 2rem; } }
