@@ -48,8 +48,8 @@ pub fn parse_meta_params(p: &[u8]) -> Result<(VerifyingKey, &str), String> {
         return Err("meta parameters are too short".into());
     }
     let (key, path) = p.split_at(32);
-    let key = VerifyingKey::from_bytes(key.try_into().expect("32 bytes"))
-        .map_err(|e| e.to_string())?;
+    let key =
+        VerifyingKey::from_bytes(key.try_into().expect("32 bytes")).map_err(|e| e.to_string())?;
     Ok((key, std::str::from_utf8(path).map_err(|e| e.to_string())?))
 }
 
@@ -136,7 +136,9 @@ impl Registration {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     /// Take a subdomain (once; `a-z 0-9 _`).
-    ClaimSubdomain { name: String },
+    ClaimSubdomain {
+        name: String,
+    },
     /// A new account on the persona's subdomain.
     CreateAccount {
         name: String,
@@ -150,7 +152,9 @@ pub enum Request {
         summary: Option<String>,
         enabled: bool,
     },
-    DeleteAccount { handle: String },
+    DeleteAccount {
+        handle: String,
+    },
     /// What an owned account publishes: a website feed and/or an owner outbox.
     LinkSources {
         handle: String,
@@ -160,7 +164,9 @@ pub enum Request {
     },
     /// Take over the account the bridge made for an author of an extracted
     /// contract (the admin decides).
-    ClaimAuthor { handle: String },
+    ClaimAuthor {
+        handle: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -168,9 +174,15 @@ pub enum Request {
 pub enum Outcome {
     /// Waiting for the admin.
     Pending,
-    Done { detail: String },
-    Rejected { reason: String },
-    Failed { error: String },
+    Done {
+        detail: String,
+    },
+    Rejected {
+        reason: String,
+    },
+    Failed {
+        error: String,
+    },
 }
 
 impl Outcome {
@@ -253,7 +265,10 @@ mod tests {
         let bridge = SigningKey::from_bytes(&[2; 32]);
         let req = Request::ClaimSubdomain { name: "ada".into() };
         let s = Sealed::seal(&req, &app, &bridge.verifying_key(), [7; 24]);
-        assert_eq!(s.open::<Request>(&bridge, &app.verifying_key()).unwrap(), req);
+        assert_eq!(
+            s.open::<Request>(&bridge, &app.verifying_key()).unwrap(),
+            req
+        );
         let other = SigningKey::from_bytes(&[3; 32]);
         assert!(s.open::<Request>(&other, &app.verifying_key()).is_err());
     }
@@ -264,7 +279,11 @@ mod tests {
         let p = meta_params(&bridge.verifying_key(), "/v1/contract/web/X/");
         let (k, path) = parse_meta_params(&p).unwrap();
         assert_eq!((k, path), (bridge.verifying_key(), "/v1/contract/web/X/"));
-        let c = Config { version: 1, domain: "b.example".into(), approvals: true };
+        let c = Config {
+            version: 1,
+            domain: "b.example".into(),
+            approvals: true,
+        };
         let signed = SignedConfig::sign(c, &bridge, &p);
         signed.verify(&bridge.verifying_key(), &p).unwrap();
         let other = meta_params(&bridge.verifying_key(), "/v1/contract/web/Y/");
@@ -280,7 +299,12 @@ mod tests {
     fn wire_shapes() {
         let r: Request =
             serde_json::from_str(r#"{"op":"claim_author","handle":"@a@room.b"}"#).unwrap();
-        assert_eq!(r, Request::ClaimAuthor { handle: "@a@room.b".into() });
+        assert_eq!(
+            r,
+            Request::ClaimAuthor {
+                handle: "@a@room.b".into()
+            }
+        );
         assert_eq!(
             serde_json::to_string(&Outcome::Pending).unwrap(),
             r#"{"status":"pending"}"#

@@ -1,0 +1,29 @@
+[package]
+name = "fedlink-meta-contract"
+description = "A fedlink bridge's meta contract: its signed config and the Viso registrations of its portal's users"
+# viso-auth is AGPL-3.0-or-later.
+license = "AGPL-3.0-or-later"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["freenet-main-contract"]
+# The contract's entry points. The bridge uses the checks without them.
+freenet-main-contract = ["freenet-stdlib/contract"]
+
+[dependencies]
+fedlink-core.workspace = true
+freenet-stdlib.workspace = true
+viso-auth.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+viso-auth = { workspace = true, features = ["fixtures"] }
+ed25519-dalek = { workspace = true, features = ["rand_core"] }
+rand = "0.8"
