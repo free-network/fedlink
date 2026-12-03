@@ -38,6 +38,12 @@ struct Cli {
 enum Command {
     /// Test sources against a node, as the portal does before linking them.
     Test(probe::Test),
+    /// Ask the configured moderation model about some text (`[moderation]`).
+    Moderate {
+        /// Texts to judge, each as one field.
+        #[arg(required = true)]
+        text: Vec<String>,
+    },
 }
 
 /// The infrastructure; sources are managed in the admin UI.
@@ -129,6 +135,19 @@ async fn main() -> Result<()> {
         .with_context(|| format!("reading {}", cli.config.display()))?;
     let config: Config =
         toml::from_str(&text).with_context(|| format!("parsing {}", cli.config.display()))?;
+    if let Some(Command::Moderate { text }) = &cli.command {
+        let m = config
+            .moderation
+            .as_ref()
+            .context("no [moderation] in the configuration")?;
+        let moderator = moderation::Moderator::new(m)?;
+        let fields: Vec<(&str, &str)> = text.iter().map(|t| ("text", t.as_str())).collect();
+        match moderator.check(&fields).await {
+            Some(v) => println!("ok: {}\nreason: {}", v.ok, v.reason),
+            None => bail!("no verdict after three tries"),
+        }
+        return Ok(());
+    }
     if !config.admin_bind.ip().is_loopback() {
         bail!("admin_bind must be a loopback address: the admin API has no authentication");
     }

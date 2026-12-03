@@ -41,6 +41,12 @@ portal = "<home>/.local/share/fedlink/portal"
   keep the database and the portal keeps its URL.
 - `portal` is a GC-rooted symlink to `nix build .#fedlink-portal`.
 
+- `moderation.env` (mode 600, never committed): `OPENAI_API_KEY=…` for the
+  `[moderation]` model (an OpenAI-compatible endpoint, e.g. DeepSeek with
+  `api_base = "https://api.deepseek.com/v1"`). Load it before starting the
+  bridge: `set -a; . ~/.local/share/fedlink/moderation.env; set +a`.
+  `cargo run -p fedlink-bridge -- -c … moderate "some name"` asks the model directly.
+
 ## Run the bridge
 
 ```sh

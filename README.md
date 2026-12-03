@@ -125,6 +125,8 @@ model = "gpt-4o-mini"          # default
 # api_base = "http://127.0.0.1:8080/v1"   # any OpenAI-compatible endpoint
 ```
 
+`fedlink-bridge moderate "some name"` asks the configured model directly.
+
 How it works: the bridge publishes the page (a web container signed with its
 key), a meta contract and a [freenet-migrate](https://github.com/freenet/freenet-migrate)
 pointer to it, so the meta contract's code can be upgraded. The meta contract
