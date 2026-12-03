@@ -5,6 +5,7 @@ mod admin;
 mod ap;
 mod db;
 mod extract;
+mod home;
 mod site;
 mod sync;
 

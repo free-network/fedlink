@@ -65,6 +65,9 @@ The bridge detects the kind, or you pick one when detection fails.
   sensitive. Changed docs send an Update, and vanished docs send a Delete.
 - Docs whose authors opted out of indexing are not bridged.
 
+`https://bridge.example.org/` is a homepage listing the accounts and
+subdomains; each subdomain's homepage lists its accounts.
+
 Subdomains need wildcard DNS and a wildcard TLS certificate (`*.bridge.example.org`)
 on the reverse proxy, and the proxy must pass the `Host` header through.
 

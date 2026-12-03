@@ -986,6 +986,7 @@ async fn add_inbound(data: &Ctx, source: &str, ap: &str, entry: Inbound) -> Resu
 
 pub fn router() -> Router {
     Router::new()
+        .route("/", get(crate::home::page))
         .route("/.well-known/webfinger", get(webfinger))
         .route("/users/:name", get(actor))
         .route("/users/:name/inbox", post(inbox))
@@ -1004,14 +1005,19 @@ async fn enabled_source(data: &Ctx, name: &str) -> Result<db::Source, Error> {
         .ok_or_else(|| not_found(name))
 }
 
-/// The enabled account `user` on the host this request was sent to.
-async fn requested(data: &Ctx, headers: &HeaderMap, user: &str) -> Result<db::Source, Error> {
+/// The host a request was sent to, without a port (which only appears when
+/// testing without a proxy).
+pub fn request_host(headers: &HeaderMap) -> &str {
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or_default();
-    // A port only appears when testing without a proxy.
-    let host = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    host.rsplit_once(':').map_or(host, |(h, _)| h)
+}
+
+/// The enabled account `user` on the host this request was sent to.
+async fn requested(data: &Ctx, headers: &HeaderMap, user: &str) -> Result<db::Source, Error> {
+    let host = request_host(headers);
     let name = account_name(&data.domain, user, host).ok_or_else(|| not_found(user))?;
     enabled_source(data, &name).await
 }
