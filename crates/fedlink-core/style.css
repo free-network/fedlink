@@ -107,8 +107,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .actions { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
 
 /* Forms */
-form label, .field { display: block; font-size: .875rem; font-weight: 550; margin: .9rem 0 0; }
-form label .hint { display: block; font-weight: 400; color: var(--muted); }
+label, .field { display: block; font-size: .875rem; font-weight: 550; margin: .9rem 0 0; }
+label .hint, .hint { display: block; font-weight: 400; color: var(--muted); }
 input[type=text], textarea, select { display: block; width: 100%; margin-top: .35rem; font: inherit; font-size: .92rem;
   min-height: 36px; padding: .4rem .65rem; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface); color: var(--text); }
 textarea { min-height: 72px; }
