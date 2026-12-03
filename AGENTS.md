@@ -2,6 +2,8 @@
 
 Design and usage are in README.md. Running a bridge locally (state,
 ports, portal, resets, tests): `.agents/skills/fedlink-local/SKILL.md`.
+Production (`freenet-fedlink.com` on incus `atlas:freenet-prod-mkg`, built
+from `~/free-network-nixos-infra`): `.agents/skills/fedlink-update/SKILL.md`.
 
 Crates:
 
