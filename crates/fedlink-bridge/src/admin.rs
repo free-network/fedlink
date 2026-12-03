@@ -319,6 +319,12 @@ fn check(config: &SourceConfig) -> Result<(), ApiError> {
 /// A contract the admin bridges gets the subdomain `name`: it must be free
 /// (no persona's) and the contract a multi-user one.
 async fn multi_user(app: &App, config: &SourceConfig) -> Result<(), ApiError> {
+    if fedlink_core::reserved_subdomain(&config.name) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("{} is kept for the bridge itself", config.name),
+        ));
+    }
     if app.db.persona_of_subdomain(&config.name).await?.is_some() {
         return Err(ApiError(
             StatusCode::CONFLICT,

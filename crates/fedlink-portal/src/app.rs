@@ -773,11 +773,14 @@ fn Submit(busy: bool, label: &'static str, primary: bool) -> Element {
 #[component]
 fn ClaimSubdomain(domain: String, busy: bool, on_send: EventHandler<Request>) -> Element {
     let mut name = use_signal(String::new);
+    let reserved = move || fedlink_core::reserved_subdomain(name().trim());
     rsx! {
         form { class: "card",
             onsubmit: move |e: FormEvent| {
                 e.prevent_default();
-                on_send.call(Request::ClaimSubdomain { name: name().trim().to_owned() });
+                if !reserved() {
+                    on_send.call(Request::ClaimSubdomain { name: name().trim().to_owned() });
+                }
             },
             div { class: "card-header", h2 { "Choose your subdomain" } }
             label { "Subdomain"
@@ -785,6 +788,7 @@ fn ClaimSubdomain(domain: String, busy: bool, on_send: EventHandler<Request>) ->
                 span { class: "hint", strong { "Subdomains are permanent and cannot be changed." } }
                 input { r#type: "text", value: "{name}", oninput: move |e| name.set(e.value()) }
             }
+            if reserved() { p { class: "error", "{name().trim()}.{domain} is kept for the bridge itself: pick another." } }
             div { class: "actions", Submit { busy, label: "Request subdomain", primary: true } }
         }
     }

@@ -447,9 +447,16 @@ async fn refused(app: &App, persona: &str, req: &Request) -> Result<Option<Strin
     if let Request::ClaimAuthor { handle } = req {
         return Ok(claimable(app, handle).await?.err());
     }
-    let Request::ClaimSubdomain { .. } = req else {
+    let Request::ClaimSubdomain { name } = req else {
         return Ok(None);
     };
+    // Refused at once, not after the admin's approval.
+    if fedlink_core::reserved_subdomain(name) {
+        return Ok(Some(format!(
+            "{name}.{} is kept for the bridge itself",
+            app.domain
+        )));
+    }
     let p = app.db.persona(persona).await?;
     if p.as_ref().is_none_or(|p| p.proof.is_empty()) {
         return Ok(Some(NO_BADGE.into()));
@@ -701,6 +708,11 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
                 return Ok(Err(
                     "a subdomain is 1-30 characters of a-z, 0-9 and _".into()
                 ));
+            }
+            if fedlink_core::reserved_subdomain(name) {
+                return Ok(Err(format!(
+                    "{name}.{domain} is kept for the bridge itself"
+                )));
             }
             if db.persona_of_subdomain(name).await?.is_some() || db.source(name).await?.is_some() {
                 return Ok(Err(format!("{name}.{domain} is taken")));

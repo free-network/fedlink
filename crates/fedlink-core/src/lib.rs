@@ -42,6 +42,14 @@ pub fn valid_account(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+/// Subdomains the bridge keeps for itself (`admin`: the admin interface).
+pub const RESERVED_SUBDOMAINS: &[&str] = &["admin"];
+
+/// Whether `name` is kept for the bridge and cannot be anyone's subdomain.
+pub fn reserved_subdomain(name: &str) -> bool {
+    RESERVED_SUBDOMAINS.contains(&name)
+}
+
 /// Base58 code hash of freenet-shared's committed `signed_shard_contract.wasm`.
 /// Pinned so browsers can derive keys without carrying the wasm; a test checks it.
 pub const SHARD_CODE_HASH: &str = "8ZyomK9qgCFGavjjT45q9oCvb7NVstpQPdKWvFKvMvyv";
@@ -230,6 +238,12 @@ pub mod delegate;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn admin_is_reserved() {
+        assert!(super::reserved_subdomain("admin"));
+        assert!(!super::reserved_subdomain("ada"));
+    }
+
     use super::*;
     use ed25519_dalek::SigningKey;
     use freenet_stdlib::prelude::ContractCode;
