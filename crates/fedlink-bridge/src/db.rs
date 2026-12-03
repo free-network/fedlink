@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use ed25519_dalek::SigningKey;
 use fedlink_core::admin::SourceConfig;
 use sqlx::any::AnyPoolOptions;
-use sqlx::{AnyPool, Row};
+use sqlx::{AnyPool, AssertSqlSafe, Row};
 
 pub struct Db {
     pool: AnyPool,
@@ -118,18 +118,19 @@ impl Db {
     }
 
     pub async fn sources(&self) -> Result<Vec<Source>> {
-        let rows = sqlx::query(&format!(
+        // Only constants are spliced in.
+        let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT {SOURCE_COLUMNS} FROM sources ORDER BY name"
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.iter().map(source_from_row).collect::<Result<_, _>>()?)
     }
 
     pub async fn source(&self, name: &str) -> Result<Option<Source>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT {SOURCE_COLUMNS} FROM sources WHERE name = $1"
-        ))
+        )))
         .bind(name)
         .fetch_optional(&self.pool)
         .await?;
@@ -183,7 +184,7 @@ impl Db {
     pub async fn delete_source(&self, name: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         for table in ["followers", "following", "posts", "commands_done", "inbox"] {
-            sqlx::query(&format!("DELETE FROM {table} WHERE source = $1"))
+            sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE source = $1")))
                 .bind(name)
                 .execute(&mut *tx)
                 .await?;
