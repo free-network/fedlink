@@ -559,7 +559,7 @@ impl Db {
         sqlx::query(
             "INSERT INTO posts (source, post, ap_id, content, url, in_reply_to, published, deleted, sensitive, attachments)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT (source, post) DO UPDATE SET content = excluded.content, url = excluded.url,
+             ON CONFLICT (source, post) DO UPDATE SET ap_id = excluded.ap_id, content = excluded.content, url = excluded.url,
                in_reply_to = excluded.in_reply_to, deleted = excluded.deleted, sensitive = excluded.sensitive,
                attachments = excluded.attachments",
         )
@@ -611,6 +611,60 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Keeps the bytes of a media contract once fetched (it cannot change).
+    pub async fn keep_media(&self, r: &str, mime: &str, base64: &str) -> Result<()> {
+        sqlx::query("UPDATE media SET mime = $2, data = $3 WHERE ref = $1")
+            .bind(r)
+            .bind(mime)
+            .bind(base64)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The media refs live posts and avatars name.
+    pub async fn media_in_use(&self) -> Result<std::collections::HashSet<String>> {
+        let mut used = std::collections::HashSet::new();
+        for r in sqlx::query(
+            "SELECT attachments FROM posts WHERE deleted = 0 AND attachments IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        {
+            let refs: Vec<String> = serde_json::from_str(&r.try_get::<String, _>("attachments")?)?;
+            used.extend(refs);
+        }
+        for r in sqlx::query("SELECT avatar FROM sources WHERE avatar IS NOT NULL")
+            .fetch_all(&self.pool)
+            .await?
+        {
+            used.insert(r.try_get("avatar")?);
+        }
+        Ok(used)
+    }
+
+    /// Removes every media ref but `keep`; how many went.
+    pub async fn remove_media_except(
+        &self,
+        keep: &std::collections::HashSet<String>,
+    ) -> Result<u64> {
+        let mut removed = 0;
+        for r in sqlx::query("SELECT ref FROM media")
+            .fetch_all(&self.pool)
+            .await?
+        {
+            let r: String = r.try_get("ref")?;
+            if !keep.contains(&r) {
+                removed += sqlx::query("DELETE FROM media WHERE ref = $1")
+                    .bind(&r)
+                    .execute(&self.pool)
+                    .await?
+                    .rows_affected();
+            }
+        }
+        Ok(removed)
     }
 
     /// A recorded media ref: `Some(None)` for a media contract, `Some(Some((mime, base64)))` inline.
@@ -1245,6 +1299,22 @@ mod tests {
             Some(Some(("image/png".into(), "AAAA".into())))
         );
         assert_eq!(db.media("pv-x").await.unwrap(), None);
+        // A media contract's bytes are kept once fetched.
+        db.keep_media("pv-c", "image/webp", "CCCC").await.unwrap();
+        assert_eq!(
+            db.media("pv-c").await.unwrap(),
+            Some(Some(("image/webp".into(), "CCCC".into())))
+        );
+        // Pruning keeps what live posts name (p3: m1, m2) and drops the rest.
+        db.add_media("m1", None).await.unwrap();
+        let used = db.media_in_use().await.unwrap();
+        assert!(used.contains("m1") && used.contains("m2") && !used.contains("pv-c"));
+        let mut keep = used.clone();
+        keep.insert("pv-i".into());
+        db.remove_media_except(&keep).await.unwrap();
+        assert_eq!(db.media("pv-c").await.unwrap(), None);
+        assert!(db.media("m1").await.unwrap().is_some());
+        assert!(db.media("pv-i").await.unwrap().is_some());
 
         for a in ["https://r/c", "https://r/a", "https://r/b"] {
             db.add_follower("pv", a, "https://r/inbox").await.unwrap();

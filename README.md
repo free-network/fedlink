@@ -241,9 +241,15 @@ fedlink inbox --bridge BRIDGE_KEY --account blog
   publishes other people's words on the fediverse under accounts the bridge
   makes for them. Only bridge contracts whose authors are fine with that.
 - **Sync** starts when the node reports a change of a site, outbox or
-  extracted contract. Every `poll_secs` the bridge also reads all sources, in
-  case a notification was missed or the node refused a subscription (an
-  outbox nobody wrote yet).
+  extracted contract, and syncs only the sources reading it. Every
+  `poll_secs` the bridge also reads all sources, in case a notification was
+  missed or the node refused a subscription (an outbox nobody wrote yet). A
+  mirrored Radica keeps each feed it read and reads it again when the node
+  reports a change, or after an hour; the admin's "Sync now" reads them all.
+- **Images** of mirrored posts are served from `/media` and kept in the
+  database once fetched; those no live post or avatar names are dropped.
+- **Turning an account back on** posts its withdrawn posts again, under new
+  ids (servers refuse a deleted one).
 
 ## Licenses
 

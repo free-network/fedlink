@@ -119,6 +119,31 @@ pub struct App {
     /// Radica feeds the network did not deliver, and when to try them again
     /// (`extract::radica_docs`).
     pub feed_misses: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// Radica feeds' docs as last read, and when (`extract::radica_docs`).
+    pub feed_cache: std::sync::Mutex<
+        std::collections::HashMap<String, (std::time::Instant, Vec<clover_extract::Doc>)>,
+    >,
+    /// Contracts the node reported changed since the last sync; `*`: sync
+    /// every source.
+    pub changed: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl App {
+    /// Wakes the sync loop to sync every source.
+    pub fn sync_all(&self) {
+        self.changed
+            .lock()
+            .expect("not poisoned")
+            .insert("*".into());
+        self.sync_now.notify_one();
+    }
+
+    /// Wakes the sync loop for the sources that read contract `id`.
+    pub fn contract_changed(&self, id: &str) {
+        self.feed_cache.lock().expect("not poisoned").remove(id);
+        self.changed.lock().expect("not poisoned").insert(id.into());
+        self.sync_now.notify_one();
+    }
 }
 
 pub type Ctx = activitypub_federation::config::Data<Arc<App>>;
@@ -169,6 +194,8 @@ async fn main() -> Result<()> {
         portal: config.portal.clone(),
         responses: Default::default(),
         feed_misses: Default::default(),
+        feed_cache: Default::default(),
+        changed: Default::default(),
         moderator: match &config.moderation {
             Some(m) => Some(moderation::Moderator::new(m).context("[moderation]")?),
             None => None,

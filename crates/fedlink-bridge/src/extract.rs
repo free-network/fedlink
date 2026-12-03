@@ -37,6 +37,10 @@ pub use fedlink_extract::{is_index, is_user_allowed};
 
 /// How long a Radica feed the network did not deliver is left out.
 const MISS_RETRY: Duration = Duration::from_secs(3600);
+/// How long a Radica feed read is used before reading it again; a change the
+/// node reports drops it at once (`App::contract_changed`). The fallback for
+/// feeds the node would not subscribe to.
+const FEED_REFRESH: Duration = Duration::from_secs(3600);
 
 /// Every kind an extracted contract can be read as, for the admin UI.
 pub fn kinds() -> Vec<String> {
@@ -89,6 +93,49 @@ pub async fn docs(app: &App, s: &db::Source) -> Result<Read> {
     })
 }
 
+/// One Radica feed's docs, read from the network and kept in the cache;
+/// `None` when it cannot be (then skipped for [`MISS_RETRY`]).
+async fn read_feed(app: &App, feed: &str) -> Option<Vec<Doc>> {
+    use clover_extract::radica;
+    let missed = app
+        .feed_misses
+        .lock()
+        .expect("not poisoned")
+        .get(feed)
+        .copied();
+    if missed.is_some_and(|at| at.elapsed() < MISS_RETRY) {
+        return None;
+    }
+    let read = async {
+        let id = ContractInstanceId::from_str(feed).map_err(|e| anyhow!("{feed}: {e}"))?;
+        match app.node.get(id).await? {
+            Some(state) => radica::extract_feed(feed, &state).map(Some),
+            None => Ok(None),
+        }
+    };
+    match read.await {
+        Ok(Some(ex)) => {
+            app.feed_misses.lock().expect("not poisoned").remove(feed);
+            app.feed_cache
+                .lock()
+                .expect("not poisoned")
+                .insert(feed.to_owned(), (Instant::now(), ex.docs.clone()));
+            Some(ex.docs)
+        }
+        outcome => {
+            match outcome {
+                Err(e) => warn!(feed, "Radica feed not read: {e:#}"),
+                _ => info!(feed, "Radica feed not on the network"),
+            }
+            app.feed_misses
+                .lock()
+                .expect("not poisoned")
+                .insert(feed.to_owned(), Instant::now());
+            None
+        }
+    }
+}
+
 /// Every feed of a Radica log's authors, and of the authors of what those
 /// feeds hold (commenters), until no new author shows up. Item keys are
 /// prefixed with their feed, as post ids are only unique within one.
@@ -96,6 +143,8 @@ pub async fn docs(app: &App, s: &db::Source) -> Result<Read> {
 /// Opt-out: a persona with `#noindex` in its bio is left out everywhere,
 /// comments on others' feeds included; so is one whose feed was not read.
 ///
+/// A feed read is kept (`App::feed_cache`) until the node reports it changed
+/// or [`FEED_REFRESH`] passes, so a sync reads the log and what changed.
 /// Feeds are read one after another (the node client serializes requests),
 /// so one the network cannot deliver holds up the rest until the node's
 /// timeout: it is skipped for [`MISS_RETRY`] after that.
@@ -113,42 +162,24 @@ async fn radica_docs(app: &App, log: &str, state: &[u8]) -> Result<(Vec<Doc>, Ha
     let mut shown: HashSet<String> = HashSet::new();
     let mut opted_out: HashSet<String> = HashSet::new();
     while let Some(feed) = queue.pop() {
-        let missed = app
-            .feed_misses
+        let cached = app
+            .feed_cache
             .lock()
             .expect("not poisoned")
             .get(&feed)
-            .copied();
-        if missed.is_some_and(|at| at.elapsed() < MISS_RETRY) {
-            unread.insert(feed);
-            continue;
-        }
-        let read = async {
-            let id = ContractInstanceId::from_str(&feed).map_err(|e| anyhow!("{feed}: {e}"))?;
-            match app.node.get(id).await? {
-                Some(state) => radica::extract_feed(&feed, &state).map(Some),
-                None => Ok(None),
-            }
-        };
-        let ex = match read.await {
-            Ok(Some(ex)) => {
-                app.feed_misses.lock().expect("not poisoned").remove(&feed);
-                ex
-            }
-            outcome => {
-                match outcome {
-                    Err(e) => warn!(feed, "Radica feed not read: {e:#}"),
-                    _ => info!(feed, "Radica feed not on the network"),
+            .filter(|(at, _)| at.elapsed() < FEED_REFRESH)
+            .map(|(_, d)| d.clone());
+        let feed_docs = match cached {
+            Some(d) => d,
+            None => match read_feed(app, &feed).await {
+                Some(d) => d,
+                None => {
+                    unread.insert(feed);
+                    continue;
                 }
-                app.feed_misses
-                    .lock()
-                    .expect("not poisoned")
-                    .insert(feed.clone(), Instant::now());
-                unread.insert(feed);
-                continue;
-            }
+            },
         };
-        for mut d in ex.docs {
+        for mut d in feed_docs {
             // The feed owner's own docs (its profile, its posts) carry its opt-out.
             let own = d.item_key == "profile" || d.item_key.starts_with("post/");
             if own && let Some(a) = &d.author {
@@ -328,15 +359,23 @@ async fn post_all(
     let mut wanted: HashSet<(String, String)> = HashSet::new();
     for (actor, d) in posts {
         wanted.insert((actor.key.clone(), d.item_key.clone()));
+        // The parent's id as published (posted again after a withdrawal: a new one).
+        let in_reply_to = match d
+            .reply_to
+            .as_deref()
+            .and_then(|k| Some((k, by_key.get(k)?)))
+        {
+            Some((k, a)) => Some(match data.db.post(&a.key, k).await? {
+                Some(p) if !p.deleted => p.ap_id,
+                _ => ap::post_url(&data.domain, &a.key, k).to_string(),
+            }),
+            None => None,
+        };
         let w = Wanted {
             post: d.item_key.clone(),
             content: link_mentions(&render(d), &data.domain, names),
             url: link(kind, &d.link),
-            in_reply_to: d.reply_to.as_deref().and_then(|k| {
-                by_key
-                    .get(k)
-                    .map(|a| ap::post_url(&data.domain, &a.key, k).to_string())
-            }),
+            in_reply_to,
             // Without a time: when first seen (later syncs keep it).
             published: d.ts.map_or(now, |ms| (ms / 1000) as i64),
             sensitive: d.nsfw,

@@ -18,7 +18,7 @@ use fedlink_core::admin::SourceConfig;
 use fedlink_core::portal::{
     Answer, BAN, Config, DEVICES, Device, MetaState, Outcome, OwnedAccount, PersonaState, REQUESTS,
     Registration, Request, SUBDOMAIN, Sealed, SignedConfig, SourceSpec, account_entry, meta_params,
-    meta_pointer_params, meta_pointer_state, portal_outbox_name, responses_name,
+    meta_pointer_params, meta_pointer_state, responses_name,
 };
 use fedlink_core::{Entry, Log, contract_key, key_to_string, parse_key};
 use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
@@ -70,20 +70,12 @@ pub fn addresses(bridge: &VerifyingKey) -> Addresses {
     }
 }
 
-/// The contracts to watch: the meta contract and every app key's requests.
+/// The contracts to watch: the meta contract and every app key's requests
+/// (what devices write for an account is its source's: `sync::source_ids`).
 pub async fn watched(app: &App) -> Result<Vec<ContractInstanceId>> {
     let mut ids = vec![addresses(&app.inbox_key.verifying_key()).meta];
     for (app_key, ..) in app.db.app_keys().await? {
         ids.push(*contract_key(&parse_key(&app_key)?, REQUESTS).id());
-    }
-    // What devices write in the portal for the accounts that post it.
-    for s in app.db.sources().await? {
-        if let (true, Some(persona)) = (s.config.portal_outbox, &s.persona) {
-            for (app_key, _) in app.db.devices(persona).await? {
-                let shard = portal_outbox_name(&s.config.name);
-                ids.push(*contract_key(&parse_key(&app_key)?, &shard).id());
-            }
-        }
     }
     Ok(ids)
 }
@@ -508,7 +500,7 @@ async fn device_request(
                 // Its posts and requests stop now; the others hear of it.
                 app.db.touch_persona(persona).await?;
                 app.sources_changed.notify_one();
-                app.sync_now.notify_one();
+                app.sync_all();
                 Outcome::Done {
                     detail: "unlinked".into(),
                 }
@@ -683,7 +675,7 @@ pub async fn execute(app: &App, persona: &str, req: &Request) -> Result<Outcome>
     let result = run(app, persona, req).await?;
     app.db.touch_persona(persona).await?;
     app.sources_changed.notify_one();
-    app.sync_now.notify_one();
+    app.sync_all();
     Ok(match result {
         Ok(detail) => Outcome::Done { detail },
         Err(reason) => Outcome::Rejected { reason },

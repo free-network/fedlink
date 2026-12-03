@@ -23,7 +23,11 @@ use crate::ap::{self, DbActor};
 use crate::{App, Ctx, db, extract, portal};
 
 pub async fn run(data: Ctx, every: Duration) {
+    // The first round, and each timed one, syncs every source.
+    let mut timed = true;
     loop {
+        let changed = std::mem::take(&mut *data.changed.lock().expect("not poisoned"));
+        let all = timed || changed.is_empty() || changed.contains("*");
         match data.db.sources().await {
             Ok(sources) => {
                 // Accounts made for extracted contracts sync with their source.
@@ -31,6 +35,16 @@ pub async fn run(data: Ctx, every: Duration) {
                     .into_iter()
                     .filter(|s| s.config.enabled && s.parent.is_none())
                 {
+                    // Woken by changes: only the sources reading a changed contract.
+                    if !all {
+                        match source_ids(&data, &s).await {
+                            Ok(ids) if !ids.iter().any(|id| changed.contains(&id.to_string())) => {
+                                continue;
+                            }
+                            Ok(_) => {}
+                            Err(e) => warn!(source = %s.config.name, "its contracts: {e:#}"),
+                        }
+                    }
                     let result = if s.is_extracted() {
                         extract::sync(&data, &s).await
                     } else {
@@ -51,6 +65,14 @@ pub async fn run(data: Ctx, every: Duration) {
             }
             Err(e) => warn!("listing sources: {e:#}"),
         }
+        // Now and then: the images nothing names any more.
+        if timed {
+            match crate::media::prune(&data.db).await {
+                Ok(0) => {}
+                Ok(n) => info!(removed = n, "unused media dropped"),
+                Err(e) => warn!("dropping unused media: {e:#}"),
+            }
+        }
         if let Some(dir) = &data.portal {
             if let Err(e) = portal::sync(&data, dir).await {
                 warn!("portal: {e:#}");
@@ -58,10 +80,10 @@ pub async fn run(data: Ctx, every: Duration) {
             // Post and follower counts may have moved: devices hear of it.
             data.inbox_changed.notify_one();
         }
-        tokio::select! {
-            _ = tokio::time::sleep(every) => {}
-            _ = data.sync_now.notified() => {}
-        }
+        timed = tokio::select! {
+            _ = tokio::time::sleep(every) => true,
+            _ = data.sync_now.notified() => false,
+        };
     }
 }
 
@@ -102,7 +124,7 @@ pub async fn watch(app: Arc<App>, retry: Duration) {
         }
         info!(contracts = ids.len() - refused.len(), "subscribed");
         // Catch up on what changed while not subscribed.
-        app.sync_now.notify_one();
+        app.sync_all();
         let resubscribe = async {
             if refused.is_empty() {
                 std::future::pending().await
@@ -116,7 +138,7 @@ pub async fn watch(app: Arc<App>, retry: Duration) {
                 changed = sub.changed() => match changed {
                     Ok(id) => {
                         debug!(%id, "changed");
-                        app.sync_now.notify_one();
+                        app.contract_changed(&id.to_string());
                     }
                     Err(e) => {
                         warn!("{e}; resubscribing");
@@ -135,35 +157,45 @@ pub async fn watch(app: Arc<App>, retry: Duration) {
 async fn watched(app: &App) -> Result<Vec<ContractInstanceId>> {
     let mut ids = Vec::new();
     for s in app.db.sources().await? {
-        if !s.config.enabled {
-            continue;
-        }
-        for id in [&s.config.site, &s.config.contract].into_iter().flatten() {
-            ids.push(
-                ContractInstanceId::from_str(id).map_err(|e| anyhow!("contract id {id}: {e}"))?,
-            );
-        }
-        if let Some(owner) = &s.config.owner_key {
-            ids.push(*fedlink_core::contract_key(&parse_key(owner)?, OUTBOX).id());
-        }
-        // A Radica log's mirrored personas: their feeds.
-        if s.kind() == Some(clover_extract::kinds::RADICA_LOG) {
-            for a in app.db.accounts(&s.config.name).await? {
-                if let Some(id) = a
-                    .author
-                    .as_deref()
-                    .and_then(clover_extract::radica::feed_id)
-                {
-                    ids.push(
-                        ContractInstanceId::from_str(&id)
-                            .map_err(|e| anyhow!("Radica feed {id}: {e}"))?,
-                    );
-                }
-            }
+        if s.config.enabled {
+            ids.extend(source_ids(app, &s).await?);
         }
     }
     if app.portal.is_some() {
         ids.extend(portal::watched(app).await?);
+    }
+    Ok(ids)
+}
+
+/// The contracts a source reads: its site, contract or outbox, a Radica
+/// log's mirrored feeds, and what the owner's devices write in the portal.
+async fn source_ids(app: &App, s: &db::Source) -> Result<Vec<ContractInstanceId>> {
+    let mut ids = Vec::new();
+    for id in [&s.config.site, &s.config.contract].into_iter().flatten() {
+        ids.push(ContractInstanceId::from_str(id).map_err(|e| anyhow!("contract id {id}: {e}"))?);
+    }
+    if let Some(owner) = &s.config.owner_key {
+        ids.push(*fedlink_core::contract_key(&parse_key(owner)?, OUTBOX).id());
+    }
+    if s.kind() == Some(clover_extract::kinds::RADICA_LOG) {
+        for a in app.db.accounts(&s.config.name).await? {
+            if let Some(id) = a
+                .author
+                .as_deref()
+                .and_then(clover_extract::radica::feed_id)
+            {
+                ids.push(
+                    ContractInstanceId::from_str(&id)
+                        .map_err(|e| anyhow!("Radica feed {id}: {e}"))?,
+                );
+            }
+        }
+    }
+    if let (true, Some(persona)) = (s.config.portal_outbox, &s.persona) {
+        let shard = fedlink_core::portal::portal_outbox_name(&s.config.name);
+        for (app_key, _) in app.db.devices(persona).await? {
+            ids.push(*fedlink_core::contract_key(&parse_key(&app_key)?, &shard).id());
+        }
     }
     Ok(ids)
 }
@@ -345,8 +377,21 @@ pub async fn retract(data: &Ctx, actor: &DbActor, post: &str) -> Result<()> {
 pub async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<Option<db::Post>> {
     let name = &actor.key;
     let existing = data.db.post(name, &w.post).await?;
+    let ap_id = match &existing {
+        // Kept, even when it was posted again under another id.
+        Some(old) if !old.deleted => old.ap_id.clone(),
+        // Withdrawn and wanted again (an account turned back on): a new id, as
+        // servers keep a tombstone for the old one and refuse it.
+        Some(_) => ap::post_url(
+            &data.domain,
+            name,
+            &format!("{}#{}", w.post, Utc::now().timestamp_millis()),
+        )
+        .to_string(),
+        None => ap::post_url(&data.domain, name, &w.post).to_string(),
+    };
     let post = db::Post {
-        ap_id: ap::post_url(&data.domain, name, &w.post).to_string(),
+        ap_id,
         post: w.post,
         content: public_links(&w.content),
         url: w.url.as_deref().map(public_links),
@@ -362,7 +407,7 @@ pub async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<Option<db
     };
     let kind = match &existing {
         None => "Create",
-        Some(old) if old.deleted => return Ok(None),
+        Some(old) if old.deleted => "Create",
         Some(old)
             if old.content == post.content
                 && old.in_reply_to == post.in_reply_to

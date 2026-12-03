@@ -242,7 +242,7 @@ async fn portal_settings(
     app.db
         .set_setting("config_version", &(version + 1).to_string())
         .await?;
-    app.sync_now.notify_one();
+    app.sync_all();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -290,7 +290,7 @@ async fn set_disabled(app: &App, name: &str, disabled: bool) -> Result<StatusCod
             format!("no account {name} of a multi-user source"),
         ));
     }
-    app.sync_now.notify_one();
+    app.sync_all();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -373,7 +373,7 @@ async fn create(
         .create_source(&config, &keys.private_key, &keys.public_key)
         .await?;
     app.sources_changed.notify_one();
-    app.sync_now.notify_one();
+    app.sync_all();
     Ok(StatusCode::CREATED)
 }
 
@@ -394,7 +394,7 @@ async fn update(
         return Err(ApiError(StatusCode::NOT_FOUND, format!("no source {name}")));
     }
     app.sources_changed.notify_one();
-    app.sync_now.notify_one();
+    app.sync_all();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -409,6 +409,8 @@ async fn remove(State(app): AppState, Path(name): Path<String>) -> Result<Status
 }
 
 async fn sync(State(app): AppState) -> StatusCode {
-    app.sync_now.notify_one();
+    // Asked for by hand: Radica feeds are read again too.
+    app.feed_cache.lock().expect("not poisoned").clear();
+    app.sync_all();
     StatusCode::ACCEPTED
 }

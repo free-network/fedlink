@@ -206,7 +206,7 @@ async fn preview(
         images: p
             .attachments
             .iter()
-            .map(|r| format!("/media/{r}"))
+            .map(|r| crate::media::path(r))
             .collect(),
         reply,
         by,
