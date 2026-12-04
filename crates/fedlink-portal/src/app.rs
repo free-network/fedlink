@@ -242,7 +242,12 @@ pub fn App() -> Element {
                     })
                     .map(action)
             };
+            // Sent but not yet seen by the bridge: delivery is Freenet's part.
+            let unseen = requests().iter().any(|(_, _, o)| o.is_none());
             rsx! {
+                if unseen {
+                    p { class: "muted", "If your request takes longer, keep the page open, as it rebroadcasts the event automatically in an attempt to reach the server. If it takes longer it's due to freenet, as the server responds pretty quickly. I'm working on fixing this somehow." }
+                }
                 if let Some(reason) = state.banned.clone() {
                     div { class: "dev-warning banned", role: "alert",
                         span { class: "icon", aria_hidden: "true", "!" }
