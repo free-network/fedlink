@@ -9,6 +9,10 @@ use fedlink_core::portal::{Config, Outcome, OwnedAccount, PersonaState, Request,
 
 use crate::net::{self, Identity, Portal};
 
+const SIGN_IN_WAIT: &str = "Waiting for the bridge to answer this sign-in…";
+/// Shown while the bridge has not seen something yet: the page resends it.
+const SLOW_NOTE: &str = "If your request takes longer, keep the page open, as it rebroadcasts the event automatically in an attempt to reach the server. If it takes longer it's due to freenet, as the server responds pretty quickly. I'm working on fixing this somehow.";
+
 #[derive(Clone, PartialEq)]
 enum Phase {
     Loading(&'static str),
@@ -85,9 +89,7 @@ pub fn App() -> Element {
         // (a new account's says only that there is nothing yet): until
         // then its node has not seen the registration, and requests would
         // wait unread.
-        phase.set(Phase::Loading(
-            "Waiting for the bridge to answer this sign-in…",
-        ));
+        phase.set(Phase::Loading(SIGN_IN_WAIT));
         // The bridge pushes changes to this device's response shard.
         let mut changes = p.changes();
         let mut round = 0u32;
@@ -180,6 +182,9 @@ pub fn App() -> Element {
     let body = match phase() {
         Phase::Loading(what) => rsx! {
             div { class: "loading", span { class: "spinner big", aria_hidden: "true" } "{what}" }
+            if what == SIGN_IN_WAIT {
+                p { class: "muted", {SLOW_NOTE} }
+            }
         },
         Phase::Failed(e) => rsx! { p { class: "alert", role: "alert", "{e}" } },
         Phase::SignedOut => rsx! {
@@ -246,7 +251,7 @@ pub fn App() -> Element {
             let unseen = requests().iter().any(|(_, _, o)| o.is_none());
             rsx! {
                 if unseen {
-                    p { class: "muted", "If your request takes longer, keep the page open, as it rebroadcasts the event automatically in an attempt to reach the server. If it takes longer it's due to freenet, as the server responds pretty quickly. I'm working on fixing this somehow." }
+                    p { class: "muted", {SLOW_NOTE} }
                 }
                 if let Some(reason) = state.banned.clone() {
                     div { class: "dev-warning banned", role: "alert",
