@@ -501,28 +501,38 @@ impl Db {
         Ok(rows.iter().map(post_from_row).collect::<Result<_, _>>()?)
     }
 
-    /// Up to `limit` live posts, newest first, older than `before`
-    /// (published, ap_id): keyset paging for the public preview.
+    /// Up to `limit` live posts of the accounts `names` with their
+    /// account, newest first, older than `before` (published, ap_id): keyset
+    /// paging for the public preview.
     pub async fn posts_page(
         &self,
-        name: &str,
+        names: &[String],
         before: Option<(i64, &str)>,
         limit: i64,
-    ) -> Result<Vec<Post>> {
+    ) -> Result<Vec<(String, Post)>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
         let (at, id) = before.unwrap_or((i64::MAX, ""));
-        let rows = sqlx::query(
-            "SELECT * FROM posts WHERE source = $1 AND deleted = 0
-             AND (published < $2 OR (published = $2 AND ap_id < $3) OR $4 = 0)
-             ORDER BY published DESC, ap_id DESC LIMIT $5",
-        )
-        .bind(name)
-        .bind(at)
-        .bind(id)
-        .bind(before.is_some() as i64)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.iter().map(post_from_row).collect::<Result<_, _>>()?)
+        let sql = format!(
+            "SELECT * FROM posts WHERE source IN ({}) AND deleted = 0
+             AND (published < $1 OR (published = $1 AND ap_id < $2) OR $3 = 0)
+             ORDER BY published DESC, ap_id DESC LIMIT $4",
+            placeholders(5, names.len())
+        );
+        // Only placeholders are spliced in.
+        let mut q = sqlx::query(AssertSqlSafe(sql))
+            .bind(at)
+            .bind(id)
+            .bind(before.is_some() as i64)
+            .bind(limit);
+        for n in names {
+            q = q.bind(n);
+        }
+        let rows = q.fetch_all(&self.pool).await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("source")?, post_from_row(r)?)))
+            .collect()
     }
 
     pub async fn post(&self, name: &str, post: &str) -> Result<Option<Post>> {
@@ -586,26 +596,80 @@ impl Db {
         Ok(())
     }
 
-    /// `name`'s boosts: (post, boosted ActivityPub id).
-    pub async fn boosts(&self, name: &str) -> Result<Vec<(String, String)>> {
-        let rows = sqlx::query("SELECT post, object FROM boosts WHERE source = $1")
+    /// `name`'s boosts: (post, boosted ActivityPub id, when).
+    pub async fn boosts(&self, name: &str) -> Result<Vec<(String, String, i64)>> {
+        let rows = sqlx::query("SELECT post, object, published FROM boosts WHERE source = $1")
             .bind(name)
             .fetch_all(&self.pool)
             .await?;
         Ok(rows
             .iter()
-            .map(|r| Ok((r.try_get("post")?, r.try_get("object")?)))
+            .map(|r| {
+                Ok((
+                    r.try_get("post")?,
+                    r.try_get("object")?,
+                    r.try_get("published")?,
+                ))
+            })
             .collect::<Result<_, sqlx::Error>>()?)
     }
 
-    pub async fn add_boost(&self, name: &str, post: &str, object: &str) -> Result<()> {
+    /// Up to `limit` boosts as [`Self::posts_page`] pages posts, keyed
+    /// `boost:<account>/<post>` among them: (key, boosted ActivityPub id, when).
+    pub async fn boosts_page(
+        &self,
+        names: &[String],
+        before: Option<(i64, &str)>,
+        limit: i64,
+    ) -> Result<Vec<(String, String, i64)>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (at, id) = before.unwrap_or((i64::MAX, ""));
+        let sql = format!(
+            "SELECT 'boost:' || source || '/' || post AS k, object, published FROM boosts
+             WHERE source IN ({})
+             AND (published < $1 OR (published = $1 AND 'boost:' || source || '/' || post < $2) OR $3 = 0)
+             ORDER BY published DESC, k DESC LIMIT $4",
+            placeholders(5, names.len())
+        );
+        // Only placeholders are spliced in.
+        let mut q = sqlx::query(AssertSqlSafe(sql))
+            .bind(at)
+            .bind(id)
+            .bind(before.is_some() as i64)
+            .bind(limit);
+        for n in names {
+            q = q.bind(n);
+        }
+        let rows = q.fetch_all(&self.pool).await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.try_get("k")?,
+                    r.try_get("object")?,
+                    r.try_get("published")?,
+                ))
+            })
+            .collect::<Result<_, sqlx::Error>>()?)
+    }
+
+    pub async fn add_boost(
+        &self,
+        name: &str,
+        post: &str,
+        object: &str,
+        published: i64,
+    ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO boosts (source, post, object) VALUES ($1, $2, $3)
-             ON CONFLICT (source, post) DO UPDATE SET object = excluded.object",
+            "INSERT INTO boosts (source, post, object, published) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (source, post) DO UPDATE SET object = excluded.object, published = excluded.published",
         )
         .bind(name)
         .bind(post)
         .bind(object)
+        .bind(published)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1258,6 +1322,14 @@ impl Db {
     }
 }
 
+/// `$first, …` for `n` values bound after the others.
+fn placeholders(first: usize, n: usize) -> String {
+    (first..first + n)
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1305,9 +1377,14 @@ mod tests {
         let mut before: Option<(i64, String)> = None;
         loop {
             let page = db
-                .posts_page("pv", before.as_ref().map(|(a, i)| (*a, i.as_str())), 3)
+                .posts_page(
+                    &["pv".into()],
+                    before.as_ref().map(|(a, i)| (*a, i.as_str())),
+                    3,
+                )
                 .await
                 .unwrap();
+            let page: Vec<_> = page.into_iter().map(|(_, p)| p).collect();
             seen.extend(page.iter().map(|p| p.post.clone()));
             if page.len() < 3 {
                 break;
@@ -1347,13 +1424,26 @@ mod tests {
         assert!(note.get("quote").is_none());
 
         // Boosts: one per post, replaced, removed.
-        db.add_boost("pv", "r1", "https://b/p1").await.unwrap();
-        db.add_boost("pv", "r1", "https://b/p2").await.unwrap();
-        db.add_boost("pv", "r2", "https://b/p1").await.unwrap();
+        db.add_boost("pv", "r1", "https://b/p1", 5).await.unwrap();
+        db.add_boost("pv", "r1", "https://b/p2", 6).await.unwrap();
+        db.add_boost("pv", "r2", "https://b/p1", 7).await.unwrap();
+        db.add_boost("pv", "r3", "https://b/p1", 6).await.unwrap();
+        let names = ["pv".to_owned()];
+        let page = |b| db.boosts_page(&names, b, 2);
+        let keys = |v: Vec<(String, String, i64)>| v.into_iter().map(|b| b.0).collect::<Vec<_>>();
+        assert_eq!(
+            keys(page(None).await.unwrap()),
+            ["boost:pv/r2", "boost:pv/r3"]
+        );
+        assert_eq!(
+            keys(page(Some((6, "boost:pv/r3"))).await.unwrap()),
+            ["boost:pv/r1"]
+        );
         db.remove_boost("pv", "r2").await.unwrap();
+        db.remove_boost("pv", "r3").await.unwrap();
         assert_eq!(
             db.boosts("pv").await.unwrap(),
-            [("r1".to_owned(), "https://b/p2".to_owned())]
+            [("r1".to_owned(), "https://b/p2".to_owned(), 6)]
         );
 
         // Media: only recorded refs; inline ones with their bytes.

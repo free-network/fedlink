@@ -380,12 +380,36 @@ async fn post_all(
             // ponytail: a repost of a post the bridge does not publish is left out.
             if let Some(object) = quote {
                 boosts.insert((actor.key.clone(), d.item_key.clone()));
-                let known = data.db.boosts(&actor.key).await?;
-                if !known.iter().any(|(p, o)| *p == d.item_key && *o == object) {
-                    match ap::send_boost(data, actor, &object, false).await {
-                        Ok(()) => data.db.add_boost(&actor.key, &d.item_key, &object).await?,
-                        Err(e) => problems.push(format!("boosting: {e:#}")),
+                let known = data
+                    .db
+                    .boosts(&actor.key)
+                    .await?
+                    .into_iter()
+                    .find(|b| b.0 == d.item_key);
+                // Without a time: when first seen (0: tracked before times were).
+                let at = d.ts.map(|ms| (ms / 1000) as i64).unwrap_or_else(|| {
+                    known
+                        .as_ref()
+                        .map(|b| b.2)
+                        .filter(|t| *t != 0)
+                        .unwrap_or(now)
+                });
+                match known {
+                    Some((_, o, t)) if o == object => {
+                        if t != at {
+                            data.db
+                                .add_boost(&actor.key, &d.item_key, &object, at)
+                                .await?;
+                        }
                     }
+                    _ => match ap::send_boost(data, actor, &object, false).await {
+                        Ok(()) => {
+                            data.db
+                                .add_boost(&actor.key, &d.item_key, &object, at)
+                                .await?
+                        }
+                        Err(e) => problems.push(format!("boosting: {e:#}")),
+                    },
                 }
             }
             continue;
@@ -448,7 +472,7 @@ async fn post_all(
                 problems.push(format!("retracting: {e:#}"));
             }
         }
-        for (post, object) in data.db.boosts(&actor.key).await? {
+        for (post, object, _) in data.db.boosts(&actor.key).await? {
             if kept(&post) || boosts.contains(&(actor.key.clone(), post.clone())) {
                 continue;
             }

@@ -50,19 +50,9 @@ pub async fn page(headers: HeaderMap, data: Ctx) -> Result<Response, Error> {
             }
         }
         subdomains.sort();
-    } else if let Some(sub) = host
-        .strip_suffix(domain.as_str())
-        .and_then(|h| h.strip_suffix('.'))
-        .filter(|s| fedlink_core::valid_account(s))
-    {
-        // An extracted contract's accounts, or a portal persona's.
-        let suffix = format!(".{sub}");
+    } else if let Some(sub) = subdomain(domain, host) {
         for s in &sources {
-            if s.config.enabled
-                && !s.disabled
-                && (s.parent.as_deref() == Some(sub)
-                    || s.config.name.ends_with(&suffix) && s.parent.is_none())
-            {
+            if on_subdomain(s, sub) {
                 accounts.push(entry(&data, s).await?);
             }
         }
@@ -73,11 +63,48 @@ pub async fn page(headers: HeaderMap, data: Ctx) -> Result<Response, Error> {
     if accounts.is_empty() && subdomains.is_empty() && host != domain {
         return Ok((
             StatusCode::NOT_FOUND,
-            Html(render(host, domain, &look, &[], &[])),
+            Html(render(host, domain, &look, &[], &[], false)),
         )
             .into_response());
     }
-    Ok(Html(render(host, domain, &look, &accounts, &subdomains)).into_response())
+    let feed = !feed_accounts(&data, host).await?.is_empty();
+    Ok(Html(render(host, domain, &look, &accounts, &subdomains, feed)).into_response())
+}
+
+/// The subdomain `host` is on.
+fn subdomain<'a>(domain: &str, host: &'a str) -> Option<&'a str> {
+    host.strip_suffix(domain)
+        .and_then(|h| h.strip_suffix('.'))
+        .filter(|s| fedlink_core::valid_account(s))
+}
+
+/// Whether `s` is listed on subdomain `sub`: an extracted contract's
+/// accounts, or a portal persona's.
+fn on_subdomain(s: &db::Source, sub: &str) -> bool {
+    s.config.enabled
+        && !s.disabled
+        && (s.parent.as_deref() == Some(sub)
+            || s.config.name.ends_with(&format!(".{sub}")) && s.parent.is_none())
+}
+
+/// The accounts whose posts `host`'s start page shows: on the main domain
+/// all, on a subdomain its own.
+async fn feed_accounts(data: &Ctx, host: &str) -> Result<Vec<String>, Error> {
+    let sub = subdomain(&data.domain, host);
+    if sub.is_none() && host != data.domain {
+        return Ok(Vec::new());
+    }
+    Ok(data
+        .db
+        .sources()
+        .await?
+        .into_iter()
+        .filter(|s| match sub {
+            Some(sub) => on_subdomain(s, sub),
+            None => s.config.enabled && !s.disabled && s.is_account(),
+        })
+        .map(|s| s.config.name)
+        .collect())
 }
 
 async fn entry(data: &Ctx, s: &db::Source) -> Result<Entry, Error> {
@@ -125,6 +152,10 @@ pub struct PostPreview {
     images: Vec<String>,
     /// What it answers, if it is a reply.
     reply: Option<ReplyPreview>,
+    /// The post it quotes.
+    quote: Option<ReplyPreview>,
+    /// Who reposted it (its author is `by`).
+    reposted_by: Option<Author>,
     /// Its own page (`/@user/posts/<id>`).
     link: String,
     /// Who wrote it, where posts of several accounts are listed (a thread).
@@ -138,9 +169,10 @@ pub struct Author {
     profile: String,
 }
 
+/// A post another one answers or quotes.
 #[derive(Serialize)]
 pub struct ReplyPreview {
-    /// The post answered (its ActivityPub id).
+    /// The post answered or quoted (its ActivityPub id).
     id: String,
     /// When it is one of ours: its author and the start of its text.
     handle: Option<String>,
@@ -168,6 +200,22 @@ fn post_link(data: &Ctx, host: &str, name: &str, ap_id: &str) -> String {
     href(host, &account_host, &format!("/@{user}/posts/{id}"))
 }
 
+/// Account `name`, linked from `host`.
+async fn author(data: &Ctx, host: &str, name: &str) -> Result<Author, Error> {
+    let (user, account_host) = ap::account_host(&data.domain, name);
+    let handle = ap::handle(&data.domain, name);
+    let display = data
+        .db
+        .source(name)
+        .await?
+        .and_then(|s| s.config.display_name);
+    Ok(Author {
+        name: display.unwrap_or_else(|| handle.clone()),
+        profile: href(host, &account_host, &format!("/@{user}")),
+        handle,
+    })
+}
+
 /// A post as the preview pages show it, seen from `host`.
 async fn preview(
     data: &Ctx,
@@ -180,19 +228,12 @@ async fn preview(
         Some(r) => Some(reply_preview(data, host, r).await?),
         None => None,
     };
+    let quote = match &p.quote {
+        Some(q) => Some(reply_preview(data, host, q).await?),
+        None => None,
+    };
     let by = if with_author {
-        let (user, account_host) = ap::account_host(&data.domain, name);
-        let handle = ap::handle(&data.domain, name);
-        let display = data
-            .db
-            .source(name)
-            .await?
-            .and_then(|s| s.config.display_name);
-        Some(Author {
-            name: display.unwrap_or_else(|| handle.clone()),
-            profile: href(host, &account_host, &format!("/@{user}")),
-            handle,
-        })
+        Some(author(data, host, name).await?)
     } else {
         None
     };
@@ -209,6 +250,8 @@ async fn preview(
             .map(|r| crate::media::path(r))
             .collect(),
         reply,
+        quote,
+        reposted_by: None,
         by,
     })
 }
@@ -281,25 +324,87 @@ pub async fn posts_api(
     data: Ctx,
 ) -> Result<Json<Page<PostPreview>>, Error> {
     let source = ap::requested(&data, &headers, &user).await?;
-    // Cursor: "published:ap_id" of the last post shown.
+    let host = ap::request_host(&headers);
+    Ok(Json(
+        feed(&data, host, &[source.config.name], q, false).await?,
+    ))
+}
+
+/// `GET /api/preview/feed`: the posts of every account `host`'s start page
+/// covers, newest first.
+pub async fn feed_api(
+    Query(q): Query<Cursor>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<Json<Page<PostPreview>>, Error> {
+    let host = ap::request_host(&headers);
+    let names = feed_accounts(&data, host).await?;
+    Ok(Json(feed(&data, host, &names, q, true).await?))
+}
+
+/// A page of the posts and boosts of the accounts `names`, newest first,
+/// their authors named when `with_author`.
+async fn feed(
+    data: &Ctx,
+    host: &str,
+    names: &[String],
+    q: Cursor,
+    with_author: bool,
+) -> Result<Page<PostPreview>, Error> {
+    // Cursor: "published:key" of the last item shown: a post's id, or a
+    // boost's `boost:<account>/<post>`.
     let before = q
         .cursor
         .as_deref()
         .and_then(|c| c.split_once(':'))
         .and_then(|(at, id)| Some((at.parse().ok()?, id)));
-    let posts = data
-        .db
-        .posts_page(&source.config.name, before, PAGE)
-        .await?;
-    let next = (posts.len() as i64 == PAGE)
-        .then(|| posts.last().map(|p| format!("{}:{}", p.published, p.ap_id)))
-        .flatten();
-    let host = ap::request_host(&headers).to_owned();
-    let mut items = Vec::with_capacity(posts.len());
-    for p in posts {
-        items.push(preview(&data, &host, &source.config.name, p, false).await?);
+    enum Item {
+        /// Its account and it.
+        Post(String, db::Post),
+        /// What it shares.
+        Boost(String),
     }
-    Ok(Json(Page { items, next }))
+    let mut shown: Vec<(i64, String, Item)> = data
+        .db
+        .posts_page(names, before, PAGE)
+        .await?
+        .into_iter()
+        .map(|(n, p)| (p.published, p.ap_id.clone(), Item::Post(n, p)))
+        .chain(
+            data.db
+                .boosts_page(names, before, PAGE)
+                .await?
+                .into_iter()
+                .map(|(key, object, at)| (at, key, Item::Boost(object))),
+        )
+        .collect();
+    shown.sort_by(|a, b| (b.0, &b.1).cmp(&(a.0, &a.1)));
+    shown.truncate(PAGE as usize);
+    let next = (shown.len() as i64 == PAGE)
+        .then(|| shown.last().map(|(at, key, _)| format!("{at}:{key}")))
+        .flatten();
+    let mut items = Vec::with_capacity(shown.len());
+    for (_, key, item) in shown {
+        match item {
+            Item::Post(n, p) => items.push(preview(data, host, &n, p, with_author).await?),
+            // The post shared, while it is up.
+            Item::Boost(object) => {
+                let by = key
+                    .strip_prefix("boost:")
+                    .and_then(|k| k.split_once('/'))
+                    .map(|(n, _)| n.to_owned())
+                    .unwrap_or_default();
+                if let Some((owner, p)) = data.db.post_by_ap_id(&object).await?
+                    && !p.deleted
+                {
+                    let mut b = preview(data, host, &owner, p, true).await?;
+                    b.reposted_by = Some(author(data, host, &by).await?);
+                    items.push(b);
+                }
+            }
+        }
+    }
+    Ok(Page { items, next })
 }
 
 /// `GET /api/preview/:user/followers`: by actor id.
@@ -497,8 +602,30 @@ function reply(r) {
   }
   return box;
 }
+function quote(q) {
+  const box = el('div', 'quote');
+  if (q.handle) {
+    const who = el('div', 'by'), a = el('a', null, q.name || q.handle);
+    a.href = q.profile;
+    who.append(a, ' ', el('span', 'muted', q.handle));
+    const text = el('a', 'excerpt', q.excerpt || 'View post');
+    text.href = q.link;
+    box.append(who, text);
+  } else {
+    const a = el('a', null, 'A post elsewhere');
+    a.href = q.id; a.rel = 'nofollow noopener';
+    box.append(a);
+  }
+  return box;
+}
 function post(p) {
   const li = el('li'), body = el('div', 'post');
+  if (p.reposted_by) {
+    const r = el('div', 'reply-to muted'), a = el('a', null, p.reposted_by.name);
+    a.href = p.reposted_by.profile; a.title = p.reposted_by.handle;
+    r.append('\u{1F501} ', a, ' reposted');
+    li.append(r);
+  }
   if (p.by) {
     const who = el('div', 'by'), a = el('a', null, p.by.name);
     a.href = p.by.profile;
@@ -515,6 +642,11 @@ function post(p) {
       a.href = src; a.target = '_blank'; a.append(img); g.append(a);
     }
     body.append(g);
+  }
+  if (p.quote) {
+    // The "RE: <link>" line is for servers without quote posts.
+    for (const q of body.querySelectorAll('.quote-inline')) q.remove();
+    body.append(quote(p.quote));
   }
   if (p.sensitive) { const d = el('details'); d.append(el('summary', null, 'Sensitive content'), body); li.append(d); } else li.append(body);
   const meta = el('div', 'muted');
@@ -566,6 +698,7 @@ fn render(
     look: &Look,
     accounts: &[Entry],
     subdomains: &[(String, Option<String>)],
+    feed: bool,
 ) -> String {
     let mut body = String::new();
     if accounts.is_empty() && subdomains.is_empty() {
@@ -602,6 +735,23 @@ fn render(
             ));
         }
         body.push_str("</ul></section>");
+    }
+    if feed {
+        // Two tabs, by the URL's fragment: the feed loads once shown.
+        body = format!(
+            r##"<nav class="tabs"><a href="#accounts">Accounts</a><a href="#feed">Feed</a></nav>
+<div id="tab-accounts">{body}</div>
+<div id="tab-feed" hidden><section class="card"><ul class="list feed" id="items" data-api="/api/preview/feed" data-kind="posts"></ul><div id="end" class="loading"><span class="spinner"></span>Loading…</div></section></div>
+<script>{RENDER_JS}{SCROLL_JS}
+function tab() {{
+  const f = location.hash === '#feed';
+  document.getElementById('tab-feed').hidden = !f;
+  document.getElementById('tab-accounts').hidden = f;
+  for (const a of document.querySelectorAll('.tabs a')) a.classList.toggle('active', a.getAttribute('href') === (f ? '#feed' : '#accounts'));
+}}
+addEventListener('hashchange', tab); tab();
+</script>"##
+        );
     }
     shell(host, domain, look, &body)
 }
@@ -727,9 +877,10 @@ mod tests {
             theme: None,
             portal: Some("http://127.0.0.1:7509/v1/contract/web/P/".into()),
         };
-        let html = render("b", "b", &look, &[a], &[("room.b".into(), None)]);
+        let html = render("b", "b", &look, &[a], &[("room.b".into(), None)], true);
         assert!(html.contains(r#"Configure your freenet fediverse connection <a href="http://127.0.0.1:7509/v1/contract/web/P/">here</a> (requires freenet)"#));
-        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<script>x"));
+        assert!(html.contains(r##"href="#feed""##));
         assert!(html.contains("<p>hi</p>"));
         assert!(html.contains("https://room.b/"));
         assert!(html.contains(fedlink_core::brand::HEADLINE));

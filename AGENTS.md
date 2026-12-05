@@ -51,6 +51,10 @@ Rules:
   over (`Site::migrate`: Export from the old build, Import into the new,
   freenet-migrate markers). Keep `Export`, `Import` and `Migrated` working in
   every build, and the per-site key layout (`fedlink/site/<id>/`).
+- Everything the bridge stores about an account's activity (posts, replies,
+  quotes, boosts, attachments, …) is shown on its public profile and post
+  pages (`home.rs`), not only federated: a new kind of data comes with its
+  rendering there.
 - Users may only link extractor kinds in `extract::is_user_allowed`; add a
   kind there only if it has a single author.
 - `SHARD_CODE_HASH` in core pins freenet-shared's committed shard wasm. A test
