@@ -89,6 +89,8 @@ pub struct Post {
     pub sensitive: bool,
     /// Media refs (see `crate::media`).
     pub attachments: Vec<String>,
+    /// The post this one quotes (a repost with words), by ActivityPub id.
+    pub quote: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -146,6 +148,7 @@ fn post_from_row(r: &sqlx::any::AnyRow) -> Result<Post, sqlx::Error> {
             Some(j) => serde_json::from_str(&j).map_err(|e| sqlx::Error::Decode(e.into()))?,
             None => Vec::new(),
         },
+        quote: r.try_get("quote")?,
     })
 }
 
@@ -560,11 +563,11 @@ impl Db {
 
     pub async fn upsert_post(&self, name: &str, p: &Post) -> Result<()> {
         sqlx::query(
-            "INSERT INTO posts (source, post, ap_id, content, url, in_reply_to, published, deleted, sensitive, attachments, updated)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            "INSERT INTO posts (source, post, ap_id, content, url, in_reply_to, published, deleted, sensitive, attachments, updated, quote)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              ON CONFLICT (source, post) DO UPDATE SET ap_id = excluded.ap_id, content = excluded.content, url = excluded.url,
                in_reply_to = excluded.in_reply_to, deleted = excluded.deleted, sensitive = excluded.sensitive,
-               attachments = excluded.attachments, updated = excluded.updated",
+               attachments = excluded.attachments, updated = excluded.updated, quote = excluded.quote",
         )
         .bind(name)
         .bind(&p.post)
@@ -577,8 +580,43 @@ impl Db {
         .bind(p.sensitive as i64)
         .bind((!p.attachments.is_empty()).then(|| serde_json::to_string(&p.attachments).expect("strings serialize")))
         .bind(p.updated)
+        .bind(&p.quote)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// `name`'s boosts: (post, boosted ActivityPub id).
+    pub async fn boosts(&self, name: &str) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query("SELECT post, object FROM boosts WHERE source = $1")
+            .bind(name)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Ok((r.try_get("post")?, r.try_get("object")?)))
+            .collect::<Result<_, sqlx::Error>>()?)
+    }
+
+    pub async fn add_boost(&self, name: &str, post: &str, object: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO boosts (source, post, object) VALUES ($1, $2, $3)
+             ON CONFLICT (source, post) DO UPDATE SET object = excluded.object",
+        )
+        .bind(name)
+        .bind(post)
+        .bind(object)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_boost(&self, name: &str, post: &str) -> Result<()> {
+        sqlx::query("DELETE FROM boosts WHERE source = $1 AND post = $2")
+            .bind(name)
+            .bind(post)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1258,6 +1296,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            quote: (i == 3).then(|| "https://b/q".into()),
         };
         for i in 0..7 {
             db.upsert_post("pv", &post(i)).await.unwrap();
@@ -1297,6 +1336,25 @@ mod tests {
         assert_eq!(db.post("pv", "p2").await.unwrap(), Some(edited.clone()));
         let note = crate::ap::note_json("b", "pv", &edited);
         assert_eq!(note["updated"], "1970-01-01T00:00:09+00:00");
+        let quoting = crate::ap::note_json("b", "pv", &post(3));
+        assert_eq!(
+            (&quoting["quote"], &quoting["quoteUrl"]),
+            (
+                &serde_json::json!("https://b/q"),
+                &serde_json::json!("https://b/q")
+            )
+        );
+        assert!(note.get("quote").is_none());
+
+        // Boosts: one per post, replaced, removed.
+        db.add_boost("pv", "r1", "https://b/p1").await.unwrap();
+        db.add_boost("pv", "r1", "https://b/p2").await.unwrap();
+        db.add_boost("pv", "r2", "https://b/p1").await.unwrap();
+        db.remove_boost("pv", "r2").await.unwrap();
+        assert_eq!(
+            db.boosts("pv").await.unwrap(),
+            [("r1".to_owned(), "https://b/p2".to_owned())]
+        );
 
         // Media: only recorded refs; inline ones with their bytes.
         db.add_media("pv-c", None).await.unwrap();

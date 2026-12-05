@@ -224,6 +224,8 @@ pub struct Wanted {
     pub sensitive: bool,
     /// Media contract ids and `data:` image URIs (see `crate::media`).
     pub attachments: Vec<String>,
+    /// The post this one quotes, by ActivityPub id.
+    pub quote: Option<String>,
 }
 
 /// Publish what is new, changed or retracted in one source; carry out its commands.
@@ -245,6 +247,7 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
                 published: p.published,
                 sensitive: false,
                 attachments: Vec::new(),
+                quote: None,
             })),
             Err(e) => problems.push(format!("site: {e:#}")),
         }
@@ -294,6 +297,7 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
                         published: entry.at as i64,
                         sensitive: false,
                         attachments: Vec::new(),
+                        quote: None,
                     });
                     continue;
                 }
@@ -402,6 +406,7 @@ pub async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<Option<db
             .iter()
             .filter_map(|a| crate::media::ref_of(a))
             .collect(),
+        quote: w.quote,
     };
     let kind = match &existing {
         None => "Create",
@@ -411,7 +416,8 @@ pub async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<Option<db
                 && old.in_reply_to == post.in_reply_to
                 && old.url == post.url
                 && old.sensitive == post.sensitive
-                && old.attachments == post.attachments =>
+                && old.attachments == post.attachments
+                && old.quote == post.quote =>
         {
             return Ok(None);
         }

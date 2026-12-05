@@ -387,6 +387,12 @@ pub fn note_json(domain: &str, name: &str, p: &db::Post) -> Value {
     if let Some(u) = &p.url {
         note["url"] = json!(u);
     }
+    // A quote post (FEP-044f `quote`; `quoteUrl` and `_misskey_quote` for older servers).
+    if let Some(q) = &p.quote {
+        note["quote"] = json!(q);
+        note["quoteUrl"] = json!(q);
+        note["_misskey_quote"] = json!(q);
+    }
     if !p.attachments.is_empty() {
         note["attachment"] = p
             .attachments
@@ -519,22 +525,34 @@ pub async fn send_post(data: &Ctx, from: &DbActor, kind: &str, p: &db::Post) -> 
 }
 
 /// The group account boosts `p` (another account's post) to its followers.
-pub async fn send_boost(data: &Ctx, group: &DbActor, p: &db::Post) -> anyhow::Result<()> {
-    // Deterministic, so it could be undone later.
-    let hash = blake3::hash(p.ap_id.as_bytes()).to_hex();
-    let activity = json!({
+/// Boosts `object` (an ActivityPub id), or undoes that boost.
+pub async fn send_boost(
+    data: &Ctx,
+    actor: &DbActor,
+    object: &str,
+    undo: bool,
+) -> anyhow::Result<()> {
+    // Deterministic, so it can be undone later.
+    let hash = blake3::hash(object.as_bytes()).to_hex();
+    let announce = json!({
         "type": "Announce",
-        "id": sub_url(&data.domain, &group.key, &format!("boosts/{}", &hash[..32])),
+        "id": sub_url(&data.domain, &actor.key, &format!("boosts/{}", &hash[..32])),
+        "actor": actor.id,
         "to": [PUBLIC],
-        "cc": [sub_url(&data.domain, &group.key, "followers")],
-        "object": p.ap_id,
+        "cc": [sub_url(&data.domain, &actor.key, "followers")],
+        "object": object,
         "published": Utc::now().to_rfc3339(),
     });
+    let activity = if undo {
+        json!({ "type": "Undo", "id": unique_url(&data.domain, &actor.key, "undo"), "actor": actor.id, "object": announce })
+    } else {
+        announce
+    };
     send(
         data,
-        group,
+        actor,
         activity,
-        follower_inboxes(data, &group.key).await?,
+        follower_inboxes(data, &actor.key).await?,
     )
     .await
 }

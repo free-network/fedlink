@@ -341,10 +341,12 @@ async fn set_avatar(data: &Ctx, a: &mut db::Source, raw: Option<&str>) -> Result
 /// when there is one, and retracts what the `accounts` posted before that is
 /// gone, unless an `unread` part prefixes its key. A reply answers the post
 /// its `reply_to` names; mentions of the authors in `names` link their accounts.
+/// A repost of a published post is a boost without words of its own, a quote
+/// with them.
 async fn post_all(
     data: &Ctx,
     kind: &str,
-    posts: Vec<(&DbActor, &Doc)>,
+    mut posts: Vec<(&DbActor, &Doc)>,
     accounts: &[&DbActor],
     group: Option<&DbActor>,
     unread: &HashSet<String>,
@@ -354,37 +356,72 @@ async fn post_all(
         .iter()
         .map(|(a, d)| (d.item_key.as_str(), *a))
         .collect();
+    // Reposts last: what they share is published first.
+    posts.sort_by_key(|(_, d)| d.repost_of.is_some());
     let now = Utc::now().timestamp();
     let mut problems = Vec::new();
     let mut wanted: HashSet<(String, String)> = HashSet::new();
+    let mut boosts: HashSet<(String, String)> = HashSet::new();
     for (actor, d) in posts {
+        // The live ActivityPub id of a post of this sync, by its key.
+        let published = async |k: Option<&str>| -> Result<Option<String>> {
+            let Some((k, a)) = k.and_then(|k| Some((k, by_key.get(k)?))) else {
+                return Ok(None);
+            };
+            Ok(data
+                .db
+                .post(&a.key, k)
+                .await?
+                .filter(|p| !p.deleted)
+                .map(|p| p.ap_id))
+        };
+        let quote = published(d.repost_of.as_deref()).await?;
+        if d.repost_of.is_some() && d.text.trim().is_empty() && d.attachments.is_empty() {
+            // ponytail: a repost of a post the bridge does not publish is left out.
+            if let Some(object) = quote {
+                boosts.insert((actor.key.clone(), d.item_key.clone()));
+                let known = data.db.boosts(&actor.key).await?;
+                if !known.iter().any(|(p, o)| *p == d.item_key && *o == object) {
+                    match ap::send_boost(data, actor, &object, false).await {
+                        Ok(()) => data.db.add_boost(&actor.key, &d.item_key, &object).await?,
+                        Err(e) => problems.push(format!("boosting: {e:#}")),
+                    }
+                }
+            }
+            continue;
+        }
         wanted.insert((actor.key.clone(), d.item_key.clone()));
         // The parent's id as published (posted again after a withdrawal: a new one).
-        let in_reply_to = match d
-            .reply_to
-            .as_deref()
-            .and_then(|k| Some((k, by_key.get(k)?)))
-        {
-            Some((k, a)) => Some(match data.db.post(&a.key, k).await? {
-                Some(p) if !p.deleted => p.ap_id,
-                _ => ap::post_url(&data.domain, &a.key, k).to_string(),
-            }),
-            None => None,
+        let in_reply_to = match published(d.reply_to.as_deref()).await? {
+            Some(id) => Some(id),
+            None => d
+                .reply_to
+                .as_deref()
+                .and_then(|k| Some(ap::post_url(&data.domain, &by_key.get(k)?.key, k).to_string())),
         };
+        let mut content = link_mentions(&render(d), &data.domain, names);
+        // Shown by servers without quote posts; Mastodon hides it under the quote.
+        if let Some(q) = &quote {
+            let q = ammonia::clean_text(q);
+            content.push_str(&format!(
+                r#"<p class="quote-inline">RE: <a href="{q}">{q}</a></p>"#
+            ));
+        }
         let w = Wanted {
             post: d.item_key.clone(),
-            content: link_mentions(&render(d), &data.domain, names),
+            content,
             url: link(kind, &d.link),
             in_reply_to,
             // Without a time: when first seen (later syncs keep it).
             published: d.ts.map_or(now, |ms| (ms / 1000) as i64),
             sensitive: d.nsfw,
             attachments: d.attachments.clone(),
+            quote,
         };
         match publish(data, actor, w).await {
             Ok(Some(created)) => {
                 if let Some(g) = group.filter(|_| !actor.group)
-                    && let Err(e) = ap::send_boost(data, g, &created).await
+                    && let Err(e) = ap::send_boost(data, g, &created.ap_id, false).await
                 {
                     problems.push(format!("boosting: {e:#}"));
                 }
@@ -393,18 +430,27 @@ async fn post_all(
             Err(e) => problems.push(format!("publishing: {e:#}")),
         }
     }
-    // Gone from the contract: retracted.
+    // Gone from the contract: retracted, boosts undone.
     for actor in accounts {
+        let kept = |post: &str| {
+            post.split_once('/')
+                .is_some_and(|(part, _)| unread.contains(part))
+        };
         for p in data.db.live_posts(&actor.key).await? {
-            let kept = p
-                .post
-                .split_once('/')
-                .is_some_and(|(part, _)| unread.contains(part));
-            if !kept
+            if !kept(&p.post)
                 && !wanted.contains(&(actor.key.clone(), p.post.clone()))
                 && let Err(e) = retract(data, actor, &p.post).await
             {
                 problems.push(format!("retracting: {e:#}"));
+            }
+        }
+        for (post, object) in data.db.boosts(&actor.key).await? {
+            if kept(&post) || boosts.contains(&(actor.key.clone(), post.clone())) {
+                continue;
+            }
+            match ap::send_boost(data, actor, &object, true).await {
+                Ok(()) => data.db.remove_boost(&actor.key, &post).await?,
+                Err(e) => problems.push(format!("undoing a boost: {e:#}")),
             }
         }
     }
@@ -721,6 +767,7 @@ mod tests {
             preview: None,
             media: None,
             reply_to: None,
+            repost_of: None,
             attachments: Vec::new(),
         };
         assert_eq!(
