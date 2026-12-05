@@ -402,7 +402,11 @@ async fn post_all(
         let mut content = link_mentions(&render(d), &data.domain, names);
         // Shown by servers without quote posts; Mastodon hides it under the quote.
         if let Some(q) = &quote {
-            let q = ammonia::clean_text(q);
+            // An id of ours: only these need escaping (ammonia's clean_text escapes `/` too).
+            let q = q
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;");
             content.push_str(&format!(
                 r#"<p class="quote-inline">RE: <a href="{q}">{q}</a></p>"#
             ));
