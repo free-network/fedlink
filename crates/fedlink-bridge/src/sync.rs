@@ -165,7 +165,7 @@ async fn watched(app: &App) -> Result<Vec<ContractInstanceId>> {
 }
 
 /// The contracts a source reads: its site, contract or outbox, a Radica
-/// log's mirrored feeds, and what the owner's devices write in the portal.
+/// log's mirrored feeds and its post edits, and what the owner's devices write in the portal.
 async fn source_ids(app: &App, s: &db::Source) -> Result<Vec<ContractInstanceId>> {
     let mut ids = Vec::new();
     for id in [&s.config.site, &s.config.contract].into_iter().flatten() {
@@ -175,6 +175,11 @@ async fn source_ids(app: &App, s: &db::Source) -> Result<Vec<ContractInstanceId>
         ids.push(*fedlink_core::contract_key(&parse_key(owner)?, OUTBOX).id());
     }
     if s.kind() == Some(clover_extract::kinds::RADICA_LOG) {
+        let edits = clover_extract::radica::post_edits_id();
+        ids.push(
+            ContractInstanceId::from_str(&edits)
+                .map_err(|e| anyhow!("Radica edits {edits}: {e}"))?,
+        );
         for a in app.db.accounts(&s.config.name).await? {
             if let Some(id) = a
                 .author

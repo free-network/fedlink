@@ -124,10 +124,9 @@ pub struct App {
     /// Radica feeds the network did not deliver, and when to try them again
     /// (`extract::radica_docs`).
     pub feed_misses: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
-    /// Radica feeds' docs as last read, and when (`extract::radica_docs`).
-    pub feed_cache: std::sync::Mutex<
-        std::collections::HashMap<String, (std::time::Instant, Vec<clover_extract::Doc>)>,
-    >,
+    /// Radica feeds' states as last read, and when (`extract::radica_docs`).
+    pub feed_cache:
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<u8>)>>,
     /// Contracts the node reported changed since the last sync; `*`: sync
     /// every source.
     pub changed: std::sync::Mutex<std::collections::HashSet<String>>,

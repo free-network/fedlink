@@ -93,10 +93,9 @@ pub async fn docs(app: &App, s: &db::Source) -> Result<Read> {
     })
 }
 
-/// One Radica feed's docs, read from the network and kept in the cache;
+/// One Radica feed's state, read from the network and kept in the cache;
 /// `None` when it cannot be (then skipped for [`MISS_RETRY`]).
-async fn read_feed(app: &App, feed: &str) -> Option<Vec<Doc>> {
-    use clover_extract::radica;
+async fn read_feed(app: &App, feed: &str) -> Option<Vec<u8>> {
     let missed = app
         .feed_misses
         .lock()
@@ -108,19 +107,16 @@ async fn read_feed(app: &App, feed: &str) -> Option<Vec<Doc>> {
     }
     let read = async {
         let id = ContractInstanceId::from_str(feed).map_err(|e| anyhow!("{feed}: {e}"))?;
-        match app.node.get(id).await? {
-            Some(state) => radica::extract_feed(feed, &state).map(Some),
-            None => Ok(None),
-        }
+        anyhow::Ok(app.node.get(id).await?)
     };
     match read.await {
-        Ok(Some(ex)) => {
+        Ok(Some(state)) => {
             app.feed_misses.lock().expect("not poisoned").remove(feed);
             app.feed_cache
                 .lock()
                 .expect("not poisoned")
-                .insert(feed.to_owned(), (Instant::now(), ex.docs.clone()));
-            Some(ex.docs)
+                .insert(feed.to_owned(), (Instant::now(), state.clone()));
+            Some(state)
         }
         outcome => {
             match outcome {
@@ -143,6 +139,9 @@ async fn read_feed(app: &App, feed: &str) -> Option<Vec<Doc>> {
 /// Opt-out: a persona with `#noindex` in its bio is left out everywhere,
 /// comments on others' feeds included; so is one whose feed was not read.
 ///
+/// Posts read as their author last edited them (Radica keeps edits in a log
+/// of their own).
+///
 /// A feed read is kept (`App::feed_cache`) until the node reports it changed
 /// or [`FEED_REFRESH`] passes, so a sync reads the log and what changed.
 /// Feeds are read one after another (the node client serializes requests),
@@ -156,6 +155,23 @@ async fn radica_docs(app: &App, log: &str, state: &[u8]) -> Result<(Vec<Doc>, Ha
         .map(|d| d.id)
         .collect();
     let mut seen: HashSet<String> = queue.iter().cloned().collect();
+    // Unread edits: the posts as first published.
+    let edits_id = radica::post_edits_id();
+    let edits = match app
+        .node
+        .get(ContractInstanceId::from_str(&edits_id).map_err(|e| anyhow!("{edits_id}: {e}"))?)
+        .await
+    {
+        Ok(Some(state)) => radica::post_edits(&state).unwrap_or_else(|e| {
+            warn!("Radica post edits not read: {e:#}");
+            Default::default()
+        }),
+        Ok(None) => Default::default(),
+        Err(e) => {
+            warn!("Radica post edits not read: {e:#}");
+            Default::default()
+        }
+    };
     let mut docs = Vec::new();
     let mut unread = HashSet::new();
     // Authors whose own feed was read and who did not opt out.
@@ -169,15 +185,23 @@ async fn radica_docs(app: &App, log: &str, state: &[u8]) -> Result<(Vec<Doc>, Ha
             .get(&feed)
             .filter(|(at, _)| at.elapsed() < FEED_REFRESH)
             .map(|(_, d)| d.clone());
-        let feed_docs = match cached {
-            Some(d) => d,
+        let state = match cached {
+            Some(s) => s,
             None => match read_feed(app, &feed).await {
-                Some(d) => d,
+                Some(s) => s,
                 None => {
                     unread.insert(feed);
                     continue;
                 }
             },
+        };
+        let feed_docs = match radica::extract_feed_edited(&feed, &state, &edits) {
+            Ok(ex) => ex.docs,
+            Err(e) => {
+                warn!(feed, "Radica feed not read: {e:#}");
+                unread.insert(feed);
+                continue;
+            }
         };
         for mut d in feed_docs {
             // The feed owner's own docs (its profile, its posts) carry its opt-out.
