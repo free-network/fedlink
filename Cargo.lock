@@ -912,7 +912,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "clover-extract"
 version = "0.1.0"
-source = "git+https://github.com/free-network/clover-search?rev=a08136c7171583d1dee6805c0fb3d33f7ca33bf9#a08136c7171583d1dee6805c0fb3d33f7ca33bf9"
+source = "git+https://github.com/free-network/clover-search?rev=209be8e0ed5f0046e1d7f51eccf660ab14672976#209be8e0ed5f0046e1d7f51eccf660ab14672976"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -924,10 +924,13 @@ dependencies = [
  "asocial-thread",
  "blake3",
  "bs58",
+ "chrono",
  "ciborium",
  "clover-index",
  "delta-core",
  "ed25519-dalek 2.2.0",
+ "ego-tree",
+ "feed-rs",
  "fn-atlas-common",
  "freenet-migrate",
  "freenet-stdlib 0.12.2",
@@ -943,12 +946,14 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
 name = "clover-index"
 version = "0.1.0"
-source = "git+https://github.com/free-network/clover-search?rev=a08136c7171583d1dee6805c0fb3d33f7ca33bf9#a08136c7171583d1dee6805c0fb3d33f7ca33bf9"
+source = "git+https://github.com/free-network/clover-search?rev=209be8e0ed5f0046e1d7f51eccf660ab14672976#209be8e0ed5f0046e1d7f51eccf660ab14672976"
 dependencies = [
  "blake3",
  "ciborium",

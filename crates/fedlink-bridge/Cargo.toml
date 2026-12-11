@@ -20,7 +20,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 ammonia = "4"
 # Extracted contracts: the extractors and classification of clover-search (AGPL-3.0-or-later).
 fedlink-extract = { path = "../fedlink-extract" }
-clover-extract = { git = "https://github.com/free-network/clover-search", rev = "a08136c7171583d1dee6805c0fb3d33f7ca33bf9" }
+clover-extract = { git = "https://github.com/free-network/clover-search", rev = "209be8e0ed5f0046e1d7f51eccf660ab14672976" }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 # Bare URLs in rendered Markdown become links (Mastodon does not link remote posts).
 linkify = "0.10"

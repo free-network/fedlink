@@ -82,7 +82,7 @@ pub async fn docs(app: &App, s: &db::Source) -> Result<Read> {
         bail!("cannot tell what kind of contract {contract} is: pick its kind");
     }
     if kind == kinds::RADICA_LOG {
-        let (docs, unread) = radica_docs(app, contract, &state).await?;
+        let (docs, unread) = radica_docs(app, &state).await?;
         return Ok(Read { kind, docs, unread });
     }
     let docs = clover_extract::read::read(&kind, contract, &code_hash, &state, &params)?;
@@ -132,9 +132,26 @@ async fn read_feed(app: &App, feed: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// A Radica feed's state: the cached read while [`FEED_REFRESH`] lasts, else read anew.
+async fn cached_feed(app: &App, feed: &str) -> Option<Vec<u8>> {
+    let cached = app
+        .feed_cache
+        .lock()
+        .expect("not poisoned")
+        .get(feed)
+        .filter(|(at, _)| at.elapsed() < FEED_REFRESH)
+        .map(|(_, d)| d.clone());
+    match cached {
+        Some(s) => Some(s),
+        None => read_feed(app, feed).await,
+    }
+}
+
 /// Every feed of a Radica log's authors, and of the authors of what those
 /// feeds hold (commenters), until no new author shows up. Item keys are
-/// prefixed with their feed, as post ids are only unique within one.
+/// prefixed with the author's feed under the previous feed contract build
+/// (post ids are only unique within a feed), so they outlast a new build;
+/// a persona not carried forward to the current build yet is read there.
 ///
 /// Opt-out: a persona with `#noindex` in its bio is left out everywhere,
 /// comments on others' feeds included; so is one whose feed was not read.
@@ -147,13 +164,9 @@ async fn read_feed(app: &App, feed: &str) -> Option<Vec<u8>> {
 /// Feeds are read one after another (the node client serializes requests),
 /// so one the network cannot deliver holds up the rest until the node's
 /// timeout: it is skipped for [`MISS_RETRY`] after that.
-async fn radica_docs(app: &App, log: &str, state: &[u8]) -> Result<(Vec<Doc>, HashSet<String>)> {
+async fn radica_docs(app: &App, state: &[u8]) -> Result<(Vec<Doc>, HashSet<String>)> {
     use clover_extract::radica;
-    let mut queue: Vec<String> = radica::extract_log(log, state)?
-        .discovered
-        .into_iter()
-        .map(|d| d.id)
-        .collect();
+    let mut queue: Vec<String> = radica::log_authors(state)?;
     let mut seen: HashSet<String> = queue.iter().cloned().collect();
     // Unread edits: the posts as first published.
     let edits_id = radica::post_edits_id();
@@ -177,29 +190,29 @@ async fn radica_docs(app: &App, log: &str, state: &[u8]) -> Result<(Vec<Doc>, Ha
     // Authors whose own feed was read and who did not opt out.
     let mut shown: HashSet<String> = HashSet::new();
     let mut opted_out: HashSet<String> = HashSet::new();
-    while let Some(feed) = queue.pop() {
-        let cached = app
-            .feed_cache
-            .lock()
-            .expect("not poisoned")
-            .get(&feed)
-            .filter(|(at, _)| at.elapsed() < FEED_REFRESH)
-            .map(|(_, d)| d.clone());
-        let state = match cached {
-            Some(s) => s,
-            None => match read_feed(app, &feed).await {
-                Some(s) => s,
-                None => {
-                    unread.insert(feed);
-                    continue;
-                }
-            },
+    while let Some(author) = queue.pop() {
+        let (Some(key), Some(current)) = (
+            radica::previous_feed_id(&author),
+            radica::feed_id(&author),
+        ) else {
+            continue;
+        };
+        let mut read = None;
+        for feed in [current, key.clone()] {
+            if let Some(s) = cached_feed(app, &feed).await {
+                read = Some((feed, s));
+                break;
+            }
+        }
+        let Some((feed, state)) = read else {
+            unread.insert(key);
+            continue;
         };
         let feed_docs = match radica::extract_feed_edited(&feed, &state, &edits) {
             Ok(ex) => ex.docs,
             Err(e) => {
                 warn!(feed, "Radica feed not read: {e:#}");
-                unread.insert(feed);
+                unread.insert(key);
                 continue;
             }
         };
@@ -213,13 +226,13 @@ async fn radica_docs(app: &App, log: &str, state: &[u8]) -> Result<(Vec<Doc>, Ha
                     shown.insert(a.clone());
                 }
             }
-            if let Some(f) = d.author.as_deref().and_then(radica::feed_id)
-                && seen.insert(f.clone())
+            if let Some(a) = &d.author
+                && seen.insert(a.clone())
             {
-                queue.push(f);
+                queue.push(a.clone());
             }
-            d.item_key = format!("{feed}/{}", d.item_key);
-            d.reply_to = d.reply_to.map(|k| format!("{feed}/{k}"));
+            d.item_key = format!("{key}/{}", d.item_key);
+            d.reply_to = d.reply_to.map(|k| format!("{key}/{k}"));
             docs.push(d);
         }
     }
