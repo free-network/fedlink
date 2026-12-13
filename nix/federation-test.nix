@@ -330,13 +330,13 @@ pkgs.testers.runNixOSTest {
             for d in api("GET", f"/v1/statuses/{hello['id']}/context")["descendants"]
         ),
     )
-    wait_for(
-        "alice is notified: the reply mentions her",
-        lambda: any(
-            n["type"] == "mention" and n["account"]["acct"] == "ada@bridge.test"
-            for n in api("GET", "/v1/notifications")
-        ),
+    # (Her notification of it may be filtered: Mastodon holds back
+    # notifications from accounts days old.)
+    reply = next(
+        d for d in api("GET", f"/v1/statuses/{hello['id']}/context")["descendants"]
+        if d["account"]["acct"] == "ada@bridge.test"
     )
+    assert any(m["acct"] == "alice" for m in reply["mentions"]), reply
     bridge.succeed(f"fedlink unlike --key /root/app.key --account ada {note['object']}")
     wait_for(
         "the like is taken back",
