@@ -21,8 +21,16 @@ instances, each with a single writer:
 
 | shard | written by | holds |
 |---|---|---|
-| `fedlink/outbox` | site owner | `post`, `follow`, `unfollow`, `delete` commands |
+| `fedlink/outbox` | site owner | `post`, `follow`, `unfollow`, `delete`, `like`, `unlike` commands |
+| `fedlink/outbox/<account>` | a portal device (app key) | the same commands, for an account its persona owns (see [Portal](#portal)) |
 | `fedlink/inbox/<account>` | bridge | `note` (replies, mentions, posts from followed accounts), `like`, `boost`, `followed` |
+
+Readers skip log entries of a `type` they do not know, so new commands and
+inbox entries do not break older sites; new fields are optional. A `note`
+carries the sanitized HTML and, when the remote server gave them, its
+author's avatar and profile page, a content warning (`summary`) and
+`sensitive` flag, media `attachments` (URLs on the author's server), the
+remote post it answers (`in_reply_to`) and when it was `published`.
 
 A shard's contract key follows from its writer's public key and its name, so
 an owner key plus a bridge key is all the configuration either side needs.
@@ -113,9 +121,37 @@ the bridge publishes a Freenet page where people get accounts themselves:
    requests and posts are ignored.
 3. They can claim an author account the bridge made on an extractor
    subdomain. If the author's key is the persona's own (Radica, asocial), the
-   claim goes through at once. Otherwise the portal shows a proof text to post
+   claim goes through at once (`claim_own_author` needs no handle: it claims
+   every account whose author key is the persona's). Otherwise the portal
+   shows a proof text to post
    from that account; the bridge looks for it in the account's contract every
    5 minutes and gives up after 7 days. Claims don't wait for the admin.
+4. A claimed account still posts what its contract holds, and its owner's
+   devices act for it through their outbox for the account
+   (`fedlink/outbox/<account name>`, signed by the device's app key): follow
+   and unfollow fediverse accounts (`user@host` or an actor URL), like and
+   unlike a post, and reply to one (a `post` with `in_reply_to`; the reply
+   mentions and reaches the post's author). The followed accounts' posts and
+   the replies, likes and boosts of the account's posts come back in its
+   inbox. Accounts made in the portal take the same commands, and posts.
+   The bridge reads only the outboxes of the owning persona's linked devices,
+   checks every URL (https, not the bridge itself), and allows 100 follows
+   and unfollows, 2000 followed accounts and 500 likes a day per account.
+   The persona's responses list each account's `following` (accepted or
+   not) and the last sync `error`.
+
+Apps other than the portal page (Radica) register their own app keys: the
+admin lists their app paths in `client_apps`, and the bridge keeps a meta
+contract for each (the same code, the app's path in its parameters), so a
+sign-in certificate for that app admits its key. A persona holding its key
+can also certify an app key itself (`fedlink_core::portal::connect_message`,
+`bare_credential`); `fedlink portal register|request|status` does this from
+the command line.
+
+```toml
+# fedlink.toml
+client_apps = ["/v1/contract/web/<Radica's web app id>/"]
+```
 
 New subdomains and accounts wait for the admin. The admin UI lists
 them, and approvals can be switched off there.
@@ -195,7 +231,44 @@ is a NixOS VM test against a real Mastodon: a bridge VM runs a Freenet node
 and the bridge, and a Mastodon user finds and follows the bridged account. It
 then checks that posts arrive, that replies, likes and the user's own posts
 reach the Freenet inbox, that the bridge can follow back, and that deletes and
-unfollows work.
+unfollows work. Then a persona registers a device through a client app's meta
+contract, claims its author account, follows the Mastodon user, gets her post
+in its inbox, likes it, replies to it (she is notified) and unlikes it.
+
+### On one machine, without TLS
+
+With `debug = true` the bridge writes `http://` into its own URLs, talks
+plain HTTP to peers on loopback, and takes a domain with a port. For a test
+network (Radica's testnet runs one this way):
+
+```toml
+domain = "localhost:8180"            # accounts are @name@localhost:8180
+bind = "127.0.0.1:8180"
+admin_bind = "127.0.0.1:8181"
+database = "sqlite:///tmp/fedlink-test/fedlink.sqlite?mode=rwc"
+node = "ws://127.0.0.1:7611/v1/contract/command?encodingProtocol=native"   # a `freenet local` node
+portal = "/tmp/fedlink-test/portal"  # any directory with an index.html runs the portal loop
+poll_secs = 10
+debug = true
+client_apps = ["/v1/contract/web/<the test Radica's id>/"]
+```
+
+Extractor subdomains are `<source>.localhost:8180` (glibc resolves
+`*.localhost` to loopback). The bridge signs its fetches with its own actor
+(`/actor`), which GoToSocial and Mastodon in secure mode require.
+
+[GoToSocial](https://gotosocial.org/) (nixpkgs `gotosocial`) serves as the
+fediverse peer: `host: "localhost:8280"`, `protocol: "http"`,
+`http-client: { allow-ips: ["127.0.0.0/8", "::1/128"], insecure-outgoing: true }`,
+and `web-template-base-dir` / `web-asset-base-dir` pointing into the package's
+`share/gotosocial/web`. `scripts/local-federation.sh` sets up a node,
+GoToSocial and a bridge in a scratch directory and runs the claimed-account
+flow against them (follow, post, like, reply); it needs no root and no KVM:
+
+```sh
+cargo build -p fedlink-bridge -p fedlink-cli
+nix develop -c scripts/local-federation.sh
+```
 
 ## Testing a source
 
@@ -219,7 +292,15 @@ fedlink follow --key owner.key alice@example.social
 fedlink unfollow --key owner.key alice@example.social
 fedlink delete --key owner.key FEED_ENTRY_ID
 fedlink post --key owner.key "<p>Hello fediverse</p>"
+fedlink like --key owner.key https://mastodon.example/users/alice/statuses/1
 fedlink inbox --bridge BRIDGE_KEY --account blog
+
+# A portal device: --account writes its outbox for an account its persona owns.
+fedlink portal register --bridge BRIDGE_KEY --app app.key --persona persona.key [--app-path PATH]
+fedlink portal request --bridge BRIDGE_KEY --app app.key '{"op":"claim_own_author"}'
+fedlink portal status --bridge BRIDGE_KEY --app app.key
+fedlink follow --key app.key --account ada.radica alice@mastodon.example
+fedlink post --key app.key --account ada.radica --in-reply-to NOTE_ID "<p>Hi</p>"
 ```
 
 ## Things to know

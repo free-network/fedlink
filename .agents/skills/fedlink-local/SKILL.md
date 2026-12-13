@@ -110,6 +110,10 @@ undo.
   `freenet local --ws-api-port 7611 --config-dir <tmp>/config --data-dir <tmp>/data`,
   and a second bridge config pointing `node` at port 7611 with other ports
   (e.g. 8180/8181) and its own database.
+- Federation over plain HTTP on this machine (no KVM): `nix develop -c
+  scripts/local-federation.sh [scratch dir]`: a `freenet local` node on 7611,
+  GoToSocial on 8280 and a `debug = true` bridge on 8180/8181; a persona
+  claims an account, follows, likes and replies. Never point it at 7509.
 - Federation with a real Mastodon (needs KVM and nixos-test):
   `nix build -L --no-link .#checks.x86_64-linux.federation` (about 15 minutes).
 - The portal in a browser: Playwright with the system Chrome
