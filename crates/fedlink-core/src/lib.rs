@@ -74,9 +74,31 @@ pub struct Entry<T> {
 }
 
 /// An append-only log, oldest entry first.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+///
+/// Reading skips entries this version cannot read (a `type` added later, a
+/// damaged entry) instead of failing the whole log: older readers keep
+/// working when writers learn new kinds of entries. Appending to a log read
+/// this way drops what was skipped: a log's writers should know its kinds.
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Log<T> {
     pub entries: Vec<Entry<T>>,
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Log<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            entries: Vec<serde_json::Value>,
+        }
+        let raw = Raw::deserialize(d)?;
+        Ok(Log {
+            entries: raw
+                .entries
+                .into_iter()
+                .filter_map(|e| serde_json::from_value(e).ok())
+                .collect(),
+        })
+    }
 }
 
 impl<T> Default for Log<T> {
