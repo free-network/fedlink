@@ -102,6 +102,10 @@ pub struct RemoteActor {
     pub shared_inbox: Option<String>,
     pub public_key: String,
     pub fetched_at: i64,
+    /// Its avatar's URL.
+    pub avatar: Option<String>,
+    /// Its profile page.
+    pub url: Option<String>,
 }
 
 const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, contract, kind, enabled, private_key, public_key, last_sync, last_error, detected_kind, parent, author, persona, portal_outbox, avatar, disabled";
@@ -333,7 +337,14 @@ impl Db {
         );
         let mut tx = self.pool.begin().await?;
         for n in &names {
-            for table in ["followers", "following", "posts", "commands_done", "inbox"] {
+            for table in [
+                "followers",
+                "following",
+                "posts",
+                "commands_done",
+                "inbox",
+                "likes",
+            ] {
                 sqlx::query(AssertSqlSafe(format!(
                     "DELETE FROM {table} WHERE source = $1"
                 )))
@@ -476,6 +487,89 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Whom `name` follows: (actor id, handle once fetched, accepted), by actor id.
+    pub async fn following(&self, name: &str) -> Result<Vec<(String, Option<String>, bool)>> {
+        self.following_page(name, None, i64::MAX).await
+    }
+
+    /// Up to `limit` of whom `name` follows after `after`, by actor id.
+    pub async fn following_page(
+        &self,
+        name: &str,
+        after: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<(String, Option<String>, bool)>> {
+        let rows = sqlx::query(
+            "SELECT f.actor AS actor, a.handle AS handle, f.accepted AS accepted
+             FROM following f LEFT JOIN actors a ON a.id = f.actor
+             WHERE f.source = $1 AND f.actor > $2 ORDER BY f.actor LIMIT $3",
+        )
+        .bind(name)
+        .bind(after.unwrap_or(""))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.try_get("actor")?,
+                    r.try_get("handle")?,
+                    r.try_get::<i64, _>("accepted")? != 0,
+                ))
+            })
+            .collect::<Result<_, sqlx::Error>>()?)
+    }
+
+    // Likes an account gave.
+
+    /// Records a like; `false` if `name` liked `object` already.
+    pub async fn add_like(&self, name: &str, object: &str, at: i64) -> Result<bool> {
+        let done = sqlx::query(
+            "INSERT INTO likes (source, object, at) VALUES ($1, $2, $3) ON CONFLICT (source, object) DO NOTHING",
+        )
+        .bind(name)
+        .bind(object)
+        .bind(at)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Drops a like; `false` if there was none.
+    pub async fn remove_like(&self, name: &str, object: &str) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM likes WHERE source = $1 AND object = $2")
+            .bind(name)
+            .bind(object)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Up to `limit` likes (object, at) of `name` before `before` (at, object), newest first.
+    pub async fn likes_page(
+        &self,
+        name: &str,
+        before: Option<(i64, &str)>,
+        limit: i64,
+    ) -> Result<Vec<(String, i64)>> {
+        let (at, object) = before.unwrap_or((i64::MAX, ""));
+        let rows = sqlx::query(
+            "SELECT object, at FROM likes WHERE source = $1 AND (at < $2 OR (at = $2 AND object < $3))
+             ORDER BY at DESC, object DESC LIMIT $4",
+        )
+        .bind(name)
+        .bind(at)
+        .bind(object)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Ok((r.try_get("object")?, r.try_get("at")?)))
+            .collect::<Result<_, sqlx::Error>>()?)
     }
 
     /// Sources that follow `actor` (and were accepted).
@@ -806,13 +900,36 @@ impl Db {
         )
     }
 
-    pub async fn mark_command_done(&self, name: &str, entry: &str) -> Result<()> {
-        sqlx::query("INSERT INTO commands_done (source, entry) VALUES ($1, $2) ON CONFLICT (source, entry) DO NOTHING")
+    /// Records outbox entry `entry` as carried out: a command of `kind`
+    /// (`follow`, `like`, …) at unix time `at`.
+    pub async fn mark_command_done(
+        &self,
+        name: &str,
+        entry: &str,
+        kind: &str,
+        at: i64,
+    ) -> Result<()> {
+        sqlx::query("INSERT INTO commands_done (source, entry, kind, at) VALUES ($1, $2, $3, $4) ON CONFLICT (source, entry) DO NOTHING")
             .bind(name)
             .bind(entry)
+            .bind(kind)
+            .bind(at)
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// How many commands of `kind` `name` carried out since unix time `since`.
+    pub async fn commands_since(&self, name: &str, kind: &str, since: i64) -> Result<i64> {
+        Ok(sqlx::query(
+            "SELECT COUNT(*) AS n FROM commands_done WHERE source = $1 AND kind = $2 AND at >= $3",
+        )
+        .bind(name)
+        .bind(kind)
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await?
+        .try_get("n")?)
     }
 
     // Inbox.
@@ -900,6 +1017,18 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// The inbox entry (JSON) any account got for ActivityPub id `ap`.
+    pub async fn inbox_entry_of(&self, ap: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query("SELECT entry FROM inbox WHERE ap = $1 ORDER BY source, id LIMIT 1")
+                .bind(ap)
+                .fetch_optional(&self.pool)
+                .await?
+                .map(|r| r.try_get("entry"))
+                .transpose()?,
+        )
+    }
+
     /// (id, at, entry JSON) of a source's inbox, oldest first.
     pub async fn inbox_entries(&self, name: &str) -> Result<Vec<(String, i64, String)>> {
         let rows = sqlx::query("SELECT id, at, entry FROM inbox WHERE source = $1 ORDER BY at, id")
@@ -959,6 +1088,8 @@ impl Db {
                 shared_inbox: r.try_get("shared_inbox")?,
                 public_key: r.try_get("public_key")?,
                 fetched_at: r.try_get("fetched_at")?,
+                avatar: r.try_get("avatar")?,
+                url: r.try_get("url")?,
             }),
             None => None,
         })
@@ -966,10 +1097,11 @@ impl Db {
 
     pub async fn upsert_actor(&self, a: &RemoteActor) -> Result<()> {
         sqlx::query(
-            "INSERT INTO actors (id, handle, name, inbox, shared_inbox, public_key, fetched_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+            "INSERT INTO actors (id, handle, name, inbox, shared_inbox, public_key, fetched_at, avatar, url)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (id) DO UPDATE SET handle = excluded.handle, name = excluded.name, inbox = excluded.inbox,
-               shared_inbox = excluded.shared_inbox, public_key = excluded.public_key, fetched_at = excluded.fetched_at",
+               shared_inbox = excluded.shared_inbox, public_key = excluded.public_key, fetched_at = excluded.fetched_at,
+               avatar = excluded.avatar, url = excluded.url",
         )
         .bind(&a.id)
         .bind(&a.handle)
@@ -978,6 +1110,8 @@ impl Db {
         .bind(&a.shared_inbox)
         .bind(&a.public_key)
         .bind(a.fetched_at)
+        .bind(&a.avatar)
+        .bind(&a.url)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1049,12 +1183,14 @@ impl Db {
 
     /// Records a registered app key (and its persona, the first time).
     /// Returns whether the app key is new.
+    /// `app_path`: the client app it registered through, `None` for the portal page.
     pub async fn add_app_key(
         &self,
         app_key: &str,
         persona: &str,
         proof: &str,
         registration: &str,
+        app_path: Option<&str>,
         now: i64,
     ) -> Result<bool> {
         sqlx::query("INSERT INTO personas (persona, proof, created) VALUES ($1, $2, $3) ON CONFLICT (persona) DO NOTHING")
@@ -1063,10 +1199,11 @@ impl Db {
             .bind(now)
             .execute(&self.pool)
             .await?;
-        let done = sqlx::query("INSERT INTO app_keys (app_key, persona, registration) VALUES ($1, $2, $3) ON CONFLICT (app_key) DO NOTHING")
+        let done = sqlx::query("INSERT INTO app_keys (app_key, persona, registration, app_path) VALUES ($1, $2, $3, $4) ON CONFLICT (app_key) DO NOTHING")
             .bind(app_key)
             .bind(persona)
             .bind(registration)
+            .bind(app_path)
             .execute(&self.pool)
             .await?;
         if proof.is_empty() {
@@ -1087,12 +1224,16 @@ impl Db {
         Ok(done.rows_affected() > 0 || badged.rows_affected() > 0)
     }
 
-    /// Every registration JSON, unlinked devices' too (a new meta contract
-    /// carries them all over: the contract cannot forget one anyway).
-    pub async fn registrations(&self) -> Result<Vec<String>> {
-        let rows = sqlx::query("SELECT registration FROM app_keys ORDER BY app_key")
-            .fetch_all(&self.pool)
-            .await?;
+    /// Every registration JSON of an app (`None`: the portal page), unlinked
+    /// devices' too (a new meta contract carries them all over: the contract
+    /// cannot forget one anyway).
+    pub async fn registrations(&self, app_path: Option<&str>) -> Result<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT registration FROM app_keys WHERE COALESCE(app_path, '') = $1 ORDER BY app_key",
+        )
+        .bind(app_path.unwrap_or(""))
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows
             .iter()
             .map(|r| r.try_get("registration"))
@@ -1545,6 +1686,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn follows_likes_and_limits() {
+        let db = db().await;
+        let n = "fl_test";
+        db.add_following(n, "https://r.example/users/b")
+            .await
+            .unwrap();
+        db.add_following(n, "https://r.example/users/a")
+            .await
+            .unwrap();
+        db.accept_following(n, "https://r.example/users/a")
+            .await
+            .unwrap();
+        db.upsert_actor(&RemoteActor {
+            id: "https://r.example/users/a".into(),
+            handle: "@a@r.example".into(),
+            name: None,
+            inbox: "https://r.example/users/a/inbox".into(),
+            shared_inbox: None,
+            public_key: "k".into(),
+            fetched_at: 1,
+            avatar: Some("https://r.example/a.png".into()),
+            url: Some("https://r.example/@a".into()),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.actor("https://r.example/users/a")
+                .await
+                .unwrap()
+                .unwrap()
+                .avatar
+                .as_deref(),
+            Some("https://r.example/a.png")
+        );
+        assert_eq!(
+            db.following(n).await.unwrap(),
+            [
+                (
+                    "https://r.example/users/a".to_string(),
+                    Some("@a@r.example".to_string()),
+                    true
+                ),
+                ("https://r.example/users/b".to_string(), None, false),
+            ]
+        );
+        assert_eq!(
+            db.following_page(n, Some("https://r.example/users/a"), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        assert!(db.add_like(n, "https://r.example/n/1", 10).await.unwrap());
+        assert!(
+            !db.add_like(n, "https://r.example/n/1", 11).await.unwrap(),
+            "once"
+        );
+        assert!(db.add_like(n, "https://r.example/n/2", 12).await.unwrap());
+        let page = db.likes_page(n, None, 1).await.unwrap();
+        assert_eq!(page, [("https://r.example/n/2".to_string(), 12)]);
+        let page = db
+            .likes_page(n, Some((12, "https://r.example/n/2")), 5)
+            .await
+            .unwrap();
+        assert_eq!(page, [("https://r.example/n/1".to_string(), 10)]);
+        assert!(db.remove_like(n, "https://r.example/n/1").await.unwrap());
+        assert!(!db.remove_like(n, "https://r.example/n/1").await.unwrap());
+
+        db.mark_command_done(n, "e1", "follow", 100).await.unwrap();
+        db.mark_command_done(n, "e2", "follow", 200).await.unwrap();
+        db.mark_command_done(n, "e3", "like", 200).await.unwrap();
+        db.mark_command_done(n, "e3", "like", 300).await.unwrap();
+        assert!(db.command_done(n, "e2").await.unwrap());
+        assert_eq!(db.commands_since(n, "follow", 150).await.unwrap(), 1);
+        assert_eq!(db.commands_since(n, "follow", 0).await.unwrap(), 2);
+        assert_eq!(db.commands_since(n, "like", 0).await.unwrap(), 1);
+
+        let note = r#"{"type":"note","object":"https://r.example/n/fl","actor":{"id":"https://r.example/users/a","handle":"@a@r.example"},"content":"x"}"#;
+        db.inbox_add(n, "i1", "https://r.example/n/fl", 1, note)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.inbox_entry_of("https://r.example/n/fl")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(note)
+        );
+        assert!(
+            db.inbox_entry_of("https://r.example/n/none")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Removing the account removes what it did.
+        db.create_source(&source(n), "priv", "pub").await.unwrap();
+        db.delete_source(n).await.unwrap();
+        assert!(db.likes_page(n, None, 5).await.unwrap().is_empty());
+        assert!(db.following(n).await.unwrap().is_empty());
+        assert_eq!(db.commands_since(n, "follow", 0).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn extracted_accounts() {
         let db = db().await;
         let mut c = SourceConfig {
@@ -1618,16 +1864,16 @@ mod tests {
     async fn portal() {
         let db = db().await;
         assert!(
-            db.add_app_key("app1", "p1", "poh:github", "{}", 1)
+            db.add_app_key("app1", "p1", "poh:github", "{}", None, 1)
                 .await
                 .unwrap()
         );
         assert!(
-            !db.add_app_key("app1", "p1", "poh:github", "{}", 1)
+            !db.add_app_key("app1", "p1", "poh:github", "{}", None, 1)
                 .await
                 .unwrap()
         );
-        db.add_app_key("app2", "p1", "poh:github", "{}", 2)
+        db.add_app_key("app2", "p1", "poh:github", "{}", None, 2)
             .await
             .unwrap();
         assert_eq!(db.personas().await.unwrap().len(), 1);
@@ -1648,9 +1894,16 @@ mod tests {
                 .persona,
             "p1"
         );
-        db.add_app_key("app3", "p2", "ghostkey", "{}", 3)
-            .await
-            .unwrap();
+        db.add_app_key(
+            "app3",
+            "p2",
+            "ghostkey",
+            "{}",
+            Some("/v1/contract/web/R/"),
+            3,
+        )
+        .await
+        .unwrap();
         assert!(
             db.set_subdomain("p2", "ada").await.is_err(),
             "subdomains are unique"
@@ -1701,9 +1954,17 @@ mod tests {
             "unlinked devices are left out"
         );
         assert_eq!(
-            db.registrations().await.unwrap().len(),
-            3,
+            db.registrations(None).await.unwrap().len(),
+            2,
             "their registrations are kept"
+        );
+        assert_eq!(
+            db.registrations(Some("/v1/contract/web/R/"))
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "a client app's apart"
         );
 
         db.set_setting("auto_approve", "1").await.unwrap();

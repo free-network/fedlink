@@ -16,22 +16,41 @@ use crate::{Site, reactions};
 // the network. Derive them with tsify if the core types grow.
 #[wasm_bindgen(typescript_custom_section)]
 const TYPES: &str = r#"
-/** A remote account. */
-export interface Actor { id: string; handle: string; name?: string }
-/** What the bridge writes to an account's inbox. */
+/** A remote account. `avatar` and `url` (its profile page) when the bridge knows them. */
+export interface Actor { id: string; handle: string; name?: string; avatar?: string; url?: string }
+/** A media file of a note, on its author's server. `description`: alt text, plain text. */
+export interface Attachment { url: string; media_type?: string; description?: string }
+/** What the bridge writes to an account's inbox. Readers skip entries of a `type` they do not know. */
 export type Inbound =
-  | { type: "note"; object: string; actor: Actor; content: string; reply_to?: string; url?: string }
+  | {
+      type: "note"; object: string; actor: Actor;
+      /** HTML, sanitized by the bridge. */
+      content: string;
+      /** Our post (fedlink post id) it replies to. */
+      reply_to?: string;
+      url?: string;
+      /** Another server's post it answers (ActivityPub id). */
+      in_reply_to?: string;
+      sensitive?: boolean;
+      /** Content warning: text without tags, HTML-escaped. */
+      summary?: string;
+      attachments?: Attachment[];
+      /** When its author published it, unix seconds. */
+      published?: number;
+    }
   | { type: "like"; actor: Actor; post: string }
   | { type: "boost"; actor: Actor; post: string }
   | { type: "followed"; actor: Actor };
 /** An inbox entry; `at` is unix seconds. Note `content` is HTML sanitized by the bridge. */
 export type InboxEntry = { id: string; at: number } & Inbound;
-/** What the owner appends to the outbox. */
+/** What the owner appends to the outbox (a portal device: to its outbox for an account). */
 export type OutboxCommand =
   | { type: "post"; content: string; in_reply_to?: string }
   | { type: "follow"; actor: string }
   | { type: "unfollow"; actor: string }
-  | { type: "delete"; post: string };
+  | { type: "delete"; post: string }
+  | { type: "like"; object: string }
+  | { type: "unlike"; object: string };
 export interface Reactions { notes: InboxEntry[]; likes: number; boosts: number }
 "#;
 

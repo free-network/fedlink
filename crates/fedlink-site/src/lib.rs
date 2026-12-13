@@ -67,7 +67,7 @@ mod tests {
         let actor = Actor {
             id: "https://r/a".into(),
             handle: "@a@r".into(),
-            name: None,
+            ..Default::default()
         };
         let note = |reply_to: Option<&str>| Inbound::Note {
             object: "https://r/n".into(),
@@ -75,6 +75,11 @@ mod tests {
             content: "hi".into(),
             reply_to: reply_to.map(str::to_owned),
             url: None,
+            in_reply_to: None,
+            sensitive: false,
+            summary: None,
+            attachments: Vec::new(),
+            published: None,
         };
         let log = Log {
             entries: vec![

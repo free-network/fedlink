@@ -529,6 +529,10 @@ async fn post_all(
                 .is_some_and(|(part, _)| unread.contains(part))
         };
         for p in data.db.live_posts(&actor.key).await? {
+            // Replies its owner wrote (a claimed account): not the contract's.
+            if p.post.starts_with(crate::sync::CLAIMED_POST_PREFIX) {
+                continue;
+            }
             if !kept(&p.post)
                 && !wanted.contains(&(actor.key.clone(), p.post.clone()))
                 && let Err(e) = retract(data, actor, &p.post).await
@@ -681,7 +685,8 @@ fn link_mentions(html: &str, domain: &str, names: &HashMap<String, String>) -> S
             Some(name) => {
                 let (user, host) = ap::account_host(domain, name);
                 out.push_str(&format!(
-                    r#"<span class="h-card"><a href="https://{host}/@{user}" class="u-url mention">@<span>{user}</span></a></span>"#
+                    r#"<span class="h-card"><a href="{}://{host}/@{user}" class="u-url mention">@<span>{user}</span></a></span>"#,
+                    ap::scheme()
                 ));
             }
             None => out.push_str(&format!("@{}…", &key[..8])),

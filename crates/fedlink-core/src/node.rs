@@ -257,6 +257,27 @@ impl Node {
         }
     }
 
+    /// UPDATE a contract with a delta (the meta contract's registrations).
+    pub async fn update(&self, key: ContractKey, delta: Vec<u8>) -> Result<(), NodeError> {
+        let req = ClientRequest::ContractOp(ContractRequest::Update {
+            key,
+            data: freenet_stdlib::prelude::UpdateData::Delta(
+                freenet_stdlib::prelude::StateDelta::from(delta),
+            ),
+        });
+        match self.request(&format!("UPDATE {}", key.id()), req).await? {
+            Ok(HostResponse::ContractResponse(ContractResponse::UpdateResponse { .. })) => Ok(()),
+            Ok(other) => Err(NodeError::Request(format!(
+                "unexpected answer to UPDATE {}: {other}",
+                key.id()
+            ))),
+            Err(e) => Err(NodeError::Request(format!(
+                "UPDATE {} failed: {e}",
+                key.id()
+            ))),
+        }
+    }
+
     /// Read a log shard written by `key`'s public half.
     pub async fn read_log<T: DeserializeOwned>(
         &self,

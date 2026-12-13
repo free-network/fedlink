@@ -22,18 +22,25 @@ use tracing::{debug, info, warn};
 use crate::ap::{self, DbActor};
 use crate::{App, Ctx, db, extract, portal};
 
-pub async fn run(data: Ctx, every: Duration) {
+pub async fn run(
+    federation: activitypub_federation::config::FederationConfig<Arc<App>>,
+    every: Duration,
+) {
     // The first round, and each timed one, syncs every source.
     let mut timed = true;
     loop {
+        // Fresh each round: a request's fetch counter (activitypub_federation's
+        // `http_fetch_limit`) would otherwise run out after a few follows.
+        let data = federation.to_request_data();
         let changed = std::mem::take(&mut *data.changed.lock().expect("not poisoned"));
         let all = timed || changed.is_empty() || changed.contains("*");
         match data.db.sources().await {
             Ok(sources) => {
-                // Accounts made for extracted contracts sync with their source.
+                // Accounts made for extracted contracts sync with their
+                // source; a claimed one also reads its owner's outboxes.
                 for s in sources
                     .into_iter()
-                    .filter(|s| s.config.enabled && s.parent.is_none())
+                    .filter(|s| s.config.enabled && (s.parent.is_none() || is_claimed(s)))
                 {
                     // Woken by changes: only the sources reading a changed contract.
                     if !all {
@@ -45,7 +52,9 @@ pub async fn run(data: Ctx, every: Duration) {
                             Err(e) => warn!(source = %s.config.name, "its contracts: {e:#}"),
                         }
                     }
-                    let result = if s.is_extracted() {
+                    let result = if s.parent.is_some() {
+                        sync_claimed(&data, &s).await
+                    } else if s.is_extracted() {
                         extract::sync(&data, &s).await
                     } else {
                         sync_source(&data, &s).await
@@ -194,7 +203,7 @@ async fn source_ids(app: &App, s: &db::Source) -> Result<Vec<ContractInstanceId>
             }
         }
     }
-    if let (true, Some(persona)) = (s.config.portal_outbox, &s.persona) {
+    if let Some(persona) = device_outboxes_of(s) {
         let shard = fedlink_core::portal::portal_outbox_name(&s.config.name);
         for (app_key, _) in app.db.devices(persona).await? {
             ids.push(*fedlink_core::contract_key(&parse_key(&app_key)?, &shard).id());
@@ -202,6 +211,31 @@ async fn source_ids(app: &App, s: &db::Source) -> Result<Vec<ContractInstanceId>
     }
     Ok(ids)
 }
+
+/// An author account of an extracted contract that a persona claimed.
+pub fn is_claimed(s: &db::Source) -> bool {
+    s.parent.is_some() && s.author.is_some() && s.persona.is_some() && !s.disabled
+}
+
+/// The persona whose devices' outboxes `s` reads: an account made with a
+/// portal source, or a claimed one.
+fn device_outboxes_of(s: &db::Source) -> Option<&str> {
+    match &s.persona {
+        Some(p) if s.config.portal_outbox || is_claimed(s) => Some(p),
+        _ => None,
+    }
+}
+
+/// Prefix of the posts a claimed account's devices write: kept apart from
+/// the contract's posts, which the contract's sync retracts when they vanish.
+pub const CLAIMED_POST_PREFIX: &str = "fedlink-outbox:";
+
+/// Follows and unfollows an account may carry out a day.
+pub const FOLLOWS_PER_DAY: i64 = 100;
+/// Most accounts one account may follow.
+pub const MAX_FOLLOWING: i64 = 2000;
+/// Likes and unlikes an account may send a day.
+pub const LIKES_PER_DAY: i64 = 500;
 
 /// Where fediverse readers open Freenet pages: a public gateway, as they
 /// have no node of their own.
@@ -238,7 +272,6 @@ pub struct Wanted {
 /// Problems are collected so one bad part does not block the rest.
 async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
     let actor = DbActor::local(&data.domain, s);
-    let name = &s.config.name;
     let mut wanted = Vec::new();
     let mut retracted = Vec::new();
     let mut problems = Vec::new();
@@ -265,65 +298,11 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
     if let Some(owner) = &s.config.owner_key {
         outboxes.push((String::new(), outbox(data, owner).await));
     }
-    if let (true, Some(persona)) = (s.config.portal_outbox, &s.persona) {
-        let shard = fedlink_core::portal::portal_outbox_name(name);
-        for (app_key, _) in data.db.devices(persona).await? {
-            let log = match parse_key(&app_key) {
-                Ok(k) => data
-                    .node
-                    .read_log::<Command>(&k, &shard)
-                    .await
-                    .map(|l| l.1)
-                    .map_err(Into::into),
-                Err(e) => Err(e.into()),
-            };
-            outboxes.push((format!("{}:", &app_key[..8.min(app_key.len())]), log));
-        }
-    }
-    for (prefix, log) in outboxes {
-        let log = match log {
-            Ok(log) => log,
-            Err(e) => {
-                problems.push(format!("outbox: {e:#}"));
-                continue;
-            }
-        };
-        for entry in log.entries {
-            let id = format!("{prefix}{}", entry.id);
-            let (target, undo) = match entry.item {
-                Command::Post {
-                    content,
-                    in_reply_to,
-                } => {
-                    wanted.push(Wanted {
-                        post: id,
-                        content,
-                        url: None,
-                        in_reply_to,
-                        published: entry.at as i64,
-                        sensitive: false,
-                        attachments: Vec::new(),
-                        quote: None,
-                    });
-                    continue;
-                }
-                Command::Delete { post } => {
-                    retracted.push(format!("{prefix}{post}"));
-                    continue;
-                }
-                Command::Follow { actor } => (actor, false),
-                Command::Unfollow { actor } => (actor, true),
-            };
-            if data.db.command_done(name, &id).await? {
-                continue;
-            }
-            // A failed (un)follow is retried on the next sync.
-            match follow(data, &actor, &target, undo).await {
-                Ok(()) => data.db.mark_command_done(name, &id).await?,
-                Err(e) => problems.push(format!("(un)follow {target}: {e:#}")),
-            }
-        }
-    }
+    outboxes.extend(device_outboxes(data, s, "").await?);
+    let asked = carry_out(data, s, &actor, outboxes, false).await?;
+    wanted.extend(asked.wanted);
+    retracted.extend(asked.retracted);
+    problems.extend(asked.problems);
 
     for w in wanted.into_iter().filter(|w| !retracted.contains(&w.post)) {
         if let Err(e) = publish(data, &actor, w).await {
@@ -339,6 +318,272 @@ async fn sync_source(data: &Ctx, s: &db::Source) -> Result<()> {
     } else {
         Err(anyhow!(problems.join("; ")))
     }
+}
+
+/// A claimed account: what its owner's devices write for it. Its posts come
+/// from its contract (`extract::sync`), so only replies are taken here.
+async fn sync_claimed(data: &Ctx, s: &db::Source) -> Result<()> {
+    let actor = DbActor::local(&data.domain, s);
+    let outboxes = device_outboxes(data, s, CLAIMED_POST_PREFIX).await?;
+    let asked = carry_out(data, s, &actor, outboxes, true).await?;
+    let mut problems = asked.problems;
+    for w in asked
+        .wanted
+        .into_iter()
+        .filter(|w| !asked.retracted.contains(&w.post))
+    {
+        if let Err(e) = publish(data, &actor, w).await {
+            problems.push(format!("publishing: {e:#}"));
+        }
+    }
+    for post in asked.retracted {
+        retract(data, &actor, &post).await?;
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow!(problems.join("; ")))
+    }
+}
+
+/// The outboxes the persona's devices write for `s`, each with the prefix
+/// its entries' ids get (`prefix`, then the device).
+async fn device_outboxes(
+    data: &Ctx,
+    s: &db::Source,
+    prefix: &str,
+) -> Result<Vec<(String, Result<Log<Command>>)>> {
+    let mut out = Vec::new();
+    let Some(persona) = device_outboxes_of(s) else {
+        return Ok(out);
+    };
+    let shard = fedlink_core::portal::portal_outbox_name(&s.config.name);
+    for (app_key, _) in data.db.devices(persona).await? {
+        let log = match parse_key(&app_key) {
+            Ok(k) => data
+                .node
+                .read_log::<Command>(&k, &shard)
+                .await
+                .map(|l| l.1)
+                .map_err(Into::into),
+            Err(e) => Err(e.into()),
+        };
+        out.push((
+            format!("{prefix}{}:", &app_key[..8.min(app_key.len())]),
+            log,
+        ));
+    }
+    Ok(out)
+}
+
+/// What an account's outboxes ask for: posts to publish, posts to retract,
+/// and what went wrong. Follows and likes are carried out here.
+#[derive(Default)]
+struct Asked {
+    wanted: Vec<Wanted>,
+    retracted: Vec<String>,
+    problems: Vec<String>,
+}
+
+/// Reads the commands of `outboxes` (prefix, log) for account `s`.
+/// `claimed`: posts must be replies (the account's posts are its contract's).
+async fn carry_out(
+    data: &Ctx,
+    s: &db::Source,
+    actor: &DbActor,
+    outboxes: Vec<(String, Result<Log<Command>>)>,
+    claimed: bool,
+) -> Result<Asked> {
+    let name = &s.config.name;
+    let mut asked = Asked::default();
+    for (prefix, log) in outboxes {
+        let log = match log {
+            Ok(log) => log,
+            Err(e) => {
+                asked.problems.push(format!("outbox: {e:#}"));
+                continue;
+            }
+        };
+        for entry in log.entries {
+            // Each command may fetch a few objects: its own fetch budget.
+            let data = &data.reset_request_count();
+            let id = format!("{prefix}{}", entry.id);
+            let undo = matches!(
+                entry.item,
+                Command::Unfollow { .. } | Command::Unlike { .. }
+            );
+            match entry.item {
+                Command::Post {
+                    content,
+                    in_reply_to,
+                } => {
+                    if claimed && in_reply_to.is_none() {
+                        asked.problems.push(format!(
+                            "post {}: a claimed account posts from its contract; only replies here",
+                            entry.id
+                        ));
+                        continue;
+                    }
+                    match reply_content(data, name, &id, content, in_reply_to.as_deref()).await {
+                        Ok(content) => asked.wanted.push(Wanted {
+                            post: id,
+                            content,
+                            url: None,
+                            in_reply_to,
+                            published: entry.at as i64,
+                            sensitive: false,
+                            attachments: Vec::new(),
+                            quote: None,
+                        }),
+                        Err(e) => asked.problems.push(format!("reply {}: {e:#}", entry.id)),
+                    }
+                }
+                Command::Delete { post } => asked.retracted.push(format!("{prefix}{post}")),
+                Command::Follow { actor: target } | Command::Unfollow { actor: target } => {
+                    if data.db.command_done(name, &id).await? {
+                        continue;
+                    }
+                    let target = match ap::follow_target(&data.domain, &target) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            // Never valid: reported once, not retried.
+                            asked.problems.push(e);
+                            data.db
+                                .mark_command_done(name, &id, "invalid", now())
+                                .await?;
+                            continue;
+                        }
+                    };
+                    if let Some(why) = follow_limit(data, name, undo).await? {
+                        asked.problems.push(format!("(un)follow {target}: {why}"));
+                        continue;
+                    }
+                    // A failed (un)follow is retried on the next sync.
+                    match follow(data, actor, &target, undo).await {
+                        Ok(()) => {
+                            data.db
+                                .mark_command_done(name, &id, "follow", now())
+                                .await?
+                        }
+                        Err(e) => asked.problems.push(format!("(un)follow {target}: {e:#}")),
+                    }
+                }
+                Command::Like { object } | Command::Unlike { object } => {
+                    if data.db.command_done(name, &id).await? {
+                        continue;
+                    }
+                    let object = match ap::remote_url(&data.domain, &object) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            asked.problems.push(format!("like: {e}"));
+                            data.db
+                                .mark_command_done(name, &id, "invalid", now())
+                                .await?;
+                            continue;
+                        }
+                    };
+                    let since = now() - 86_400;
+                    if data.db.commands_since(name, "like", since).await? >= LIKES_PER_DAY {
+                        asked.problems.push(format!(
+                            "like {object}: {LIKES_PER_DAY} likes a day at most; retried later"
+                        ));
+                        continue;
+                    }
+                    match like(data, actor, &object, undo).await {
+                        Ok(()) => data.db.mark_command_done(name, &id, "like", now()).await?,
+                        Err(e) => asked.problems.push(format!("like {object}: {e:#}")),
+                    }
+                }
+            }
+        }
+    }
+    Ok(asked)
+}
+
+fn now() -> i64 {
+    Utc::now().timestamp()
+}
+
+/// Why `name` may not (un)follow now, if it may not: [`FOLLOWS_PER_DAY`],
+/// and [`MAX_FOLLOWING`] for a follow.
+async fn follow_limit(data: &Ctx, name: &str, undo: bool) -> Result<Option<String>> {
+    if data
+        .db
+        .commands_since(name, "follow", now() - 86_400)
+        .await?
+        >= FOLLOWS_PER_DAY
+    {
+        return Ok(Some(format!(
+            "{FOLLOWS_PER_DAY} follows a day at most; retried later"
+        )));
+    }
+    if !undo && data.db.counts(name).await?.1 >= MAX_FOLLOWING {
+        return Ok(Some(format!(
+            "{MAX_FOLLOWING} followed accounts at most; unfollow some first"
+        )));
+    }
+    Ok(None)
+}
+
+/// The HTML an outbox post `id` publishes: as written, or, for a reply to
+/// another server's post not published yet, after a mention of that post's
+/// author (who then hears of it, as with any reply on the fediverse).
+/// Published replies keep what they went out with.
+async fn reply_content(
+    data: &Ctx,
+    name: &str,
+    id: &str,
+    content: String,
+    in_reply_to: Option<&str>,
+) -> Result<String> {
+    let Some(parent) = in_reply_to else {
+        return Ok(content);
+    };
+    let parent = url::Url::parse(parent).map_err(|e| anyhow!("{parent}: not a URL ({e})"))?;
+    if ap::local_name(&data.domain, &parent).is_some() {
+        return Ok(content);
+    }
+    let parent = ap::remote_url(&data.domain, parent.as_str()).map_err(|e| anyhow!(e))?;
+    if let Some(p) = data.db.post(name, id).await?
+        && !p.deleted
+    {
+        return Ok(p.content);
+    }
+    let author = ap::note_author(data, &parent).await?;
+    Ok(mention(&author.handle, author.id.scheme(), &content))
+}
+
+/// `content` after a mention of `handle` (`@user@host`, on a server
+/// speaking `scheme`), unless it has one.
+fn mention(handle: &str, scheme: &str, content: &str) -> String {
+    let Some((user, host)) = handle.trim_start_matches('@').split_once('@') else {
+        return content.to_owned();
+    };
+    // As Mastodon writes them, so `ap::mention_tags` tags it.
+    let link = format!("{scheme}://{host}/@{user}");
+    if content.contains(&format!("\"{link}\"")) {
+        return content.to_owned();
+    }
+    let user = fedlink_core::portal::escape_text(user);
+    let span = format!(
+        r#"<span class="h-card"><a href="{link}" class="u-url mention">@<span>{user}</span></a></span> "#
+    );
+    match content.strip_prefix("<p>") {
+        Some(rest) => format!("<p>{span}{rest}"),
+        None => format!("<p>{span}</p>{content}"),
+    }
+}
+
+/// `from` likes remote post `object`, or takes its like back.
+async fn like(data: &Ctx, from: &DbActor, object: &url::Url, undo: bool) -> Result<()> {
+    let author = ap::note_author(data, object).await?;
+    ap::send_like(data, from, object, &author, undo).await?;
+    if undo {
+        data.db.remove_like(&from.key, object.as_str()).await?;
+    } else {
+        data.db.add_like(&from.key, object.as_str(), now()).await?;
+    }
+    Ok(())
 }
 
 async fn site_posts(data: &Ctx, site: &str, path: &str) -> Result<Vec<fedlink_extract::FeedPost>> {
@@ -512,6 +757,23 @@ async fn publish_dirty(app: &App) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replies_mention_their_author() {
+        let m = super::mention("@alice@m.example", "https", "<p>Hi there</p>");
+        assert_eq!(
+            m,
+            r#"<p><span class="h-card"><a href="https://m.example/@alice" class="u-url mention">@<span>alice</span></a></span> Hi there</p>"#
+        );
+        assert_eq!(
+            crate::ap::mention_tags(&m),
+            [
+                serde_json::json!({"type": "Mention", "href": "https://m.example/users/alice", "name": "@alice@m.example"})
+            ]
+        );
+        assert_eq!(super::mention("@alice@m.example", "https", &m), m, "once");
+        assert!(super::mention("@a@m.example", "https", "plain").ends_with("</p>plain"));
+    }
+
     #[test]
     fn local_links_go_to_the_gateway() {
         assert_eq!(

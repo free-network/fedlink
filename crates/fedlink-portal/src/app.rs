@@ -382,6 +382,7 @@ fn action(r: &Request) -> String {
         Request::UpdateProfile { .. } => "saving the profile".into(),
         Request::DeleteAccount { .. } => "deleting the account".into(),
         Request::ClaimAuthor { handle } => format!("claiming {handle}"),
+        Request::ClaimOwnAuthor => "claiming your mirrored accounts".into(),
         Request::NameDevice { name } => format!("naming this device {name}"),
         Request::UnlinkDevice { .. } => "unlinking a device".into(),
         Request::Appeal { .. } => "sending an appeal".into(),
@@ -406,6 +407,7 @@ fn describe(r: &Request) -> String {
         Request::UpdateProfile { handle, .. } => format!("Profile of {handle}"),
         Request::DeleteAccount { handle } => format!("Delete {handle}"),
         Request::ClaimAuthor { handle } => format!("Claim {handle}"),
+        Request::ClaimOwnAuthor => "Claim your mirrored accounts".into(),
         Request::NameDevice { name } => format!("Device name {name}"),
         Request::UnlinkDevice { app_key } => {
             format!("Unlink device {}…", &app_key[..8.min(app_key.len())])
@@ -1070,6 +1072,22 @@ fn AccountCard(
             div { class: "stats",
                 div { class: "stat", span { class: "n", "{a.posts}" } span { class: "l", "Posts" } }
                 div { class: "stat", span { class: "n", "{a.followers}" } span { class: "l", "Followers" } }
+            }
+            if let Some(e) = &a.error {
+                p { class: "muted", "Last sync: {e}" }
+            }
+            if !a.following.is_empty() {
+                h3 { "Following" }
+                ul { class: "list",
+                    for f in a.following.iter() {
+                        li { key: "{f.actor}",
+                            a { href: "{f.actor}", rel: "nofollow noopener", target: "_blank",
+                                {f.handle.clone().unwrap_or_else(|| f.actor.clone())}
+                            }
+                            if !f.accepted { span { class: "muted", " (waiting for their server)" } }
+                        }
+                    }
+                }
             }
             if a.portal && !a.claimed {
                 Compose { name: a.name.clone(), portal, identity }

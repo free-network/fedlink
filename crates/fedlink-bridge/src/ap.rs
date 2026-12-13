@@ -75,6 +75,34 @@ fn bad_request(what: impl std::fmt::Display) -> Error {
 
 // URLs of local things.
 
+static PLAIN_HTTP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Serve our own URLs as `http://` (the `debug` setting: a bridge tested on
+/// loopback without TLS). Set once, at startup.
+pub fn set_plain_http(on: bool) {
+    let _ = PLAIN_HTTP.set(on);
+}
+
+/// The scheme of our own URLs: `https`, or `http` in debug mode.
+pub fn scheme() -> &'static str {
+    if PLAIN_HTTP.get().copied().unwrap_or(false) {
+        "http"
+    } else {
+        "https"
+    }
+}
+
+/// `host` as accounts are matched against `domain`: with its port when the
+/// domain has one (`localhost:8180`, a test bridge), else without (the port
+/// a proxy-less test request carries).
+fn match_host<'a>(domain: &str, host: &'a str) -> &'a str {
+    if domain.contains(':') {
+        host
+    } else {
+        host.rsplit_once(':').map_or(host, |(h, _)| h)
+    }
+}
+
 /// Username and host of account `name` (see the module docs).
 pub fn account_host(domain: &str, name: &str) -> (String, String) {
     match name.split_once('.') {
@@ -88,6 +116,7 @@ pub fn account_name(domain: &str, user: &str, host: &str) -> Option<String> {
     if !fedlink_core::valid_account(user) {
         return None;
     }
+    let host = match_host(domain, host);
     if host == domain {
         return Some(user.to_owned());
     }
@@ -103,7 +132,7 @@ pub fn handle(domain: &str, name: &str) -> String {
 
 pub fn actor_url(domain: &str, name: &str) -> Url {
     let (user, host) = account_host(domain, name);
-    Url::parse(&format!("https://{host}/users/{user}"))
+    Url::parse(&format!("{}://{host}/users/{user}", scheme()))
         .expect("valid account names make valid URLs")
 }
 
@@ -137,7 +166,103 @@ pub fn local_name(domain: &str, url: &Url) -> Option<String> {
     if segments.next()? != "users" {
         return None;
     }
-    account_name(domain, segments.next()?, url.host_str()?)
+    let host = match url.port() {
+        Some(port) => format!("{}:{port}", url.host_str()?),
+        None => url.host_str()?.to_owned(),
+    };
+    account_name(domain, segments.next()?, &host)
+}
+
+/// The URL of an `icon` or attachment: a string, a Link or Image object
+/// (`url` or `href`), or a list of those (the first that works). Only http(s).
+fn media_url(v: &Value) -> Option<String> {
+    let url = match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => return a.iter().find_map(media_url),
+        Value::Object(o) => {
+            return o.get("url").and_then(media_url).or_else(|| {
+                o.get("href")
+                    .and_then(Value::as_str)
+                    .and_then(|s| media_url(&json!(s)))
+            });
+        }
+        _ => return None,
+    };
+    let u = Url::parse(&url).ok()?;
+    (matches!(u.scheme(), "https" | "http") && url.len() <= 2048).then(|| u.to_string())
+}
+
+/// The author named by `attributedTo`: a URL, an object, or a list (the
+/// first Person, else the first).
+fn attributed_to(v: &Value) -> Option<Url> {
+    match v {
+        Value::Array(a) => a
+            .iter()
+            .find(|x| x.get("type").and_then(Value::as_str) == Some("Person"))
+            .or_else(|| a.first())
+            .and_then(object_id),
+        other => object_id(other),
+    }
+}
+
+/// A URL a portal outbox names (a post to like or answer, an account to
+/// follow): http(s) only (http only in debug mode, see [`scheme`]), with a
+/// host, no credentials, and not one of ours. The reason when not.
+pub fn remote_url(domain: &str, s: &str) -> Result<Url, String> {
+    let s = s.trim();
+    if s.len() > 2048 {
+        return Err("the URL is too long".into());
+    }
+    let url = Url::parse(s).map_err(|e| format!("{s}: not a URL ({e})"))?;
+    if !(url.scheme() == "https" || url.scheme() == "http" && scheme() == "http") {
+        return Err(format!("{s}: only https URLs"));
+    }
+    let Some(host) = url.host_str() else {
+        return Err(format!("{s}: no host"));
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("{s}: credentials in the URL"));
+    }
+    let host_port = match url.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_owned(),
+    };
+    let host = match_host(domain, &host_port);
+    if host == domain || host.ends_with(&format!(".{domain}")) {
+        return Err(format!("{s}: that is this bridge"));
+    }
+    Ok(url)
+}
+
+/// A remote account to follow: `user@host` (or `@user@host`) or an actor
+/// URL ([`remote_url`]). Returned as given, trimmed; the reason when not.
+pub fn follow_target(domain: &str, s: &str) -> Result<String, String> {
+    let s = s.trim();
+    if s.starts_with("https://") || s.starts_with("http://") {
+        return remote_url(domain, s).map(String::from);
+    }
+    let handle = s.trim_start_matches('@');
+    let valid = handle.split_once('@').is_some_and(|(user, host)| {
+        !user.is_empty()
+            && user.len() <= 64
+            && user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            && !host.is_empty()
+            && host.len() <= 253
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+    });
+    if !valid {
+        return Err(format!("{s}: not user@host or an account URL"));
+    }
+    let host = handle.split_once('@').map(|(_, h)| h).unwrap_or_default();
+    let host = match_host(domain, host);
+    if host == domain || host.ends_with(&format!(".{domain}")) {
+        return Err(format!("{s}: that is an account of this bridge"));
+    }
+    Ok(s.to_owned())
 }
 
 /// The id of an object given inline or by reference.
@@ -153,6 +278,39 @@ fn object_id(v: &Value) -> Option<Url> {
 }
 
 // Actors.
+
+/// The bridge's own actor, `{scheme}://{domain}/actor`: an Application
+/// named [`INSTANCE_USERNAME`] (with a dot, so no account can be named so;
+/// Mastodon's is `mastodon.internal`). It signs
+/// the bridge's fetches, which GoToSocial and Mastodon in secure mode
+/// require.
+pub const INSTANCE_USERNAME: &str = "fedlink.bridge";
+
+pub fn instance_url(domain: &str) -> Url {
+    Url::parse(&format!("{}://{domain}/actor", scheme())).expect("valid URL")
+}
+
+/// The instance actor with its keypair (PEM), see [`instance_url`].
+pub fn instance_actor(domain: &str, private_key: &str, public_key: &str) -> DbActor {
+    let inbox = Url::parse(&format!("{}://{domain}/inbox", scheme())).expect("valid URL");
+    DbActor {
+        id: instance_url(domain),
+        key: String::new(),
+        username: INSTANCE_USERNAME.to_owned(),
+        group: false,
+        handle: format!("@{INSTANCE_USERNAME}@{domain}"),
+        name: Some("fedlink".into()),
+        summary: None,
+        inbox: inbox.clone(),
+        shared_inbox: Some(inbox),
+        public_key: public_key.to_owned(),
+        private_key: Some(private_key.to_owned()),
+        fetched_at: None,
+        avatar: None,
+        icon: None,
+        profile: None,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct DbActor {
@@ -172,6 +330,10 @@ pub struct DbActor {
     pub fetched_at: Option<DateTime<Utc>>,
     /// A local account's avatar: a media ref.
     pub avatar: Option<String>,
+    /// A remote account's avatar: its URL.
+    pub icon: Option<String>,
+    /// A remote account's profile page.
+    pub profile: Option<String>,
 }
 
 impl DbActor {
@@ -187,11 +349,15 @@ impl DbActor {
             name: s.config.display_name.clone(),
             summary: s.config.summary.clone(),
             inbox: sub_url(domain, name, "inbox"),
-            shared_inbox: Some(Url::parse(&format!("https://{host}/inbox")).expect("valid URL")),
+            shared_inbox: Some(
+                Url::parse(&format!("{}://{host}/inbox", scheme())).expect("valid URL"),
+            ),
             public_key: s.public_key.clone(),
             private_key: Some(s.private_key.clone()),
             fetched_at: None,
             avatar: s.avatar.clone(),
+            icon: None,
+            profile: None,
         }
     }
 
@@ -200,6 +366,8 @@ impl DbActor {
             id: self.id.to_string(),
             handle: self.handle.clone(),
             name: self.name.clone(),
+            avatar: self.icon.clone(),
+            url: self.profile.clone(),
         }
     }
 
@@ -230,6 +398,9 @@ pub struct Person {
     endpoints: Option<Endpoints>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     icon: Option<Value>,
+    /// The profile page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<Value>,
     public_key: PublicKey,
 }
 
@@ -252,6 +423,9 @@ impl Object for DbActor {
     }
 
     async fn read_from_id(id: Url, data: &Ctx) -> Result<Option<Self>, Error> {
+        if id == data.instance.id {
+            return Ok(Some(data.instance.clone()));
+        }
         if let Some(name) = local_name(&data.domain, &id) {
             if id != actor_url(&data.domain, &name) {
                 return Ok(None);
@@ -286,6 +460,8 @@ impl Object for DbActor {
             private_key: None,
             fetched_at: Utc.timestamp_opt(a.fetched_at, 0).single(),
             avatar: None,
+            icon: a.avatar,
+            profile: a.url,
         }))
     }
 
@@ -306,6 +482,7 @@ impl Object for DbActor {
                 .avatar
                 .as_ref()
                 .map(|r| json!({"type": "Image", "url": crate::media::url(&data.domain, r)})),
+            url: None,
             public_key: self.public_key(),
         })
     }
@@ -316,7 +493,12 @@ impl Object for DbActor {
     }
 
     async fn from_json(json: Person, data: &Ctx) -> Result<Self, Error> {
-        let host = json.id.inner().host_str().unwrap_or_default().to_owned();
+        // With the port, when there is one (a test peer on loopback).
+        let id = json.id.inner();
+        let host = match id.port() {
+            Some(p) => format!("{}:{p}", id.host_str().unwrap_or_default()),
+            None => id.host_str().unwrap_or_default().to_owned(),
+        };
         let shared_inbox = json.endpoints.and_then(|e| e.shared_inbox);
         let actor = DbActor {
             id: json.id.into_inner(),
@@ -332,6 +514,8 @@ impl Object for DbActor {
             private_key: None,
             fetched_at: Some(Utc::now()),
             avatar: None,
+            icon: json.icon.as_ref().and_then(media_url),
+            profile: json.url.as_ref().and_then(media_url),
         };
         data.db
             .upsert_actor(&db::RemoteActor {
@@ -342,6 +526,8 @@ impl Object for DbActor {
                 shared_inbox: actor.shared_inbox.as_ref().map(Url::to_string),
                 public_key: actor.public_key.clone(),
                 fetched_at: Utc::now().timestamp(),
+                avatar: actor.icon.clone(),
+                url: actor.profile.clone(),
             })
             .await?;
         Ok(actor)
@@ -417,8 +603,16 @@ pub fn note_json(domain: &str, name: &str, p: &db::Post) -> Value {
 pub fn mention_tags(content: &str) -> Vec<Value> {
     const END: &str = r#"" class="u-url mention">"#;
     let mut tags = Vec::new();
-    for part in content.split(r#"<a href="https://"#).skip(1) {
+    for part in content.split(r#"<a href=""#).skip(1) {
         let Some((target, _)) = part.split_once(END) else {
+            continue;
+        };
+        // http:// only from a bridge in debug mode, or a peer it tests with.
+        let Some((scheme, target)) = target
+            .strip_prefix("https://")
+            .map(|t| ("https", t))
+            .or_else(|| target.strip_prefix("http://").map(|t| ("http", t)))
+        else {
             continue;
         };
         let Some((host, user)) = target.split_once("/@") else {
@@ -426,7 +620,7 @@ pub fn mention_tags(content: &str) -> Vec<Value> {
         };
         let tag = json!({
             "type": "Mention",
-            "href": format!("https://{host}/users/{user}"),
+            "href": format!("{scheme}://{host}/users/{user}"),
             "name": format!("@{user}@{host}"),
         });
         if !tags.contains(&tag) {
@@ -508,20 +702,85 @@ pub async fn send_post(data: &Ctx, from: &DbActor, kind: &str, p: &db::Post) -> 
     } else {
         note_json(&data.domain, &from.key, p)
     };
+    let mut inboxes = follower_inboxes(data, &from.key).await?;
+    let mut cc = vec![json!(sub_url(&data.domain, &from.key, "followers"))];
+    // A reply to another server's post goes to its author too.
+    if let Some(parent) = p.in_reply_to.as_deref().and_then(|r| Url::parse(r).ok())
+        && local_name(&data.domain, &parent).is_none()
+    {
+        match note_author(data, &parent).await {
+            Ok(author) => {
+                cc.push(json!(author.id));
+                let inbox = author.delivery_inbox();
+                if !inboxes.contains(&inbox) {
+                    inboxes.push(inbox);
+                }
+            }
+            Err(e) => tracing::warn!("the author of {parent}: {e:#}"),
+        }
+    }
     let activity = json!({
         "type": kind,
         "id": unique_url(&data.domain, &from.key, &kind.to_lowercase()),
         "to": [PUBLIC],
-        "cc": [sub_url(&data.domain, &from.key, "followers")],
+        "cc": cc,
         "object": object,
     });
-    send(
-        data,
-        from,
-        activity,
-        follower_inboxes(data, &from.key).await?,
-    )
-    .await
+    send(data, from, activity, inboxes).await
+}
+
+/// The author of remote post `object`: the account an inbox note of it
+/// named, else the post's `attributedTo` as fetched (on the post's server).
+pub async fn note_author(data: &Ctx, object: &Url) -> anyhow::Result<DbActor> {
+    let named = match data.db.inbox_entry_of(object.as_str()).await? {
+        Some(entry) => match serde_json::from_str::<Inbound>(&entry) {
+            Ok(Inbound::Note { actor, .. }) => Url::parse(&actor.id).ok(),
+            _ => None,
+        },
+        None => None,
+    };
+    let author = match named {
+        Some(a) => a,
+        None => {
+            let fetched =
+                activitypub_federation::fetch::fetch_object_http::<_, Value>(object, data).await?;
+            let author = fetched
+                .object
+                .get("attributedTo")
+                .and_then(attributed_to)
+                .ok_or_else(|| anyhow::anyhow!("{object} names no author"))?;
+            verify_domains_match(&author, object)?;
+            author
+        }
+    };
+    ObjectId::<DbActor>::from(author)
+        .dereference(data)
+        .await
+        .map_err(|e| e.0)
+}
+
+/// `from` likes remote post `object` by `author`, or takes the like back.
+pub async fn send_like(
+    data: &Ctx,
+    from: &DbActor,
+    object: &Url,
+    author: &DbActor,
+    undo: bool,
+) -> anyhow::Result<()> {
+    // Deterministic, so it can be undone later.
+    let hash = blake3::hash(object.as_str().as_bytes()).to_hex();
+    let like = json!({
+        "type": "Like",
+        "id": sub_url(&data.domain, &from.key, &format!("likes/{}", &hash[..32])),
+        "actor": from.id,
+        "object": object,
+    });
+    let activity = if undo {
+        json!({ "type": "Undo", "id": unique_url(&data.domain, &from.key, "undo"), "actor": from.id, "object": like })
+    } else {
+        like
+    };
+    send(data, from, activity, vec![author.delivery_inbox()]).await
 }
 
 /// The group account boosts `p` (another account's post) to its followers.
@@ -757,6 +1016,15 @@ pub struct NoteIn {
     to: Vec<Value>,
     #[serde(default, deserialize_with = "deserialize_one_or_many")]
     cc: Vec<Value>,
+    #[serde(default)]
+    sensitive: Option<bool>,
+    #[serde(default)]
+    summary: Option<String>,
+    /// One or many; kept loose so an odd value does not refuse the note.
+    #[serde(default)]
+    attachment: Option<Value>,
+    #[serde(default)]
+    published: Option<String>,
 }
 
 impl NoteIn {
@@ -780,7 +1048,71 @@ impl NoteIn {
     fn content(&self) -> String {
         ammonia::clean(self.content.as_deref().unwrap_or_default())
     }
+
+    /// The content warning: HTML text without tags.
+    fn summary(&self) -> Option<String> {
+        let s = ammonia::Builder::empty()
+            .clean(self.summary.as_deref()?)
+            .to_string();
+        let s = s.trim();
+        (!s.is_empty()).then(|| s.chars().take(500).collect())
+    }
+
+    /// Its media, at most [`MAX_ATTACHMENTS`].
+    fn attachments(&self) -> Vec<fedlink_core::Attachment> {
+        let items = match &self.attachment {
+            Some(Value::Array(a)) => a.iter().collect(),
+            Some(v @ Value::Object(_)) => vec![v],
+            _ => Vec::new(),
+        };
+        items
+            .into_iter()
+            .filter_map(|a| {
+                Some(fedlink_core::Attachment {
+                    url: media_url(a.get("url").unwrap_or(a))?,
+                    media_type: a
+                        .get("mediaType")
+                        .and_then(Value::as_str)
+                        .filter(|t| t.len() <= 100)
+                        .map(str::to_owned),
+                    description: a
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(|n| n.chars().filter(|c| !c.is_control()).take(1500).collect()),
+                })
+            })
+            .take(MAX_ATTACHMENTS)
+            .collect()
+    }
+
+    /// The note as an inbox entry, for an account it answers (`reply_to`:
+    /// our post) or that sees it otherwise.
+    fn inbound(&self, author: &DbActor, reply_to: Option<String>) -> Inbound {
+        Inbound::Note {
+            object: self.id.to_string(),
+            actor: author.as_inbound(),
+            content: self.content(),
+            url: self.url(),
+            // Another server's post it answers; ours is `reply_to`.
+            in_reply_to: match reply_to {
+                Some(_) => None,
+                None => self.in_reply_to.as_ref().map(Url::to_string),
+            },
+            reply_to,
+            sensitive: self.sensitive.unwrap_or(false),
+            summary: self.summary(),
+            attachments: self.attachments(),
+            published: self
+                .published
+                .as_deref()
+                .and_then(|p| DateTime::parse_from_rfc3339(p).ok())
+                .and_then(|t| u64::try_from(t.timestamp()).ok()),
+        }
+    }
 }
+
+/// Most media files of a note kept in an inbox entry.
+const MAX_ATTACHMENTS: usize = 8;
 
 #[derive(Deserialize, Serialize, Debug)]
 pub struct NoteActivity<K> {
@@ -851,13 +1183,7 @@ impl ActivityHandler for NoteActivity<CreateType> {
         }
         let author = self.actor.dereference(data).await?;
         for (source, reply_to) in targets {
-            let entry = Inbound::Note {
-                object: self.object.id.to_string(),
-                actor: author.as_inbound(),
-                content: self.object.content(),
-                reply_to,
-                url: self.object.url(),
-            };
+            let entry = self.object.inbound(&author, reply_to);
             add_inbound(data, &source, self.object.id.as_str(), entry).await?;
         }
         Ok(())
@@ -883,12 +1209,27 @@ impl ActivityHandler for NoteActivity<UpdateType> {
             return Ok(());
         }
         let content = self.object.content();
+        let (sensitive, summary, attachments) = (
+            self.object.sensitive.unwrap_or(false),
+            self.object.summary(),
+            self.object.attachments(),
+        );
         let changed = data
             .db
             .inbox_replace(self.object.id.as_str(), |old| {
                 let mut entry: Inbound = serde_json::from_str(old).ok()?;
-                if let Inbound::Note { content: c, .. } = &mut entry {
+                if let Inbound::Note {
+                    content: c,
+                    sensitive: s,
+                    summary: w,
+                    attachments: a,
+                    ..
+                } = &mut entry
+                {
                     *c = content.clone();
+                    *s = sensitive;
+                    *w = summary.clone();
+                    *a = attachments.clone();
                 }
                 serde_json::to_string(&entry).ok()
             })
@@ -1057,6 +1398,8 @@ pub fn router() -> Router {
         .route("/", get(crate::home::page))
         .route("/:user", get(crate::home::profile))
         .route("/:user/followers", get(crate::home::followers))
+        .route("/:user/following", get(crate::home::following))
+        .route("/:user/likes", get(crate::home::likes))
         .route("/:user/posts/:id", get(crate::home::post_page))
         .route("/api/preview/feed", get(crate::home::feed_api))
         .route("/api/preview/:user/posts", get(crate::home::posts_api))
@@ -1064,7 +1407,13 @@ pub fn router() -> Router {
             "/api/preview/:user/followers",
             get(crate::home::followers_api),
         )
+        .route(
+            "/api/preview/:user/following",
+            get(crate::home::following_api),
+        )
+        .route("/api/preview/:user/likes", get(crate::home::likes_api))
         .route("/.well-known/webfinger", get(webfinger))
+        .route("/actor", get(instance))
         .route("/users/:name", get(actor))
         .route("/users/:name/inbox", post(inbox))
         .route("/inbox", post(inbox))
@@ -1084,13 +1433,13 @@ async fn enabled_source(data: &Ctx, name: &str) -> Result<db::Source, Error> {
 }
 
 /// The host a request was sent to, without a port (which only appears when
-/// testing without a proxy).
-pub fn request_host(headers: &HeaderMap) -> &str {
+/// testing without a proxy), unless the bridge's domain has one.
+pub fn request_host<'a>(headers: &'a HeaderMap, domain: &str) -> &'a str {
     let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or_default();
-    host.rsplit_once(':').map_or(host, |(h, _)| h)
+    match_host(domain, host)
 }
 
 /// The enabled account `user` on the host this request was sent to.
@@ -1099,7 +1448,7 @@ pub(crate) async fn requested(
     headers: &HeaderMap,
     user: &str,
 ) -> Result<db::Source, Error> {
-    let host = request_host(headers);
+    let host = request_host(headers, &data.domain);
     let name = account_name(&data.domain, user, host).ok_or_else(|| not_found(user))?;
     enabled_source(data, &name).await
 }
@@ -1110,6 +1459,12 @@ struct WebfingerQuery {
 }
 
 async fn webfinger(Query(q): Query<WebfingerQuery>, data: Ctx) -> Result<Json<Webfinger>, Error> {
+    if q.resource == format!("acct:{INSTANCE_USERNAME}@{}", data.domain) {
+        return Ok(Json(build_webfinger_response(
+            q.resource.clone(),
+            data.instance.id.clone(),
+        )));
+    }
     let name = q
         .resource
         .strip_prefix("acct:")
@@ -1121,6 +1476,22 @@ async fn webfinger(Query(q): Query<WebfingerQuery>, data: Ctx) -> Result<Json<We
         q.resource.clone(),
         actor_url(&data.domain, &source.config.name),
     )))
+}
+
+/// `GET /actor`: the bridge's own actor ([`instance_url`]).
+async fn instance(data: Ctx) -> Result<FederationJson<Value>, Error> {
+    let a = &data.instance;
+    Ok(FederationJson(json!({
+        "@context": [CONTEXT, "https://w3id.org/security/v1"],
+        "type": "Application",
+        "id": a.id,
+        "preferredUsername": a.username,
+        "name": a.name,
+        "inbox": a.inbox,
+        "endpoints": { "sharedInbox": a.inbox },
+        "manuallyApprovesFollowers": true,
+        "publicKey": a.public_key(),
+    })))
 }
 
 async fn actor(
@@ -1226,6 +1597,154 @@ mod tests {
         assert_eq!(account_name(d, "alice", "evilbridge.example"), None);
         assert_eq!(post_url(d, "blog", "urn:x"), post_url(d, "blog", "urn:x"));
         assert_ne!(post_url(d, "blog", "urn:x"), post_url(d, "blog", "urn:y"));
+    }
+
+    #[test]
+    fn outbox_urls_are_checked() {
+        let d = "bridge.example";
+        assert!(remote_url(d, "https://m.example/users/a/statuses/1").is_ok());
+        for bad in [
+            "http://m.example/n/1", // no TLS outside debug mode
+            "ftp://m.example/n/1",
+            "https://user:pw@m.example/n/1",
+            "https://bridge.example/users/a/posts/x",
+            "https://room.bridge.example/users/a",
+            "not a url",
+            "javascript:alert(1)",
+        ] {
+            assert!(remote_url(d, bad).is_err(), "{bad}");
+        }
+        assert!(remote_url(d, &format!("https://m.example/{}", "a".repeat(2100))).is_err());
+        assert_eq!(
+            follow_target(d, " alice@m.example ").unwrap(),
+            "alice@m.example"
+        );
+        assert!(follow_target(d, "@alice@m.example").is_ok());
+        assert!(follow_target(d, "https://m.example/users/alice").is_ok());
+        for bad in [
+            "alice",
+            "@alice",
+            "a b@m.example",
+            "a@b@c",
+            "x@bridge.example",
+            "x@r.bridge.example",
+            "<a>@m.example",
+        ] {
+            assert!(follow_target(d, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn domains_with_a_port() {
+        // A test bridge on loopback: hosts keep their port.
+        let d = "localhost:8180";
+        assert_eq!(
+            account_name(d, "ada", "localhost:8180").as_deref(),
+            Some("ada")
+        );
+        assert_eq!(account_name(d, "ada", "localhost"), None);
+        assert_eq!(
+            account_name(d, "ada", "radica.localhost:8180").as_deref(),
+            Some("ada.radica")
+        );
+        let url = Url::parse("http://localhost:8180/users/ada").unwrap();
+        assert_eq!(local_name(d, &url).as_deref(), Some("ada"));
+        // Without a port in the domain a request's port is ignored, as before.
+        assert_eq!(
+            account_name("b.example", "ada", "b.example:8080").as_deref(),
+            Some("ada")
+        );
+        assert!(remote_url(d, "https://localhost:8180/users/x").is_err());
+        assert!(remote_url(d, "https://localhost:8280/users/x").is_ok());
+    }
+
+    #[test]
+    fn notes_carry_their_media() {
+        let note: NoteIn = serde_json::from_value(json!({
+            "id": "https://m.example/n/1",
+            "type": "Note",
+            "content": "<p>hi</p><script>x</script>",
+            "published": "2026-12-13T10:00:00Z",
+            "inReplyTo": "https://o.example/n/0",
+            "sensitive": true,
+            "summary": "<b>spoiler</b> & more",
+            "attachment": [
+                {"type": "Document", "mediaType": "image/png", "url": "https://m.example/m.png", "name": "a <cat>"},
+                {"type": "Document", "url": "javascript:alert(1)"},
+                {"type": "Link", "href": "https://m.example/v.mp4"}
+            ]
+        }))
+        .unwrap();
+        let author = DbActor {
+            id: Url::parse("https://m.example/users/a").unwrap(),
+            key: String::new(),
+            username: "a".into(),
+            group: false,
+            handle: "@a@m.example".into(),
+            name: None,
+            summary: None,
+            inbox: Url::parse("https://m.example/users/a/inbox").unwrap(),
+            shared_inbox: None,
+            public_key: String::new(),
+            private_key: None,
+            fetched_at: None,
+            avatar: None,
+            icon: media_url(&json!({"type": "Image", "url": "https://m.example/a.png"})),
+            profile: Some("https://m.example/@a".into()),
+        };
+        let Inbound::Note {
+            content,
+            in_reply_to,
+            reply_to,
+            sensitive,
+            summary,
+            attachments,
+            actor,
+            published,
+            ..
+        } = note.inbound(&author, None)
+        else {
+            panic!()
+        };
+        assert_eq!(published, Some(1_797_156_000));
+        assert_eq!(actor.url.as_deref(), Some("https://m.example/@a"));
+        assert_eq!(content, "<p>hi</p>");
+        assert_eq!(in_reply_to.as_deref(), Some("https://o.example/n/0"));
+        assert_eq!(reply_to, None);
+        assert!(sensitive);
+        assert_eq!(summary.as_deref(), Some("spoiler &amp; more"));
+        assert_eq!(actor.avatar.as_deref(), Some("https://m.example/a.png"));
+        assert_eq!(
+            attachments,
+            [
+                fedlink_core::Attachment {
+                    url: "https://m.example/m.png".into(),
+                    media_type: Some("image/png".into()),
+                    description: Some("a <cat>".into()),
+                },
+                fedlink_core::Attachment {
+                    url: "https://m.example/v.mp4".into(),
+                    media_type: None,
+                    description: None,
+                },
+            ]
+        );
+        // A reply to one of ours names our post instead.
+        let Inbound::Note {
+            in_reply_to,
+            reply_to,
+            ..
+        } = note.inbound(&author, Some("p1".into()))
+        else {
+            panic!()
+        };
+        assert_eq!((in_reply_to, reply_to.as_deref()), (None, Some("p1")));
+        // An odd attachment value does not refuse the note.
+        let odd: NoteIn = serde_json::from_value(json!({
+            "id": "https://m.example/n/2", "type": "Note", "attachment": null
+        }))
+        .unwrap();
+        assert!(odd.attachments().is_empty());
     }
 
     #[test]

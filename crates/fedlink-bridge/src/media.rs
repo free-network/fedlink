@@ -27,7 +27,7 @@ pub fn url(domain: &str, r: &str) -> String {
     if is_link(r) {
         r.to_owned()
     } else {
-        format!("https://{domain}/media/{r}")
+        format!("{}://{domain}/media/{r}", crate::ap::scheme())
     }
 }
 

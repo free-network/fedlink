@@ -11,6 +11,7 @@ use crate::ap::{self, Error};
 use crate::{Ctx, db};
 
 /// One account on the page.
+#[derive(Clone)]
 struct Entry {
     /// The account's name on this host: its profile is `/@{user}`.
     user: String,
@@ -19,12 +20,16 @@ struct Entry {
     summary: Option<String>,
     posts: i64,
     followers: i64,
+    /// Accounts it follows.
+    following: i64,
+    /// Whether it liked any post (a tab then lists them).
+    likes: bool,
     /// A media ref (`/media/<ref>`).
     avatar: Option<String>,
 }
 
 pub async fn page(headers: HeaderMap, data: Ctx) -> Result<Response, Error> {
-    let host = ap::request_host(&headers);
+    let host = ap::request_host(&headers, &data.domain);
     let domain = &data.domain;
     let mut accounts = Vec::new();
     let mut subdomains = Vec::new();
@@ -108,8 +113,15 @@ async fn feed_accounts(data: &Ctx, host: &str) -> Result<Vec<String>, Error> {
 }
 
 async fn entry(data: &Ctx, s: &db::Source) -> Result<Entry, Error> {
-    let (followers, _, posts, _) = data.db.counts(&s.config.name).await?;
+    let (followers, following, posts, _) = data.db.counts(&s.config.name).await?;
+    let likes = !data
+        .db
+        .likes_page(&s.config.name, None, 1)
+        .await?
+        .is_empty();
     Ok(Entry {
+        following,
+        likes,
         user: ap::account_host(&data.domain, &s.config.name).0,
         handle: ap::handle(&data.domain, &s.config.name),
         name: s.config.display_name.clone(),
@@ -189,7 +201,7 @@ fn href(host: &str, account_host: &str, path: &str) -> String {
     if host == account_host {
         path.to_owned()
     } else {
-        format!("https://{account_host}{path}")
+        format!("{}://{account_host}{path}", ap::scheme())
     }
 }
 
@@ -316,6 +328,72 @@ pub struct FollowerPreview {
     name: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct LikePreview {
+    /// The post liked (its ActivityPub id).
+    object: String,
+    /// Unix seconds.
+    at: i64,
+}
+
+/// `GET /api/preview/:user/following`: by actor id.
+pub async fn following_api(
+    Path(user): Path<String>,
+    Query(q): Query<Cursor>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<Json<Page<FollowerPreview>>, Error> {
+    let source = ap::requested(&data, &headers, &user).await?;
+    let rows = data
+        .db
+        .following_page(&source.config.name, q.cursor.as_deref(), PAGE)
+        .await?;
+    let next = (rows.len() as i64 == PAGE)
+        .then(|| rows.last().map(|r| r.0.clone()))
+        .flatten();
+    Ok(Json(Page {
+        items: rows
+            .into_iter()
+            .map(|(actor, handle, _)| FollowerPreview {
+                actor,
+                handle,
+                name: None,
+            })
+            .collect(),
+        next,
+    }))
+}
+
+/// `GET /api/preview/:user/likes`: the posts it liked, newest first.
+pub async fn likes_api(
+    Path(user): Path<String>,
+    Query(q): Query<Cursor>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<Json<Page<LikePreview>>, Error> {
+    let source = ap::requested(&data, &headers, &user).await?;
+    // Cursor: "at:object" of the last one shown.
+    let before = q
+        .cursor
+        .as_deref()
+        .and_then(|c| c.split_once(':'))
+        .and_then(|(at, o)| Some((at.parse().ok()?, o)));
+    let rows = data
+        .db
+        .likes_page(&source.config.name, before, PAGE)
+        .await?;
+    let next = (rows.len() as i64 == PAGE)
+        .then(|| rows.last().map(|(o, at)| format!("{at}:{o}")))
+        .flatten();
+    Ok(Json(Page {
+        items: rows
+            .into_iter()
+            .map(|(object, at)| LikePreview { object, at })
+            .collect(),
+        next,
+    }))
+}
+
 /// `GET /api/preview/:user/posts`: newest first.
 pub async fn posts_api(
     Path(user): Path<String>,
@@ -324,7 +402,7 @@ pub async fn posts_api(
     data: Ctx,
 ) -> Result<Json<Page<PostPreview>>, Error> {
     let source = ap::requested(&data, &headers, &user).await?;
-    let host = ap::request_host(&headers);
+    let host = ap::request_host(&headers, &data.domain);
     Ok(Json(
         feed(&data, host, &[source.config.name], q, false).await?,
     ))
@@ -337,7 +415,7 @@ pub async fn feed_api(
     headers: HeaderMap,
     data: Ctx,
 ) -> Result<Json<Page<PostPreview>>, Error> {
-    let host = ap::request_host(&headers);
+    let host = ap::request_host(&headers, &data.domain);
     let names = feed_accounts(&data, host).await?;
     Ok(Json(feed(&data, host, &names, q, true).await?))
 }
@@ -441,7 +519,7 @@ pub async fn profile(
     headers: HeaderMap,
     data: Ctx,
 ) -> Result<Response, Error> {
-    profile_page(user, headers, data, false).await
+    profile_page(user, headers, data, Tab::Posts).await
 }
 
 /// `GET /@:user/followers`.
@@ -450,17 +528,56 @@ pub async fn followers(
     headers: HeaderMap,
     data: Ctx,
 ) -> Result<Response, Error> {
-    profile_page(user, headers, data, true).await
+    profile_page(user, headers, data, Tab::Followers).await
+}
+
+/// `GET /@:user/following`.
+pub async fn following(
+    Path(user): Path<String>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<Response, Error> {
+    profile_page(user, headers, data, Tab::Following).await
+}
+
+/// `GET /@:user/likes`.
+pub async fn likes(
+    Path(user): Path<String>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<Response, Error> {
+    profile_page(user, headers, data, Tab::Likes).await
+}
+
+/// What a profile page lists.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Posts,
+    Followers,
+    Following,
+    Likes,
+}
+
+impl Tab {
+    /// Its path below `/@user` and its preview API, and its title.
+    fn slug(self) -> &'static str {
+        match self {
+            Tab::Posts => "posts",
+            Tab::Followers => "followers",
+            Tab::Following => "following",
+            Tab::Likes => "likes",
+        }
+    }
 }
 
 async fn profile_page(
     user: String,
     headers: HeaderMap,
     data: Ctx,
-    followers: bool,
+    tab: Tab,
 ) -> Result<Response, Error> {
     // The route is `/:user`: profiles are only the "@user" paths.
-    let host = ap::request_host(&headers).to_owned();
+    let host = ap::request_host(&headers, &data.domain).to_owned();
     let found = match user.strip_prefix('@') {
         Some(u) => ap::requested(&data, &headers, u).await.ok(),
         None => None,
@@ -475,13 +592,7 @@ async fn profile_page(
     };
     let e = entry(&data, &source).await?;
     let look = look(&data, &host).await?;
-    Ok(Html(shell(
-        &host,
-        &data.domain,
-        &look,
-        &profile_body(&e, followers),
-    ))
-    .into_response())
+    Ok(Html(shell(&host, &data.domain, &look, &profile_body(&e, tab))).into_response())
 }
 
 /// `GET /@:user/posts/:id`: one post, what it answers (linked) and the
@@ -491,7 +602,7 @@ pub async fn post_page(
     headers: HeaderMap,
     data: Ctx,
 ) -> Result<Response, Error> {
-    let host = ap::request_host(&headers).to_owned();
+    let host = ap::request_host(&headers, &data.domain).to_owned();
     let source = match user.strip_prefix('@') {
         Some(u) => ap::requested(&data, &headers, u).await.ok(),
         None => None,
@@ -543,24 +654,38 @@ for (const r of DATA.replies) {{ r.reply = null; document.getElementById('replie
     Ok(Html(shell(&host, &data.domain, &look, &body)).into_response())
 }
 
-fn profile_body(e: &Entry, followers: bool) -> String {
+fn profile_body(e: &Entry, tab: Tab) -> String {
     let user = esc(&e.user);
-    let (title, api) = if followers {
-        ("Followers", format!("/api/preview/{user}/followers"))
-    } else {
-        ("Posts", format!("/api/preview/{user}/posts"))
+    let title = match tab {
+        Tab::Posts => "Posts",
+        Tab::Followers => "Followers",
+        Tab::Following => "Following",
+        Tab::Likes => "Likes",
     };
-    let tabs = if followers {
-        format!(
-            "<a href=\"/@{user}\">{} posts</a> · <strong>{} followers</strong>",
-            e.posts, e.followers
-        )
-    } else {
-        format!(
-            "<strong>{} posts</strong> · <a href=\"/@{user}/followers\">{} followers</a>",
-            e.posts, e.followers
-        )
-    };
+    let api = format!("/api/preview/{user}/{}", tab.slug());
+    let mut parts = vec![
+        (Tab::Posts, format!("{} posts", e.posts)),
+        (Tab::Followers, format!("{} followers", e.followers)),
+    ];
+    if e.following > 0 || tab == Tab::Following {
+        parts.push((Tab::Following, format!("{} following", e.following)));
+    }
+    if e.likes || tab == Tab::Likes {
+        parts.push((Tab::Likes, "likes".into()));
+    }
+    let tabs = parts
+        .into_iter()
+        .map(|(t, label)| {
+            if t == tab {
+                format!("<strong>{label}</strong>")
+            } else if t == Tab::Posts {
+                format!("<a href=\"/@{user}\">{label}</a>")
+            } else {
+                format!("<a href=\"/@{user}/{}\">{label}</a>", t.slug())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ");
     format!(
         r#"<section class="card"><div class="card-header"><div class="title">{avatar}<div><h2>{name}</h2><span class="muted">{handle}</span></div></div><span class="muted">{tabs}</span></div>{summary}<p class="muted" style="margin:.5rem 0 0">Search <strong>{handle}</strong> in Mastodon or any fediverse app to follow it. <a href="/">All accounts</a></p></section>
 <section class="card"><div class="card-header"><h2>{title}</h2></div><ul class="list feed" id="items" data-api="{api}" data-kind="{kind}"></ul><div id="end" class="loading"><span class="spinner"></span>Loading…</div></section>
@@ -572,7 +697,7 @@ fn profile_body(e: &Entry, followers: bool) -> String {
             .as_deref()
             .map(|s| format!("<div>{}</div>", ammonia::clean(s)))
             .unwrap_or_default(),
-        kind = if followers { "followers" } else { "posts" },
+        kind = tab.slug(),
         avatar = e
             .avatar
             .as_deref()
@@ -658,6 +783,12 @@ function post(p) {
   li.append(meta);
   return li;
 }
+function liked(l) {
+  const li = el('li'), a = el('a', null, l.object);
+  a.href = l.object; a.rel = 'nofollow noopener';
+  li.append(a, el('span', 'muted', new Date(l.at * 1000).toLocaleString()));
+  return li;
+}
 function follower(f) {
   const li = el('li'), a = el('a', null, f.handle || f.actor);
   a.href = f.actor; a.rel = 'nofollow noopener';
@@ -678,7 +809,8 @@ async function more() {
     const r = await fetch(list.dataset.api + (next ? '?cursor=' + encodeURIComponent(next) : ''));
     if (!r.ok) throw new Error(r.status);
     const page = await r.json();
-    for (const it of page.items) list.append(list.dataset.kind === 'posts' ? post(it) : follower(it));
+    const kind = list.dataset.kind;
+    for (const it of page.items) list.append(kind === 'posts' ? post(it) : kind === 'likes' ? liked(it) : follower(it));
     next = page.next; done = !next;
   } catch (e) { end.textContent = 'Could not load more.'; busy = false; return; }
   busy = false;
@@ -729,9 +861,10 @@ fn render(
         body.push_str("<section class=\"card\"><div class=\"card-header\"><h2>Subdomains</h2></div><ul class=\"list\">");
         for (sub, name) in subdomains {
             body.push_str(&format!(
-                "<li><a href=\"https://{0}/\">{0}</a><span class=\"muted\">{1}</span></li>",
+                "<li><a href=\"{2}://{0}/\">{0}</a><span class=\"muted\">{1}</span></li>",
                 esc(sub),
-                name.as_deref().map(esc).unwrap_or_default()
+                name.as_deref().map(esc).unwrap_or_default(),
+                ap::scheme(),
             ));
         }
         body.push_str("</ul></section>");
@@ -793,9 +926,10 @@ fn shell(host: &str, domain: &str, look: &Look, body: &str) -> String {
         String::new()
     } else {
         format!(
-            "<span class=\"context\"><a href=\"https://{0}/\" style=\"color:inherit\">{0}</a> / {1}</span>",
+            "<span class=\"context\"><a href=\"{2}://{0}/\" style=\"color:inherit\">{0}</a> / {1}</span>",
             esc(domain),
-            esc(host)
+            esc(host),
+            ap::scheme(),
         )
     };
     format!(
@@ -869,10 +1003,27 @@ mod tests {
             summary: Some("<p>hi</p><script>x</script>".into()),
             posts: 1,
             followers: 2,
+            following: 0,
+            likes: false,
             avatar: Some("ref\"><script>".into()),
         };
-        let profile = profile_body(&a, false);
+        let profile = profile_body(&a, Tab::Posts);
         assert!(profile.contains(r#"src="/media/ref&quot;&gt;&lt;script&gt;""#));
+        assert!(
+            !profile.contains("following"),
+            "no tab while it follows no one"
+        );
+        let following = profile_body(
+            &Entry {
+                following: 3,
+                likes: true,
+                ..a.clone()
+            },
+            Tab::Following,
+        );
+        assert!(following.contains("<strong>3 following</strong>"));
+        assert!(following.contains(r#"<a href="/@a/likes">likes</a>"#));
+        assert!(following.contains(r#"data-api="/api/preview/a/following""#));
         let look = Look {
             theme: None,
             portal: Some("http://127.0.0.1:7509/v1/contract/web/P/".into()),

@@ -14,6 +14,8 @@ pub const TAGLINE: &str =
 
 /// A bridge someone runs for development: its accounts cannot federate.
 pub fn is_dev_domain(domain: &str) -> bool {
+    // A test bridge may give its port too (`localhost:8180`).
+    let domain = domain.rsplit_once(':').map_or(domain, |(host, _)| host);
     domain == "localhost" || domain.ends_with(".localhost")
 }
 
@@ -43,6 +45,7 @@ mod tests {
     #[test]
     fn dev_domains() {
         assert!(super::is_dev_domain("localhost") && super::is_dev_domain("ada.localhost"));
+        assert!(super::is_dev_domain("localhost:8180"));
         assert!(!super::is_dev_domain("bridge.example.org"));
     }
 

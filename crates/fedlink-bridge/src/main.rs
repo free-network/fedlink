@@ -76,9 +76,16 @@ struct Config {
     /// Automatic moderation of portal requests (`OPENAI_API_KEY` from the
     /// environment): needed for the admin's "LLM" approval mode.
     moderation: Option<moderation::Config>,
-    /// Allow plain-http actors and webfinger (local testing only).
+    /// Local testing only: our own URLs are `http://`, peers may be plain
+    /// HTTP and on loopback, and `domain` may carry a port (`localhost:8180`).
     #[serde(default)]
     debug: bool,
+    /// Apps besides the portal page whose personas register with the
+    /// bridge, by app path (`/v1/contract/web/<id>/`, e.g. Radica's): the
+    /// bridge keeps a meta contract for each, admitting sign-in
+    /// certificates for that app.
+    #[serde(default)]
+    client_apps: Vec<String>,
 }
 
 fn default_bind() -> SocketAddr {
@@ -115,6 +122,10 @@ pub struct App {
     pub portal_now: Notify,
     /// Wakes the inbox publisher (and the portal's responses).
     pub inbox_changed: Notify,
+    /// The bridge's own actor (`ap::instance_url`), which signs its fetches.
+    pub instance: ap::DbActor,
+    /// App paths of client apps with a meta contract of their own (`portal::metas`).
+    pub client_apps: Vec<String>,
     /// The portal's built files, if the bridge publishes a portal.
     pub portal: Option<PathBuf>,
     /// Automatic moderation, when `[moderation]` is configured.
@@ -154,6 +165,45 @@ impl App {
 
 pub type Ctx = activitypub_federation::config::Data<Arc<App>>;
 
+/// The client for fetches and deliveries: activitypub_federation's settings
+/// (no redirects, 10 s timeouts) plus a User-Agent, which GoToSocial requires.
+fn http_client(domain: &str) -> reqwest_middleware::ClientWithMiddleware {
+    let timeout = Duration::from_secs(10);
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .user_agent(format!(
+            "fedlink/{} (+{}://{domain}/)",
+            env!("CARGO_PKG_VERSION"),
+            ap::scheme()
+        ))
+        .build()
+        .unwrap_or_default()
+        .into()
+}
+
+/// The instance actor, its keypair made on first start and kept in the settings.
+async fn instance_actor(db: &db::Db, domain: &str) -> Result<ap::DbActor> {
+    let keys = match (
+        db.setting("instance_private_key").await?,
+        db.setting("instance_public_key").await?,
+    ) {
+        (Some(private), Some(public)) => (private, public),
+        _ => {
+            let k = tokio::task::spawn_blocking(
+                activitypub_federation::http_signatures::generate_actor_keypair,
+            )
+            .await??;
+            db.set_setting("instance_private_key", &k.private_key)
+                .await?;
+            db.set_setting("instance_public_key", &k.public_key).await?;
+            (k.private_key, k.public_key)
+        }
+    };
+    Ok(ap::instance_actor(domain, &keys.0, &keys.1))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -183,13 +233,24 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Some(p) = config
+        .client_apps
+        .iter()
+        .find(|p| !portal::valid_app_path(p))
+    {
+        bail!("client_apps: {p} is not an app path (/v1/contract/web/<id>/)");
+    }
     if !config.admin_bind.ip().is_loopback() {
         bail!("admin_bind must be a loopback address: the admin API has no authentication");
     }
 
+    ap::set_plain_http(config.debug);
     let db = db::Db::connect(&config.database).await?;
     let inbox_key = db.inbox_key().await?;
+    let instance = instance_actor(&db, &config.domain).await?;
     let app = Arc::new(App {
+        instance: instance.clone(),
+        client_apps: config.client_apps.clone(),
         db,
         node: Node::new(config.node.clone(), Duration::from_secs(120)),
         portal_node: Node::new(config.node.clone(), Duration::from_secs(120)),
@@ -214,11 +275,13 @@ async fn main() -> Result<()> {
         .domain(config.domain.clone())
         .app_data(app.clone())
         .debug(config.debug)
+        .client(http_client(&config.domain))
+        .signed_fetch_actor(&instance)
         .build()
         .await?;
 
     let poll = Duration::from_secs(config.poll_secs);
-    tokio::spawn(sync::run(federation.to_request_data(), poll));
+    tokio::spawn(sync::run(federation.clone(), poll));
     tokio::spawn(sync::watch(app.clone(), poll));
     tokio::spawn(sync::publish_inboxes(app.clone()));
     if let Some(dir) = &app.portal {

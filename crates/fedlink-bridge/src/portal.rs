@@ -18,9 +18,9 @@ use chrono::Utc;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fedlink_core::admin::SourceConfig;
 use fedlink_core::portal::{
-    Answer, BAN, Config, DEVICES, Device, MetaState, Outcome, OwnedAccount, PersonaState, REQUESTS,
-    Registration, Request, SUBDOMAIN, Sealed, SignedConfig, SourceSpec, account_entry, meta_params,
-    meta_pointer_params, meta_pointer_state, responses_name,
+    Answer, BAN, Config, DEVICES, Device, Following, MetaState, Outcome, OwnedAccount,
+    PersonaState, REQUESTS, Registration, Request, SUBDOMAIN, Sealed, SignedConfig, SourceSpec,
+    account_entry, meta_params, meta_pointer_params, meta_pointer_state, responses_name,
 };
 use fedlink_core::{Entry, Log, contract_key, key_to_string, parse_key};
 use freenet_stdlib::prelude::{ContractCode, ContractInstanceId, Parameters};
@@ -72,10 +72,48 @@ pub fn addresses(bridge: &VerifyingKey) -> Addresses {
     }
 }
 
-/// The contracts to watch: the meta contract and every app key's requests
+/// One meta contract instance: the portal's (`app: None`) or a client
+/// app's (`client_apps`, e.g. Radica's path). Same code, the app's path in
+/// its parameters, so registrations certified for that app are admitted.
+pub struct Meta {
+    pub app: Option<String>,
+    pub params: Vec<u8>,
+    pub id: ContractInstanceId,
+}
+
+/// Every meta contract instance the bridge keeps: the portal's first.
+pub fn metas(app: &App) -> Vec<Meta> {
+    let bridge = app.inbox_key.verifying_key();
+    let a = addresses(&bridge);
+    let mut out = vec![Meta {
+        app: None,
+        params: a.meta_params,
+        id: a.meta,
+    }];
+    for path in &app.client_apps {
+        let params = meta_params(&bridge, path);
+        out.push(Meta {
+            app: Some(path.clone()),
+            id: instance(META_WASM, &params),
+            params,
+        });
+    }
+    out
+}
+
+/// Whether `path` is an app path a client app's meta contract can name:
+/// `/v1/contract/web/<base58 id>/`.
+pub fn valid_app_path(path: &str) -> bool {
+    use std::str::FromStr;
+    path.strip_prefix("/v1/contract/web/")
+        .and_then(|rest| rest.strip_suffix('/'))
+        .is_some_and(|id| ContractInstanceId::from_str(id).is_ok())
+}
+
+/// The contracts to watch: the meta contracts and every app key's requests
 /// (what devices write for an account is its source's: `sync::source_ids`).
 pub async fn watched(app: &App) -> Result<Vec<ContractInstanceId>> {
-    let mut ids = vec![addresses(&app.inbox_key.verifying_key()).meta];
+    let mut ids: Vec<ContractInstanceId> = metas(app).iter().map(|m| m.id).collect();
     for (app_key, ..) in app.db.app_keys().await? {
         ids.push(*contract_key(&parse_key(&app_key)?, REQUESTS).id());
     }
@@ -248,24 +286,27 @@ async fn publish(app: &App, dir: &Path) -> Result<()> {
     };
     let meta_hash = blake3::hash(META_WASM).to_hex().to_string();
     let published = format!("{meta_hash}:{}", config.version);
-    if db.setting("meta_published").await?.as_deref() != Some(published.as_str()) {
+    for m in metas(app) {
+        let setting = match &m.app {
+            None => "meta_published".to_owned(),
+            Some(path) => format!("meta_published:{path}"),
+        };
+        if db.setting(&setting).await?.as_deref() == Some(published.as_str()) {
+            continue;
+        }
         let mut registrations = Vec::new();
-        for r in db.registrations().await? {
+        for r in db.registrations(m.app.as_deref()).await? {
             registrations.push(serde_json::from_str::<Registration>(&r)?);
         }
         let state = MetaState {
-            config: SignedConfig::sign(config, key, &a.meta_params),
+            config: SignedConfig::sign(config.clone(), key, &m.params),
             registrations,
         };
         app.portal_node
-            .put(
-                META_WASM,
-                a.meta_params.clone(),
-                serde_json::to_vec(&state)?,
-            )
+            .put(META_WASM, m.params.clone(), serde_json::to_vec(&state)?)
             .await?;
-        db.set_setting("meta_published", &published).await?;
-        info!(meta = %a.meta, "meta contract published");
+        db.set_setting(&setting, &published).await?;
+        info!(meta = %m.id, app = ?m.app, "meta contract published");
         // Subscribe to it now that it exists.
         app.sources_changed.notify_one();
     }
@@ -357,22 +398,29 @@ fn web_state(key: &SigningKey, version: u32, archive: &[u8]) -> Result<Vec<u8>> 
     Ok(state)
 }
 
-/// Records the app keys registered in the meta contract, each checked again here.
+/// Records the app keys registered in the meta contracts, each checked again here.
 async fn registrations(app: &App) -> Result<()> {
-    let a = addresses(&app.inbox_key.verifying_key());
-    let Some(state) = app.portal_node.get(a.meta).await? else {
+    for m in metas(app) {
+        if let Err(e) = registrations_in(app, &m).await {
+            warn!(meta = %m.id, "reading registrations: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+async fn registrations_in(app: &App, m: &Meta) -> Result<()> {
+    let Some(state) = app.portal_node.get(m.id).await? else {
         return Ok(());
     };
     let meta: MetaState = serde_json::from_slice(&state)?;
     for r in meta.registrations {
-        let editor =
-            match fedlink_meta_contract::check_registration(&r, &a.meta_params, POH_ISSUERS) {
-                Ok(e) => e,
-                Err(e) => {
-                    warn!("skipping a registration: {e}");
-                    continue;
-                }
-            };
+        let editor = match fedlink_meta_contract::check_registration(&r, &m.params, POH_ISSUERS) {
+            Ok(e) => e,
+            Err(e) => {
+                warn!("skipping a registration: {e}");
+                continue;
+            }
+        };
         // Empty: no badge (enough for anything but a subdomain).
         let proof = match editor.proof {
             Some(Proof::Poh { provider, key_id }) => format!("poh:{provider}:{key_id}"),
@@ -384,7 +432,14 @@ async fn registrations(app: &App) -> Result<()> {
         let now = Utc::now().timestamp();
         if app
             .db
-            .add_app_key(&app_key, &persona, &proof, &serde_json::to_string(&r)?, now)
+            .add_app_key(
+                &app_key,
+                &persona,
+                &proof,
+                &serde_json::to_string(&r)?,
+                m.app.as_deref(),
+                now,
+            )
             .await?
         {
             info!(persona, app_key, proof, "registered");
@@ -424,6 +479,8 @@ async fn requests(app: &App) -> Result<()> {
                         o
                     } else if let Request::ClaimAuthor { handle } = &req {
                         claim(app, &persona, handle).await?
+                    } else if let Request::ClaimOwnAuthor = &req {
+                        claim_own(app, &persona).await?
                     } else if let Request::Appeal { request, text } = &req {
                         appeal(app, &persona, request, text).await?
                     } else if needs_approval(&req) {
@@ -594,6 +651,43 @@ async fn claim(app: &App, persona: &str, handle: &str) -> Result<Outcome> {
             "fedlink-claim:{}",
             hex::encode(fedlink_core::node::random::<8>())
         ),
+    })
+}
+
+/// Claims every author account whose author key is the persona's own
+/// (`Request::ClaimOwnAuthor`): done at once, as such a claim needs no proof.
+async fn claim_own(app: &App, persona: &str) -> Result<Outcome> {
+    let mut claimed = Vec::new();
+    let mut taken = Vec::new();
+    for s in app.db.sources().await? {
+        let mine = s.parent.is_some()
+            && s.author
+                .as_deref()
+                .is_some_and(|a| author_is_persona(a, persona));
+        if !mine {
+            continue;
+        }
+        let handle = ap::handle(&app.domain, &s.config.name);
+        match s.persona.as_deref() {
+            Some(p) if p == persona => claimed.push(handle),
+            Some(_) => taken.push(handle),
+            None => {
+                app.db.set_owner(&s.config.name, Some(persona)).await?;
+                claimed.push(handle);
+            }
+        }
+    }
+    app.db.touch_persona(persona).await?;
+    Ok(match (claimed.is_empty(), taken.is_empty()) {
+        (false, _) => Outcome::Done {
+            detail: claimed.join(", "),
+        },
+        (true, false) => Outcome::Rejected {
+            reason: format!("{} is claimed already", taken.join(", ")),
+        },
+        (true, true) => Outcome::Rejected {
+            reason: "no account of yours is mirrored here yet: the bridge makes one once it reads your posts".into(),
+        },
     })
 }
 
@@ -819,7 +913,9 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
         }
         // Claims are carried out by `claim` and `check_proofs`, devices by
         // `device_request`: never approved.
-        Request::ClaimAuthor { .. } => Err("a claim needs its proof".into()),
+        Request::ClaimAuthor { .. } | Request::ClaimOwnAuthor => {
+            Err("a claim needs its proof".into())
+        }
         Request::NameDevice { .. } | Request::UnlinkDevice { .. } | Request::Appeal { .. } => {
             Err("handled where it comes in".into())
         }
@@ -1118,6 +1214,18 @@ async fn persona_state(app: &App, persona: &str) -> Result<PersonaState> {
             claimed: s.parent.is_some(),
             posts,
             followers,
+            following: app
+                .db
+                .following(&s.config.name)
+                .await?
+                .into_iter()
+                .map(|(actor, handle, accepted)| Following {
+                    actor,
+                    handle,
+                    accepted,
+                })
+                .collect(),
+            error: s.last_error.clone(),
         });
     }
     let devices = app
@@ -1156,6 +1264,69 @@ mod tests {
         assert_eq!(&state[state.len() - a.len()..], a.as_slice());
         let addresses = addresses(&key.verifying_key());
         assert!(addresses.app_path.starts_with("/v1/contract/web/"));
+    }
+
+    #[test]
+    fn apps_compute_the_portal_address() {
+        let key = SigningKey::from_bytes(&[4; 32]);
+        assert_eq!(
+            fedlink_core::portal::portal_app_path(&key.verifying_key()),
+            addresses(&key.verifying_key()).app_path,
+            "WEB_CONTAINER_CODE_HASH is web-container-contract.wasm's"
+        );
+    }
+
+    #[test]
+    fn apps_register_without_the_portal_page() {
+        // What Radica does with its persona key: certify an app key of its
+        // own for the portal's path, and register it.
+        use ed25519_dalek::Signer;
+        use fedlink_core::portal::{
+            bare_credential, connect_challenge, connect_message, registration_delta,
+        };
+        let bridge = SigningKey::from_bytes(&[2; 32]);
+        let persona = SigningKey::from_bytes(&[5; 32]);
+        let app = SigningKey::from_bytes(&[6; 32]);
+        let a = addresses(&bridge.verifying_key());
+        let base = format!("http://127.0.0.1:7509{}", a.app_path);
+        let challenge = connect_challenge(&app.verifying_key(), "n1");
+        let pk = persona.verifying_key().to_bytes();
+        let sig = persona.sign(&connect_message(&pk, &base, &challenge, 42));
+        let credential = bare_credential(&pk, &base, &challenge, 42, &hex::encode(sig.to_bytes()));
+        let r = Registration::new(credential, &app, &a.meta_params);
+        let who = fedlink_meta_contract::check_registration(&r, &a.meta_params, POH_ISSUERS)
+            .expect("the meta contract admits it");
+        assert_eq!(
+            (who.persona, who.app_key, who.proof),
+            (persona.verifying_key(), app.verifying_key(), None)
+        );
+        let delta: fedlink_meta_contract::MetaDelta =
+            serde_json::from_slice(&registration_delta(&r)).unwrap();
+        assert_eq!(delta.registrations, std::slice::from_ref(&r));
+        let config = SignedConfig::sign(
+            Config {
+                version: 1,
+                domain: "b.example".into(),
+                approvals: true,
+            },
+            &bridge,
+            &a.meta_params,
+        );
+        let start = MetaState {
+            config,
+            registrations: vec![],
+        };
+        let merged =
+            fedlink_meta_contract::merge(Some(start), delta, &a.meta_params, POH_ISSUERS).unwrap();
+        assert_eq!(merged.registrations, [r]);
+        // Bound to the portal: another app's path is refused.
+        let other = "http://127.0.0.1:7509/v1/contract/web/Other/";
+        let sig = persona.sign(&connect_message(&pk, other, &challenge, 42));
+        let wrong = bare_credential(&pk, other, &challenge, 42, &hex::encode(sig.to_bytes()));
+        let r = Registration::new(wrong, &app, &a.meta_params);
+        assert!(
+            fedlink_meta_contract::check_registration(&r, &a.meta_params, POH_ISSUERS).is_err()
+        );
     }
 
     #[test]

@@ -138,6 +138,14 @@ pub enum Command {
     Delete {
         post: String,
     },
+    /// Like a remote post, by its ActivityPub id (an inbox note's `object`).
+    Like {
+        object: String,
+    },
+    /// Take a [`Command::Like`] back.
+    Unlike {
+        object: String,
+    },
 }
 
 /// What the bridge writes to an account's inbox. The bridge removes entries
@@ -158,6 +166,23 @@ pub enum Inbound {
         /// Human-readable link to the note.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
+        /// ActivityPub id of the post this answers, when that is not ours
+        /// (a followed account replying to someone).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        in_reply_to: Option<String>,
+        /// Marked sensitive by its author: show it behind `summary`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        sensitive: bool,
+        /// The content warning: text without tags, HTML-escaped like `content`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        /// Images and other media, by URL on the author's server.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
+        /// When its author published it (unix seconds); the entry's `at` is
+        /// when the bridge got it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        published: Option<u64>,
     },
     Like {
         actor: Actor,
@@ -172,8 +197,12 @@ pub enum Inbound {
     },
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// A remote account as shown to readers.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Actor {
     /// ActivityPub id.
     pub id: String,
@@ -181,6 +210,24 @@ pub struct Actor {
     pub handle: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Its avatar's URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+    /// Its profile page, for people (the `id` is for servers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// A media file of a note, on its author's server.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Attachment {
+    pub url: String,
+    /// MIME type, when the server gave one (`image/png`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+    /// Alt text, as plain text (escape it before showing it as HTML).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 /// Parameters of shard `name` written by `writer`.
@@ -308,6 +355,65 @@ mod tests {
                 .0,
             0
         );
+    }
+
+    #[test]
+    fn unknown_entries_are_skipped() {
+        // A writer newer than this reader: its new kind is left out, the rest read.
+        let json = r#"{"entries":[
+            {"id":"1","at":1,"type":"follow","actor":"a@b"},
+            {"id":"2","at":2,"type":"something_new","x":1},
+            {"id":"3","at":3,"type":"like","object":"https://r.example/n/1"}
+        ]}"#;
+        let log: Log<Command> = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            log.entries
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "3"]
+        );
+        assert_eq!(
+            log.entries[1].item,
+            Command::Like {
+                object: "https://r.example/n/1".into()
+            }
+        );
+        // Not a log at all is still an error.
+        assert!(serde_json::from_str::<Log<Command>>(r#"{"x":1}"#).is_err());
+    }
+
+    #[test]
+    fn notes_old_and_new() {
+        // What bridges wrote before the media fields: still read, written the same.
+        let old = r#"{"type":"note","object":"https://r/n","actor":{"id":"https://r/a","handle":"@a@r"},"content":"<p>hi</p>"}"#;
+        let note: Inbound = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&note).unwrap(), old);
+        let new = Inbound::Note {
+            object: "https://r/n".into(),
+            actor: Actor {
+                id: "https://r/a".into(),
+                handle: "@a@r".into(),
+                name: None,
+                avatar: Some("https://r/a.png".into()),
+                url: Some("https://r/@a".into()),
+            },
+            content: "<p>hi</p>".into(),
+            reply_to: None,
+            url: None,
+            in_reply_to: Some("https://s/n".into()),
+            sensitive: true,
+            summary: Some("cw".into()),
+            attachments: vec![Attachment {
+                url: "https://r/m.png".into(),
+                media_type: Some("image/png".into()),
+                description: None,
+            }],
+            published: Some(1_700_000_000),
+        };
+        let json = serde_json::to_string(&new).unwrap();
+        assert!(json.contains(r#""sensitive":true"#), "{json}");
+        assert_eq!(serde_json::from_str::<Inbound>(&json).unwrap(), new);
     }
 
     #[test]
