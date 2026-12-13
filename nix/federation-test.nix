@@ -39,6 +39,9 @@ let
     sslCertificateKey = "${certs}/key.pem";
   };
 
+  # Any app path will do: the test registers through it as Radica would.
+  clientApp = "/v1/contract/web/9y6dAXDaEwWqQN2K7DrLk2HKLNumkymZXgMGqKoUCBYm/";
+
   # An API token for alice, made the way the app would get one through OAuth.
   tokenScript = pkgs.writeText "token.rb" ''
     user = Account.find_local!("alice").user
@@ -74,7 +77,7 @@ pkgs.testers.runNixOSTest {
   nodes.bridge = {
     imports = [ (common "11.0.0.2") fedlinkModule ];
     virtualisation.memorySize = 2048;
-    environment.systemPackages = [ fedlink-cli ];
+    environment.systemPackages = [ fedlink-cli pkgs.sqlite pkgs.openssl ];
 
     # ponytail: no NixOS module upstream; local mode keeps the node off the network.
     systemd.services.freenet = {
@@ -94,6 +97,11 @@ pkgs.testers.runNixOSTest {
       settings = {
         domain = "bridge.test";
         node = "ws://127.0.0.1:7509/v1/contract/command?encodingProtocol=native";
+        # The portal loop (registrations, requests) runs with any page.
+        portal = "${pkgs.writeTextDir "index.html" "<p>portal</p>"}";
+        # A client app's meta contract, as Radica's.
+        client_apps = [ clientApp ];
+        poll_secs = 15;
       };
     };
     systemd.services.fedlink-bridge.after = [ "freenet.service" ];
@@ -138,8 +146,8 @@ pkgs.testers.runNixOSTest {
         out = bridge.succeed(f"{cmd} http://127.0.0.1:8081/api{path}")
         return json.loads(out) if out.strip() else None
 
-    def inbox():
-        out = bridge.succeed(f"fedlink inbox --bridge {bridge_key} --account blog")
+    def inbox(account="blog"):
+        out = bridge.succeed(f"fedlink inbox --bridge {bridge_key} --account {account}")
         return [json.loads(line) for line in out.splitlines() if line.strip()]
 
     def source():
@@ -249,5 +257,90 @@ pkgs.testers.runNixOSTest {
 
     api("POST", f"/v1/accounts/{blog['id']}/unfollow")
     wait_for("the bridge drops the follower", lambda: source()["followers"] == 0)
+
+    # A claimed author account (as a mirrored Radica persona's) acting
+    # through its device's outbox. The account is made by hand: the test
+    # has no extracted contract.
+    with subtest("an author account for a persona"):
+        persona = bridge.succeed("fedlink keygen /root/persona.key").strip()
+        bridge.succeed("fedlink keygen /root/app.key")
+        bridge.succeed(
+            "openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out /root/ada.pem"
+            " && openssl pkey -in /root/ada.pem -pubout -out /root/ada.pub"
+        )
+        bridge.succeed("systemctl stop fedlink-bridge.service")
+        bridge.succeed(
+            "sqlite3 /var/lib/fedlink-bridge/fedlink.sqlite \"INSERT INTO sources"
+            " (name, enabled, private_key, public_key, parent, author) VALUES ('ada', 1,"
+            " CAST(readfile('/root/ada.pem') AS TEXT), CAST(readfile('/root/ada.pub') AS TEXT),"
+            f" 'radica', '{persona}')\""
+        )
+        bridge.succeed("systemctl start fedlink-bridge.service")
+        bridge.wait_for_open_port(8081)
+
+    def portal_status():
+        return json.loads(bridge.succeed(f"fedlink portal status --bridge {bridge_key} --app /root/app.key"))
+
+    def ada_account():
+        p = portal_status()["persona"] or {"accounts": []}
+        return next((a for a in p["accounts"] if a["name"] == "ada"), None)
+
+    wait_for(
+        "the device registers through the client app's meta contract",
+        lambda: bridge.execute(
+            f"fedlink portal register --bridge {bridge_key} --app /root/app.key"
+            " --persona /root/persona.key --app-path ${clientApp}"
+        )[0] == 0,
+    )
+    wait_for("the bridge knows the device", lambda: portal_status()["persona"] is not None)
+    bridge.succeed(
+        f"fedlink portal request --bridge {bridge_key} --app /root/app.key '{{\"op\":\"claim_own_author\"}}'"
+    )
+    wait_for("the persona claims its account", lambda: (ada_account() or {}).get("claimed"))
+
+    bridge.succeed("fedlink follow --key /root/app.key --account ada alice@mastodon.test")
+    wait_for(
+        "the claimed account follows alice",
+        lambda: any(a["acct"] == "ada@bridge.test" for a in api("GET", f"/v1/accounts/{alice}/followers")),
+    )
+    wait_for(
+        "the follow is listed for the device, accepted",
+        lambda: any(f["accepted"] for f in (ada_account() or {}).get("following", [])),
+    )
+    hello = api("POST", "/v1/statuses", {"status": "Hello ada, from Mastodon", "visibility": "public"})
+    note = wait_for(
+        "alice's post lands in the claimed account's inbox",
+        lambda: next((e for e in inbox("ada") if e["type"] == "note" and "Hello ada" in e["content"]), None),
+    )
+    assert note["object"] == hello["uri"], note
+    assert note.get("published"), note
+
+    bridge.succeed(f"fedlink like --key /root/app.key --account ada {note['object']}")
+    wait_for(
+        "alice gets the claimed account's like",
+        lambda: api("GET", f"/v1/statuses/{hello['id']}")["favourites_count"] == 1,
+    )
+    bridge.succeed(
+        f"fedlink post --key /root/app.key --account ada --in-reply-to {note['object']} '<p>Hi alice, from Freenet</p>'"
+    )
+    wait_for(
+        "the reply shows under alice's post",
+        lambda: any(
+            d["account"]["acct"] == "ada@bridge.test" and "Hi alice" in d["content"]
+            for d in api("GET", f"/v1/statuses/{hello['id']}/context")["descendants"]
+        ),
+    )
+    wait_for(
+        "alice is notified: the reply mentions her",
+        lambda: any(
+            n["type"] == "mention" and n["account"]["acct"] == "ada@bridge.test"
+            for n in api("GET", "/v1/notifications")
+        ),
+    )
+    bridge.succeed(f"fedlink unlike --key /root/app.key --account ada {note['object']}")
+    wait_for(
+        "the like is taken back",
+        lambda: api("GET", f"/v1/statuses/{hello['id']}")["favourites_count"] == 0,
+    )
   '';
 }
