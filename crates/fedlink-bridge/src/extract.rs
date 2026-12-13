@@ -235,7 +235,7 @@ async fn radica_docs(
             unread.insert(key);
             continue;
         };
-        let feed_docs = match radica::extract_feed_edited(&feed, &state, &edits) {
+        let feed_docs = match radica::extract_feed_edited_in(app_path, &feed, &state, &edits) {
             Ok(ex) => ex.docs,
             Err(e) => {
                 warn!(feed, "Radica feed not read: {e:#}");
