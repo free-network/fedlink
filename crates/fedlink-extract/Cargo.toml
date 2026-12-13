@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 fedlink-core = { workspace = true, features = ["publisher"] }
-clover-extract = { git = "https://github.com/free-network/clover-search", rev = "209be8e0ed5f0046e1d7f51eccf660ab14672976" }
+clover-extract = { git = "https://github.com/free-network/clover-search", rev = "c967bb121976c6c5cddfa2668ed7b0accaf07d88" }
 feed-rs = "2"
 # Listing a website archive (pure Rust, so the portal can too).
 tar = "0.4"

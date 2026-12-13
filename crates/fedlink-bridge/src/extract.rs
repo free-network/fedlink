@@ -82,7 +82,15 @@ pub async fn docs(app: &App, s: &db::Source) -> Result<Read> {
         bail!("cannot tell what kind of contract {contract} is: pick its kind");
     }
     if kind == kinds::RADICA_LOG {
-        let (docs, unread) = radica_docs(app, &state).await?;
+        // The Radica build the log belongs to (a testnet's has its own path).
+        let app_path = clover_extract::radica::app_path_of_log(&params)
+            .unwrap_or(clover_extract::radica::APP_PATH);
+        let setting = radica_app_path_setting(name);
+        if app.db.setting(&setting).await?.as_deref() != Some(app_path) {
+            app.db.set_setting(&setting, app_path).await?;
+            app.sources_changed.notify_one();
+        }
+        let (docs, unread) = radica_docs(app, &state, app_path).await?;
         return Ok(Read { kind, docs, unread });
     }
     let docs = clover_extract::read::read(&kind, contract, &code_hash, &state, &params)?;
@@ -91,6 +99,21 @@ pub async fn docs(app: &App, s: &db::Source) -> Result<Read> {
         docs,
         unread: HashSet::new(),
     })
+}
+
+/// Where the app path of a Radica log source's build is kept (`radica_docs`).
+pub fn radica_app_path_setting(source: &str) -> String {
+    format!("radica_app_path:{source}")
+}
+
+/// The app path of the Radica build a Radica log source reads: the published
+/// Radica's until the log was read.
+pub async fn radica_app_path(app: &App, source: &str) -> Result<String> {
+    Ok(app
+        .db
+        .setting(&radica_app_path_setting(source))
+        .await?
+        .unwrap_or_else(|| clover_extract::radica::APP_PATH.to_owned()))
 }
 
 /// One Radica feed's state, read from the network and kept in the cache;
@@ -164,12 +187,16 @@ async fn cached_feed(app: &App, feed: &str) -> Option<Vec<u8>> {
 /// Feeds are read one after another (the node client serializes requests),
 /// so one the network cannot deliver holds up the rest until the node's
 /// timeout: it is skipped for [`MISS_RETRY`] after that.
-async fn radica_docs(app: &App, state: &[u8]) -> Result<(Vec<Doc>, HashSet<String>)> {
+async fn radica_docs(
+    app: &App,
+    state: &[u8],
+    app_path: &str,
+) -> Result<(Vec<Doc>, HashSet<String>)> {
     use clover_extract::radica;
     let mut queue: Vec<String> = radica::log_authors(state)?;
     let mut seen: HashSet<String> = queue.iter().cloned().collect();
     // Unread edits: the posts as first published.
-    let edits_id = radica::post_edits_id();
+    let edits_id = radica::post_edits_id_in(app_path);
     let edits = match app
         .node
         .get(ContractInstanceId::from_str(&edits_id).map_err(|e| anyhow!("{edits_id}: {e}"))?)
@@ -192,8 +219,8 @@ async fn radica_docs(app: &App, state: &[u8]) -> Result<(Vec<Doc>, HashSet<Strin
     let mut opted_out: HashSet<String> = HashSet::new();
     while let Some(author) = queue.pop() {
         let (Some(key), Some(current)) = (
-            radica::previous_feed_id(&author),
-            radica::feed_id(&author),
+            radica::previous_feed_id_in(app_path, &author),
+            radica::feed_id_in(app_path, &author),
         ) else {
             continue;
         };

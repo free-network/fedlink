@@ -175,7 +175,8 @@ async fn source_ids(app: &App, s: &db::Source) -> Result<Vec<ContractInstanceId>
         ids.push(*fedlink_core::contract_key(&parse_key(owner)?, OUTBOX).id());
     }
     if s.kind() == Some(clover_extract::kinds::RADICA_LOG) {
-        let edits = clover_extract::radica::post_edits_id();
+        let app_path = extract::radica_app_path(app, &s.config.name).await?;
+        let edits = clover_extract::radica::post_edits_id_in(&app_path);
         ids.push(
             ContractInstanceId::from_str(&edits)
                 .map_err(|e| anyhow!("Radica edits {edits}: {e}"))?,
@@ -184,7 +185,7 @@ async fn source_ids(app: &App, s: &db::Source) -> Result<Vec<ContractInstanceId>
             if let Some(id) = a
                 .author
                 .as_deref()
-                .and_then(clover_extract::radica::feed_id)
+                .and_then(|a| clover_extract::radica::feed_id_in(&app_path, a))
             {
                 ids.push(
                     ContractInstanceId::from_str(&id)
