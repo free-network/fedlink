@@ -277,6 +277,8 @@ async fn main() -> Result<()> {
         .debug(config.debug)
         .client(http_client(&config.domain))
         .signed_fetch_actor(&instance)
+        // Signs Host and Date: Mastodon in secure mode refuses a signed GET without Host.
+        .http_signature_compat(true)
         .build()
         .await?;
 

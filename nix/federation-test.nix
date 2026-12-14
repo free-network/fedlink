@@ -70,6 +70,9 @@ pkgs.testers.runNixOSTest {
       };
       # Skips the MX lookup that rejects alice@example.com offline.
       extraConfig.EMAIL_DOMAIN_ALLOWLIST = "example.com";
+      # Secure mode, as mastodon.social and infosec.exchange run: the bridge's
+      # fetches must be signed, Host included.
+      extraConfig.AUTHORIZED_FETCH = "true";
     };
     services.nginx.virtualHosts."mastodon.test" = tls;
   };
