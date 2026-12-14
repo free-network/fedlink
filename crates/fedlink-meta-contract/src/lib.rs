@@ -172,6 +172,23 @@ pub fn merge(
     Ok(s)
 }
 
+/// What a node compares to decide whether a peer needs an update: the
+/// config version and every registration's signature (which covers its
+/// counter), sorted, so equal states summarize alike however they were
+/// merged. A constant summary made nodes take every peer as up to date and
+/// keep new registrations to themselves.
+pub fn summary(s: &MetaState) -> Vec<u8> {
+    let mut sigs: Vec<[u8; 64]> = s
+        .registrations
+        .iter()
+        .map(|r| r.signature.to_bytes())
+        .collect();
+    sigs.sort_unstable();
+    let mut out = s.config.config.version.to_be_bytes().to_vec();
+    out.extend(sigs.iter().flatten());
+    out
+}
+
 #[cfg(feature = "freenet-main-contract")]
 mod entry {
     use freenet_stdlib::prelude::*;
@@ -235,9 +252,14 @@ mod entry {
         // ponytail: the whole state is the delta; registrations are small.
         fn summarize_state(
             _parameters: Parameters<'static>,
-            _state: State<'static>,
+            state: State<'static>,
         ) -> Result<StateSummary<'static>, ContractError> {
-            Ok(StateSummary::from(Vec::new()))
+            if state.as_ref().is_empty() {
+                return Ok(StateSummary::from(Vec::new()));
+            }
+            let s: MetaState =
+                serde_json::from_slice(state.as_ref()).map_err(|e| err(e.to_string()))?;
+            Ok(StateSummary::from(summary(&s)))
         }
 
         fn get_state_delta(
@@ -337,6 +359,22 @@ mod tests {
             registrations: vec![],
         };
         assert!(merge(Some(s.clone()), delta, &params, &issuers).is_err());
+        // A new registration changes the summary (else nodes would not pass it on);
+        // the order registrations were merged in does not.
+        let one = merge(
+            Some(s.clone()),
+            MetaDelta {
+                config: None,
+                registrations: vec![person(true)],
+            },
+            &params,
+            &issuers,
+        )
+        .unwrap();
+        assert_ne!(summary(&one), summary(&s));
+        let mut swapped = one.clone();
+        swapped.registrations.reverse();
+        assert_eq!(summary(&swapped), summary(&one));
         // Someone else's badge is refused.
         let delta = MetaDelta {
             config: None,
