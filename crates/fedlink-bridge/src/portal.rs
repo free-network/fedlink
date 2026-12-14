@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use activitypub_federation::config::FederationConfig;
 use activitypub_federation::http_signatures::generate_actor_keypair;
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -28,7 +29,7 @@ use serde::Serialize;
 use tracing::{info, warn};
 use viso_auth::{POH_ISSUERS, Proof};
 
-use crate::{App, ap, db};
+use crate::{App, Ctx, ap, db};
 use fedlink_core::admin::ApprovalMode;
 
 /// The meta contract code; rebuilt on purpose only (scripts/build-meta-wasm.sh).
@@ -224,9 +225,11 @@ const POLL: Duration = Duration::from_secs(30);
 ///
 /// ponytail: every round reads every app key's request log; batch or watch
 /// per log if app keys grow into the thousands.
-pub async fn portal_loop(app: Arc<App>, dir: PathBuf) {
+pub async fn portal_loop(federation: FederationConfig<Arc<App>>, dir: PathBuf) {
+    let app = federation.to_request_data().app_data().clone();
     loop {
-        if let Err(e) = sync(&app, &dir).await {
+        // Fresh each round, as in `sync::run`: its fetch counter runs out.
+        if let Err(e) = sync(&federation.to_request_data(), &dir).await {
             warn!("portal: {e:#}");
         }
         app.inbox_changed.notify_one();
@@ -238,10 +241,10 @@ pub async fn portal_loop(app: Arc<App>, dir: PathBuf) {
 }
 
 /// Publishes what changed, reads new registrations and requests.
-pub async fn sync(app: &App, dir: &Path) -> Result<()> {
-    publish(app, dir).await?;
-    registrations(app).await?;
-    requests(app).await
+pub async fn sync(data: &Ctx, dir: &Path) -> Result<()> {
+    publish(data, dir).await?;
+    registrations(data).await?;
+    requests(data).await
 }
 
 async fn counter(db: &db::Db, k: &str) -> Result<i64> {
@@ -451,7 +454,8 @@ async fn registrations_in(app: &App, m: &Meta) -> Result<()> {
 }
 
 /// Reads every app key's request shard and handles what is new.
-async fn requests(app: &App) -> Result<()> {
+async fn requests(data: &Ctx) -> Result<()> {
+    let app: &App = data;
     for (app_key, persona, _) in app.db.app_keys().await? {
         let vk = parse_key(&app_key)?;
         let log = match app.portal_node.read_log::<Sealed>(&vk, REQUESTS).await {
@@ -483,6 +487,8 @@ async fn requests(app: &App) -> Result<()> {
                         claim_own(app, &persona).await?
                     } else if let Request::Appeal { request, text } = &req {
                         appeal(app, &persona, request, text).await?
+                    } else if let Request::SetAliases { handle, aliases } = &req {
+                        set_aliases(data, &persona, handle, aliases).await?
                     } else if needs_approval(&req) {
                         approve(app, &persona, &req).await?
                     } else {
@@ -916,9 +922,10 @@ async fn run(app: &App, persona: &str, req: &Request) -> Result<Verdict> {
         Request::ClaimAuthor { .. } | Request::ClaimOwnAuthor => {
             Err("a claim needs its proof".into())
         }
-        Request::NameDevice { .. } | Request::UnlinkDevice { .. } | Request::Appeal { .. } => {
-            Err("handled where it comes in".into())
-        }
+        Request::NameDevice { .. }
+        | Request::UnlinkDevice { .. }
+        | Request::Appeal { .. }
+        | Request::SetAliases { .. } => Err("handled where it comes in".into()),
     })
 }
 
@@ -1036,6 +1043,30 @@ pub async fn test_sources(app: &App, c: &SourceConfig) -> Result<Result<Tested, 
 fn account(domain: &str, handle: &str) -> Option<String> {
     let (user, host) = handle.trim_start_matches('@').split_once('@')?;
     ap::account_name(domain, user, host)
+}
+
+/// `Request::SetAliases`: resolving the aliases needs the fediverse side.
+async fn set_aliases(
+    data: &Ctx,
+    persona: &str,
+    handle: &str,
+    aliases: &[String],
+) -> Result<Outcome> {
+    let s = match owned(data, persona, handle).await? {
+        Ok(s) => s,
+        Err(reason) => return Ok(Outcome::Rejected { reason }),
+    };
+    let verdict = ap::set_aliases(data, &s.config.name, aliases).await?;
+    data.db.touch_persona(persona).await?;
+    Ok(match verdict {
+        Ok(ids) if ids.is_empty() => Outcome::Done {
+            detail: format!("{handle} has no aliases"),
+        },
+        Ok(ids) => Outcome::Done {
+            detail: format!("{handle} also is {}", ids.join(", ")),
+        },
+        Err(reason) => Outcome::Rejected { reason },
+    })
 }
 
 async fn owned(app: &App, persona: &str, handle: &str) -> Result<Result<db::Source, String>> {
@@ -1226,6 +1257,7 @@ async fn persona_state(app: &App, persona: &str) -> Result<PersonaState> {
                 })
                 .collect(),
             error: s.last_error.clone(),
+            also_known_as: s.also_known_as.clone(),
         });
     }
     let devices = app

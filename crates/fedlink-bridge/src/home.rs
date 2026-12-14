@@ -26,6 +26,8 @@ struct Entry {
     likes: bool,
     /// A media ref (`/media/<ref>`).
     avatar: Option<String>,
+    /// Accounts it also is: actor id, and handle when the bridge knows it.
+    also_known_as: Vec<(String, Option<String>)>,
 }
 
 pub async fn page(headers: HeaderMap, data: Ctx) -> Result<Response, Error> {
@@ -129,6 +131,14 @@ async fn entry(data: &Ctx, s: &db::Source) -> Result<Entry, Error> {
         posts,
         followers,
         avatar: s.avatar.clone(),
+        also_known_as: {
+            let mut out = Vec::new();
+            for id in &s.also_known_as {
+                let handle = data.db.actor(id).await?.map(|a| a.handle);
+                out.push((id.clone(), handle));
+            }
+            out
+        },
     })
 }
 
@@ -687,7 +697,7 @@ fn profile_body(e: &Entry, tab: Tab) -> String {
         .collect::<Vec<_>>()
         .join(" · ");
     format!(
-        r#"<section class="card"><div class="card-header"><div class="title">{avatar}<div><h2>{name}</h2><span class="muted">{handle}</span></div></div><span class="muted">{tabs}</span></div>{summary}<p class="muted" style="margin:.5rem 0 0">Search <strong>{handle}</strong> in Mastodon or any fediverse app to follow it. <a href="/">All accounts</a></p></section>
+        r#"<section class="card"><div class="card-header"><div class="title">{avatar}<div><h2>{name}</h2><span class="muted">{handle}</span></div></div><span class="muted">{tabs}</span></div>{summary}{aliases}<p class="muted" style="margin:.5rem 0 0">Search <strong>{handle}</strong> in Mastodon or any fediverse app to follow it. <a href="/">All accounts</a></p></section>
 <section class="card"><div class="card-header"><h2>{title}</h2></div><ul class="list feed" id="items" data-api="{api}" data-kind="{kind}"></ul><div id="end" class="loading"><span class="spinner"></span>Loading…</div></section>
 <script>{RENDER_JS}{SCROLL_JS}</script>"#,
         name = e.name.as_deref().map(esc).unwrap_or_else(|| user.clone()),
@@ -698,6 +708,25 @@ fn profile_body(e: &Entry, tab: Tab) -> String {
             .map(|s| format!("<div>{}</div>", ammonia::clean(s)))
             .unwrap_or_default(),
         kind = tab.slug(),
+        aliases = if e.also_known_as.is_empty() {
+            String::new()
+        } else {
+            let links: Vec<String> = e
+                .also_known_as
+                .iter()
+                .map(|(id, handle)| {
+                    format!(
+                        r#"<a href="{}" rel="me nofollow">{}</a>"#,
+                        esc(id),
+                        esc(handle.as_deref().unwrap_or(id))
+                    )
+                })
+                .collect();
+            format!(
+                r#"<p class="muted" style="margin:.5rem 0 0">Also known as {}</p>"#,
+                links.join(", ")
+            )
+        },
         avatar = e
             .avatar
             .as_deref()
@@ -1006,8 +1035,19 @@ mod tests {
             following: 0,
             likes: false,
             avatar: Some("ref\"><script>".into()),
+            also_known_as: Vec::new(),
         };
         let profile = profile_body(&a, Tab::Posts);
+        assert!(!profile.contains("Also known as"));
+        let moved = profile_body(
+            &Entry {
+                also_known_as: vec![("https://m/u/a".into(), Some("@a<b>@m".into()))],
+                ..a.clone()
+            },
+            Tab::Posts,
+        );
+        assert!(moved.contains("Also known as <a href="));
+        assert!(moved.contains("&lt;b&gt;") && !moved.contains("<b>"));
         assert!(profile.contains(r#"src="/media/ref&quot;&gt;&lt;script&gt;""#));
         assert!(
             !profile.contains("following"),

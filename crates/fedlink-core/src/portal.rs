@@ -455,6 +455,15 @@ pub enum Request {
     /// handle: `Done` with the handles, or `Rejected` when there is none
     /// (not mirrored yet). Bridges before this answer `Failed` (unreadable).
     ClaimOwnAuthor,
+    /// The accounts an account the persona owns or claimed also is
+    /// (`alsoKnownAs`): `user@host` or actor URLs, resolved by the bridge; an
+    /// account named here may move its followers to this one. Replaces the
+    /// list; empty clears it. `Done` with the actor ids. Bridges before this
+    /// answer `Failed` (unreadable).
+    SetAliases {
+        handle: String,
+        aliases: Vec<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -558,6 +567,9 @@ pub struct OwnedAccount {
     /// Whom the account follows (asked for, and accepted or not yet).
     #[serde(default)]
     pub following: Vec<Following>,
+    /// Actor ids the account also is ([`Request::SetAliases`]).
+    #[serde(default)]
+    pub also_known_as: Vec<String>,
     /// What went wrong when the bridge last read the account's sources and
     /// outboxes (a follow it could not resolve, a limit reached), if anything.
     #[serde(default)]

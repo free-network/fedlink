@@ -92,6 +92,13 @@ async fn set_disabled(name: String, disabled: bool) -> Result<(), String> {
     check(resp).await.map(drop)
 }
 
+async fn set_aliases(name: String, aliases: Vec<String>) -> Result<(), String> {
+    let req = Request::put(&format!("/api/accounts/{name}/aliases"))
+        .json(&fedlink_core::admin::Aliases { aliases })
+        .map_err(|e| e.to_string())?;
+    check(req.send().await).await.map(drop)
+}
+
 async fn sync_now() -> Result<(), String> {
     check(Request::post("/api/sync").send().await)
         .await
@@ -318,6 +325,10 @@ fn SourceCard(
                 dt { if source.accounts.is_empty() { "Inbox shard" } else { "Group inbox shard" } }
                 dd { code { "{source.inbox_id}" } }
             }
+            match source.accounts.iter().find(|a| a.author.is_none()) {
+                Some(group) => rsx! { Aliases { name: group.name.clone(), current: group.also_known_as.clone(), on_changed } },
+                None => rsx! { Aliases { name: c.name.clone(), current: source.also_known_as.clone(), on_changed } },
+            }
             if source.accounts.len() > 1 {
                 details {
                     summary { "{source.accounts.len() - 1} author accounts" }
@@ -504,6 +515,7 @@ fn AccountRow(
                 span { class: "muted", "{a.posts} posts · {a.followers} followers · inbox "
                     code { "{a.inbox_id}" }
                 }
+                Aliases { name: a.name.clone(), current: a.also_known_as.clone(), on_changed }
             }
             button {
                 class: if a.disabled { "" } else { "danger" },
@@ -513,6 +525,49 @@ fn AccountRow(
                 if busy() { Spinner {} }
                 if a.disabled { "Enable" } else { "Disable" }
             }
+        }
+    }
+}
+
+/// The accounts an account also is (`alsoKnownAs`): those may move their
+/// followers to it.
+#[component]
+fn Aliases(
+    name: String,
+    current: Vec<String>,
+    on_changed: EventHandler<Result<(), String>>,
+) -> Element {
+    let mut text = use_signal(|| current.join(", "));
+    let mut busy = use_signal(|| false);
+    rsx! {
+        form {
+            class: "inline",
+            onsubmit: move |e: FormEvent| {
+                e.prevent_default();
+                let name = name.clone();
+                async move {
+                    busy.set(true);
+                    let aliases = text()
+                        .split([',', '\n', ' '])
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    let res = set_aliases(name, aliases).await;
+                    busy.set(false);
+                    on_changed.call(res);
+                }
+            },
+            label {
+                span { class: "muted", "Also known as " }
+                input {
+                    r#type: "text",
+                    value: "{text}",
+                    placeholder: "user@host: may move its followers here",
+                    oninput: move |e| text.set(e.value()),
+                }
+            }
+            button { r#type: "submit", disabled: busy(), if busy() { Spinner {} } "Save" }
         }
     }
 }

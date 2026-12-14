@@ -242,6 +242,7 @@ pub fn App() -> Element {
                 open.iter()
                     .find(|r| match r {
                         Request::UpdateProfile { handle, .. }
+                        | Request::SetAliases { handle, .. }
                         | Request::DeleteAccount { handle } => handle == h,
                         _ => false,
                     })
@@ -386,6 +387,7 @@ fn action(r: &Request) -> String {
         Request::NameDevice { name } => format!("naming this device {name}"),
         Request::UnlinkDevice { .. } => "unlinking a device".into(),
         Request::Appeal { .. } => "sending an appeal".into(),
+        Request::SetAliases { .. } => "saving the aliases".into(),
     }
 }
 
@@ -413,6 +415,7 @@ fn describe(r: &Request) -> String {
             format!("Unlink device {}…", &app_key[..8.min(app_key.len())])
         }
         Request::Appeal { .. } => "Appeal".into(),
+        Request::SetAliases { handle, .. } => format!("Aliases of {handle}"),
     }
 }
 
@@ -1050,8 +1053,9 @@ fn AccountCard(
     let mut summary = use_signal(|| a.summary.clone().unwrap_or_default());
     let mut enabled = use_signal(|| a.enabled);
     let mut confirm = use_signal(|| false);
+    let mut aliases = use_signal(|| a.also_known_as.join("\n"));
     let handle = a.handle.clone();
-    let (h1, h3) = (handle.clone(), handle.clone());
+    let (h1, h2, h3) = (handle.clone(), handle.clone(), handle.clone());
     rsx! {
         section { class: "card",
             if let Some(a) = processing.clone() { Processing { action: a } }
@@ -1109,6 +1113,22 @@ fn AccountCard(
                     label { class: "check", input { r#type: "checkbox", checked: enabled(), onchange: move |e| enabled.set(e.checked()) } "Enabled" }
                 }
                 div { class: "actions", Submit { busy, label: "Save profile", primary: false } }
+            }
+            form {
+                onsubmit: move |e: FormEvent| {
+                    e.prevent_default();
+                    on_send.call(Request::SetAliases {
+                        handle: h2.clone(),
+                        aliases: aliases().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect(),
+                    });
+                },
+                h3 { "Moving here from another account" }
+                label { "Also known as"
+                    span { class: "hint", "one per line: user@host or the account's URL" }
+                    textarea { rows: 2, value: "{aliases}", placeholder: "you@mastodon.social", oninput: move |e| aliases.set(e.value()) }
+                }
+                p { class: "muted", "Name your old account here and save, then start the move on the old account (in Mastodon: Preferences → Account → Move to a different account) with {a.handle}. Its followers then follow this account. Keep the alias afterwards." }
+                div { class: "actions", Submit { busy, label: "Save aliases", primary: false } }
             }
             if !a.claimed {
                 h3 { "Posts from" }

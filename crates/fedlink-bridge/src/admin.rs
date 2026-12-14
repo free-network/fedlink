@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use activitypub_federation::config::FederationConfig;
 use activitypub_federation::http_signatures::generate_actor_keypair;
 use axum::extract::{Path, Request, State};
 use axum::http::{StatusCode, header};
@@ -15,8 +16,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use fedlink_core::admin::{
-    AccountStatus, ApprovalMode, Ban, Decision, PendingRequest, PersonaStatus, PortalSettings,
-    PortalStatus, SourceConfig, SourceStatus, Status,
+    AccountStatus, Aliases, ApprovalMode, Ban, Decision, PendingRequest, PersonaStatus,
+    PortalSettings, PortalStatus, SourceConfig, SourceStatus, Status,
 };
 use fedlink_core::{contract_key, inbox_name, key_to_string};
 use tower_http::services::{ServeDir, ServeFile};
@@ -25,7 +26,8 @@ use crate::{App, ap, extract, portal};
 
 type AppState = State<Arc<App>>;
 
-pub fn router(app: Arc<App>, ui: Option<PathBuf>) -> Router {
+pub fn router(federation: FederationConfig<Arc<App>>, ui: Option<PathBuf>) -> Router {
+    let app = federation.to_request_data().app_data().clone();
     let api = Router::new()
         .route("/api/status", get(status))
         .route("/api/sources", post(create))
@@ -35,6 +37,8 @@ pub fn router(app: Arc<App>, ui: Option<PathBuf>) -> Router {
         .route("/api/portal/requests/:app_key/:id", post(decide))
         .route("/api/portal/personas/:persona/ban", post(ban).delete(unban))
         .route("/api/accounts/:name/disable", post(disable).delete(enable))
+        .route("/api/accounts/:name/aliases", put(aliases))
+        .layer(axum::Extension(federation))
         .with_state(app);
     let api = match ui {
         Some(dir) => api
@@ -105,6 +109,7 @@ async fn status(State(app): AppState) -> Result<Json<Status>, ApiError> {
                         .id()
                         .to_string(),
                     disabled: a.disabled,
+                    also_known_as: a.also_known_as,
                     name: a.config.name,
                 };
                 if status.author.is_none() {
@@ -115,7 +120,14 @@ async fn status(State(app): AppState) -> Result<Json<Status>, ApiError> {
             }
         }
         let (followers, following, posts, inbox) = app.db.counts(&account).await?;
+        // An index's group account shows its own among `accounts`.
+        let also_known_as = if s.is_index() {
+            Vec::new()
+        } else {
+            s.also_known_as.clone()
+        };
         sources.push(SourceStatus {
+            also_known_as,
             handle: ap::handle(&app.domain, &account),
             inbox_id: contract_key(&bridge, &inbox_name(&account))
                 .id()
@@ -292,6 +304,25 @@ async fn set_disabled(app: &App, name: &str, disabled: bool) -> Result<StatusCod
     }
     app.sync_all();
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Sets what an account also is (see [`Aliases`]): its actor ids.
+async fn aliases(
+    axum::Extension(federation): axum::Extension<FederationConfig<Arc<App>>>,
+    Path(name): Path<String>,
+    Json(body): Json<Aliases>,
+) -> Result<Json<Vec<String>>, ApiError> {
+    let data = federation.to_request_data();
+    if !data.db.source(&name).await?.is_some_and(|s| s.is_account()) {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no account {name}"),
+        ));
+    }
+    match ap::set_aliases(&data, &name, &body.aliases).await? {
+        Ok(ids) => Ok(Json(ids)),
+        Err(reason) => Err(ApiError(StatusCode::BAD_REQUEST, reason)),
+    }
 }
 
 async fn unban(State(app): AppState, Path(persona): Path<String>) -> Result<StatusCode, ApiError> {

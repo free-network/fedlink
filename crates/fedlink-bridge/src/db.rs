@@ -32,6 +32,8 @@ pub struct Source {
     pub avatar: Option<String>,
     /// An account the admin turned off (spam): it posts nothing.
     pub disabled: bool,
+    /// Actor URIs this account also is (`alsoKnownAs`).
+    pub also_known_as: Vec<String>,
 }
 
 impl Source {
@@ -108,7 +110,7 @@ pub struct RemoteActor {
     pub url: Option<String>,
 }
 
-const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, contract, kind, enabled, private_key, public_key, last_sync, last_error, detected_kind, parent, author, persona, portal_outbox, avatar, disabled";
+const SOURCE_COLUMNS: &str = "name, display_name, summary, site, feed_path, owner_key, contract, kind, enabled, private_key, public_key, last_sync, last_error, detected_kind, parent, author, persona, portal_outbox, avatar, disabled, also_known_as";
 
 fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
     Ok(Source {
@@ -134,6 +136,10 @@ fn source_from_row(r: &sqlx::any::AnyRow) -> Result<Source, sqlx::Error> {
         persona: r.try_get("persona")?,
         avatar: r.try_get("avatar")?,
         disabled: r.try_get::<i64, _>("disabled")? != 0,
+        also_known_as: match r.try_get::<Option<String>, _>("also_known_as")? {
+            Some(j) => serde_json::from_str(&j).map_err(|e| sqlx::Error::Decode(e.into()))?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -572,6 +578,18 @@ impl Db {
             .collect::<Result<_, sqlx::Error>>()?)
     }
 
+    /// Sources that follow `actor` or asked to.
+    pub async fn sources_following_any(&self, actor: &str) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT source FROM following WHERE actor = $1")
+            .bind(actor)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| r.try_get("source"))
+            .collect::<Result<_, _>>()?)
+    }
+
     /// Sources that follow `actor` (and were accepted).
     pub async fn sources_following(&self, actor: &str) -> Result<Vec<String>> {
         let rows = sqlx::query("SELECT source FROM following WHERE actor = $1 AND accepted = 1")
@@ -787,6 +805,18 @@ impl Db {
                 .execute(&self.pool)
                 .await?;
         Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn set_aliases(&self, name: &str, aliases: &[String]) -> Result<()> {
+        let json = (!aliases.is_empty())
+            .then(|| serde_json::to_string(aliases))
+            .transpose()?;
+        sqlx::query("UPDATE sources SET also_known_as = $2 WHERE name = $1")
+            .bind(name)
+            .bind(json)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn set_avatar(&self, name: &str, avatar: Option<&str>) -> Result<()> {
@@ -1649,6 +1679,20 @@ mod tests {
         c.enabled = false;
         assert!(db.update_source(&c).await.unwrap());
         assert!(!db.source("a").await.unwrap().unwrap().config.enabled);
+
+        let aka = vec!["https://m/users/a".to_string()];
+        db.set_aliases("a", &aka).await.unwrap();
+        assert!(db.update_source(&c).await.unwrap(), "an update keeps them");
+        assert_eq!(db.source("a").await.unwrap().unwrap().also_known_as, aka);
+        db.set_aliases("a", &[]).await.unwrap();
+        assert!(
+            db.source("a")
+                .await
+                .unwrap()
+                .unwrap()
+                .also_known_as
+                .is_empty()
+        );
 
         db.inbox_add("a", "1", "https://x/1", 5, "{}")
             .await

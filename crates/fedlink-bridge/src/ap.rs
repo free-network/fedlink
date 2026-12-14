@@ -13,9 +13,12 @@ use activitypub_federation::activity_queue::queue_activity;
 use activitypub_federation::axum::inbox::{ActivityData, receive_activity};
 use activitypub_federation::axum::json::FederationJson;
 use activitypub_federation::fetch::object_id::ObjectId;
-use activitypub_federation::fetch::webfinger::{Webfinger, build_webfinger_response};
+use activitypub_federation::fetch::webfinger::{
+    Webfinger, build_webfinger_response, webfinger_resolve_actor,
+};
 use activitypub_federation::kinds::activity::{
-    AcceptType, AnnounceType, CreateType, DeleteType, FollowType, LikeType, UndoType, UpdateType,
+    AcceptType, AnnounceType, CreateType, DeleteType, FollowType, LikeType, MoveType, UndoType,
+    UpdateType,
 };
 use activitypub_federation::protocol::helpers::deserialize_one_or_many;
 use activitypub_federation::protocol::public_key::PublicKey;
@@ -39,6 +42,16 @@ use activitypub_federation::config::Data;
 
 pub const PUBLIC: &str = "https://www.w3.org/ns/activitystreams#Public";
 const CONTEXT: &str = "https://www.w3.org/ns/activitystreams";
+
+/// The `@context` of our actors: with the security vocabulary (`publicKey`)
+/// and `alsoKnownAs`, which is not in ActivityStreams.
+fn actor_context() -> Value {
+    json!([
+        CONTEXT,
+        "https://w3id.org/security/v1",
+        {"alsoKnownAs": {"@id": "as:alsoKnownAs", "@type": "@id"}}
+    ])
+}
 
 /// Handler error: anything, answered as 500 (or 404 via [`not_found`]).
 #[derive(Debug)]
@@ -265,6 +278,14 @@ pub fn follow_target(domain: &str, s: &str) -> Result<String, String> {
     Ok(s.to_owned())
 }
 
+/// The actors an `alsoKnownAs` names: one or a list, by id or inline.
+fn aliases(v: &Value) -> Vec<Url> {
+    match v {
+        Value::Array(a) => a.iter().filter_map(object_id).collect(),
+        other => object_id(other).into_iter().collect(),
+    }
+}
+
 /// The id of an object given inline or by reference.
 fn object_id(v: &Value) -> Option<Url> {
     match v {
@@ -309,6 +330,7 @@ pub fn instance_actor(domain: &str, private_key: &str, public_key: &str) -> DbAc
         avatar: None,
         icon: None,
         profile: None,
+        also_known_as: Vec::new(),
     }
 }
 
@@ -334,6 +356,9 @@ pub struct DbActor {
     pub icon: Option<String>,
     /// A remote account's profile page.
     pub profile: Option<String>,
+    /// Actors this one also is (`alsoKnownAs`): a local account's, or a
+    /// remote one's as just fetched (not stored).
+    pub also_known_as: Vec<Url>,
 }
 
 impl DbActor {
@@ -358,6 +383,11 @@ impl DbActor {
             avatar: s.avatar.clone(),
             icon: None,
             profile: None,
+            also_known_as: s
+                .also_known_as
+                .iter()
+                .filter_map(|u| Url::parse(u).ok())
+                .collect(),
         }
     }
 
@@ -401,6 +431,9 @@ pub struct Person {
     /// The profile page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     url: Option<Value>,
+    /// Kept loose, so an odd value does not refuse the actor (see [`aliases`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    also_known_as: Option<Value>,
     public_key: PublicKey,
 }
 
@@ -462,6 +495,7 @@ impl Object for DbActor {
             avatar: None,
             icon: a.avatar,
             profile: a.url,
+            also_known_as: Vec::new(),
         }))
     }
 
@@ -483,6 +517,7 @@ impl Object for DbActor {
                 .as_ref()
                 .map(|r| json!({"type": "Image", "url": crate::media::url(&data.domain, r)})),
             url: None,
+            also_known_as: (!self.also_known_as.is_empty()).then(|| json!(self.also_known_as)),
             public_key: self.public_key(),
         })
     }
@@ -516,6 +551,7 @@ impl Object for DbActor {
             avatar: None,
             icon: json.icon.as_ref().and_then(media_url),
             profile: json.url.as_ref().and_then(media_url),
+            also_known_as: json.also_known_as.as_ref().map(aliases).unwrap_or_default(),
         };
         data.db
             .upsert_actor(&db::RemoteActor {
@@ -672,7 +708,9 @@ pub async fn send(
     if inboxes.is_empty() {
         return Ok(());
     }
-    activity["@context"] = json!(CONTEXT);
+    if activity.get("@context").is_none() {
+        activity["@context"] = json!(CONTEXT);
+    }
     activity["actor"] = json!(from.id);
     let id = activity["id"]
         .as_str()
@@ -840,6 +878,76 @@ pub async fn send_follow(
     send(data, from, activity, vec![target.inbox.clone()]).await
 }
 
+/// A remote account by `user@host`, `@user@host` or actor URL.
+pub async fn resolve(data: &Ctx, target: &str) -> anyhow::Result<DbActor> {
+    if target.starts_with("https://") || target.starts_with("http://") {
+        return ObjectId::<DbActor>::parse(target)?
+            .dereference(data)
+            .await
+            .map_err(|e| e.0);
+    }
+    webfinger_resolve_actor::<Arc<App>, DbActor>(target.trim_start_matches('@'), data)
+        .await
+        .map_err(|e| e.0)
+}
+
+/// Most aliases an account has.
+const MAX_ALIASES: usize = 10;
+
+/// Sets the accounts account `name` also is (`alsoKnownAs`), given as
+/// `user@host` or actor URLs, and sends its followers the new profile. The
+/// actor ids, or why not (one does not resolve, too many).
+pub async fn set_aliases(
+    data: &Ctx,
+    name: &str,
+    aliases: &[String],
+) -> anyhow::Result<Result<Vec<String>, String>> {
+    if aliases.len() > MAX_ALIASES {
+        return Ok(Err(format!("at most {MAX_ALIASES} aliases")));
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for a in aliases {
+        let a = match follow_target(&data.domain, a) {
+            Ok(a) => a,
+            Err(e) => return Ok(Err(e)),
+        };
+        match resolve(data, &a).await {
+            Ok(actor) if !ids.contains(&actor.id.to_string()) => ids.push(actor.id.to_string()),
+            Ok(_) => {}
+            Err(e) => return Ok(Err(format!("{a}: {e:#}"))),
+        }
+    }
+    data.db.set_aliases(name, &ids).await?;
+    if let Some(s) = data.db.source(name).await?
+        && s.config.enabled
+        && s.is_account()
+    {
+        send_profile(data, &DbActor::local(&data.domain, &s)).await?;
+    }
+    Ok(Ok(ids))
+}
+
+/// `Update` of a local actor's profile, to its followers: their servers
+/// show the change without refetching.
+pub async fn send_profile(data: &Ctx, actor: &DbActor) -> anyhow::Result<()> {
+    let mut person = serde_json::to_value(actor.clone().into_json(data).await.map_err(|e| e.0)?)?;
+    person["@context"] = actor_context();
+    let activity = json!({
+        "@context": actor_context(),
+        "type": "Update",
+        "id": unique_url(&data.domain, &actor.key, "update"),
+        "to": [PUBLIC],
+        "object": person,
+    });
+    send(
+        data,
+        actor,
+        activity,
+        follower_inboxes(data, &actor.key).await?,
+    )
+    .await
+}
+
 // Receiving.
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -854,6 +962,7 @@ pub enum Incoming {
     Like(React<LikeType>),
     Announce(React<AnnounceType>),
     Delete(Delete),
+    Move(Move),
     /// Anything else is acknowledged and dropped.
     Other(Other),
 }
@@ -1349,6 +1458,68 @@ impl ActivityHandler for Delete {
     }
 }
 
+/// An account our accounts follow moved to `target`: they follow that one
+/// instead, if it names the old one in its `alsoKnownAs`.
+#[derive(Deserialize, Serialize, Debug)]
+pub struct Move {
+    id: Url,
+    actor: ObjectId<DbActor>,
+    #[serde(rename = "type")]
+    kind: MoveType,
+    object: Url,
+    target: ObjectId<DbActor>,
+}
+
+#[async_trait::async_trait]
+impl ActivityHandler for Move {
+    type DataType = Arc<App>;
+    type Error = Error;
+    fn id(&self) -> &Url {
+        &self.id
+    }
+    fn actor(&self) -> &Url {
+        self.actor.inner()
+    }
+    async fn verify(&self, _: &Ctx) -> Result<(), Error> {
+        verify_domains_match(&self.id, self.actor.inner())?;
+        if self.object != *self.actor.inner() {
+            return Err(bad_request("a Move of another account"));
+        }
+        Ok(())
+    }
+    async fn receive(self, data: &Ctx) -> Result<(), Error> {
+        let old = self.actor.inner();
+        let followers = data.db.sources_following_any(old.as_str()).await?;
+        if followers.is_empty() {
+            debug!("ignoring the move of {old}: nobody here follows it");
+            return Ok(());
+        }
+        // Fresh, as Mastodon does: the alias may be new.
+        let target = self.target.dereference_forced(data).await?;
+        if !target.also_known_as.contains(old) {
+            return Err(bad_request(format!(
+                "{} does not name {old} in alsoKnownAs",
+                target.id
+            )));
+        }
+        let old_actor = self.actor.dereference(data).await?;
+        for name in followers {
+            let Some(s) = data.db.source(&name).await?.filter(|s| s.is_account()) else {
+                continue;
+            };
+            let local = DbActor::local(&data.domain, &s);
+            if let Err(e) = send_follow(data, &local, &old_actor, true).await {
+                tracing::warn!(account = %name, "unfollowing {old} after its move: {e:#}");
+            }
+            data.db.remove_following(&name, old.as_str()).await?;
+            send_follow(data, &local, &target, false).await?;
+            data.db.add_following(&name, target.id.as_str()).await?;
+            tracing::info!(account = %name, "{old} moved: following {} now", target.id);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize, Serialize, Debug)]
 pub struct Other {
     id: Url,
@@ -1505,7 +1676,7 @@ async fn actor(
             .into_json(&data)
             .await?,
     )?;
-    person["@context"] = json!([CONTEXT, "https://w3id.org/security/v1"]);
+    person["@context"] = actor_context();
     Ok(FederationJson(person))
 }
 
@@ -1691,6 +1862,7 @@ mod tests {
             avatar: None,
             icon: media_url(&json!({"type": "Image", "url": "https://m.example/a.png"})),
             profile: Some("https://m.example/@a".into()),
+            also_known_as: Vec::new(),
         };
         let Inbound::Note {
             content,
@@ -1748,6 +1920,28 @@ mod tests {
     }
 
     #[test]
+    fn actors_name_their_aliases() {
+        let person = |aka: Value| {
+            serde_json::from_value::<Person>(json!({
+                "type": "Person", "id": "https://m.example/users/a", "preferredUsername": "a",
+                "inbox": "https://m.example/users/a/inbox",
+                "publicKey": {"id": "https://m.example/users/a#main-key",
+                    "owner": "https://m.example/users/a", "publicKeyPem": "k"},
+                "alsoKnownAs": aka,
+            }))
+            .unwrap()
+        };
+        let old = Url::parse("https://o.example/users/a").unwrap();
+        for aka in [json!(old), json!([old, 5]), json!([{"id": old}])] {
+            assert_eq!(
+                aliases(&person(aka).also_known_as.unwrap()),
+                std::slice::from_ref(&old)
+            );
+        }
+        assert!(aliases(&person(json!("not a url")).also_known_as.unwrap()).is_empty());
+    }
+
+    #[test]
     fn incoming_kinds() {
         let parse = |v: Value| serde_json::from_value::<Incoming>(v).unwrap();
         let actor = "https://r.example/u/a";
@@ -1779,7 +1973,14 @@ mod tests {
         ));
         assert!(matches!(
             parse(
-                json!({"id":"https://r.example/5","type":"Move","actor":actor,"object":"https://b/p"})
+                json!({"id":"https://r.example/5","type":"Move","actor":actor,"object":actor,
+                "target":"https://n.example/u/a"})
+            ),
+            Incoming::Move(_)
+        ));
+        assert!(matches!(
+            parse(
+                json!({"id":"https://r.example/6","type":"Block","actor":actor,"object":"https://b/u"})
             ),
             Incoming::Other(_)
         ));

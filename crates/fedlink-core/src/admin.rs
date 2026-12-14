@@ -102,6 +102,9 @@ pub struct AccountStatus {
     /// Turned off by the admin (spam): posts nothing, its posts withdrawn.
     #[serde(default)]
     pub disabled: bool,
+    /// Actor ids it also is (`alsoKnownAs`), see [`Aliases`].
+    #[serde(default)]
+    pub also_known_as: Vec<String>,
 }
 
 /// A source as the bridge sees it.
@@ -125,6 +128,18 @@ pub struct SourceStatus {
     /// The accounts of an extracted contract, group account first.
     #[serde(default)]
     pub accounts: Vec<AccountStatus>,
+    /// Actor ids its account also is (`alsoKnownAs`), see [`Aliases`].
+    #[serde(default)]
+    pub also_known_as: Vec<String>,
+}
+
+/// `PUT /api/accounts/<name>/aliases`: the accounts it also is, as
+/// `user@host` or actor URLs; the bridge resolves them to actor ids (the
+/// answer) and refuses with 400 when one does not resolve. An account named
+/// here may move its followers to this one. Empty clears the list.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Aliases {
+    pub aliases: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

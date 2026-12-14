@@ -11,8 +11,6 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use activitypub_federation::fetch::object_id::ObjectId;
-use activitypub_federation::fetch::webfinger::webfinger_resolve_actor;
 use anyhow::{Context, Result, anyhow};
 use chrono::Utc;
 use fedlink_core::{Command, Inbound, Log, OUTBOX, inbox_name, params, parse_key};
@@ -684,21 +682,8 @@ pub async fn publish(data: &Ctx, actor: &DbActor, w: Wanted) -> Result<Option<db
     Ok((kind == "Create").then_some(post))
 }
 
-/// `user@host`, `@user@host` or an actor URL.
-async fn resolve(data: &Ctx, target: &str) -> Result<DbActor> {
-    if target.starts_with("https://") || target.starts_with("http://") {
-        return ObjectId::<DbActor>::parse(target)?
-            .dereference(data)
-            .await
-            .map_err(|e| e.0);
-    }
-    webfinger_resolve_actor::<Arc<App>, DbActor>(target.trim_start_matches('@'), data)
-        .await
-        .map_err(|e| e.0)
-}
-
 async fn follow(data: &Ctx, from: &DbActor, target: &str, undo: bool) -> Result<()> {
-    let target = resolve(data, target).await?;
+    let target = ap::resolve(data, target).await?;
     ap::send_follow(data, from, &target, undo).await?;
     if undo {
         data.db

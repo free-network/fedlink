@@ -287,12 +287,12 @@ async fn main() -> Result<()> {
     tokio::spawn(sync::watch(app.clone(), poll));
     tokio::spawn(sync::publish_inboxes(app.clone()));
     if let Some(dir) = &app.portal {
-        tokio::spawn(portal::portal_loop(app.clone(), dir.clone()));
+        tokio::spawn(portal::portal_loop(federation.clone(), dir.clone()));
         tokio::spawn(portal::proof_loop(app.clone()));
     }
 
     let public = ap::router().layer(FederationMiddleware::new(federation.clone()));
-    let admin = admin::router(app.clone(), config.admin_ui.clone());
+    let admin = admin::router(federation.clone(), config.admin_ui.clone());
 
     let public_listener = tokio::net::TcpListener::bind(config.bind).await?;
     let admin_listener = tokio::net::TcpListener::bind(config.admin_bind).await?;
