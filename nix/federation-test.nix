@@ -345,5 +345,60 @@ pkgs.testers.runNixOSTest {
         "the like is taken back",
         lambda: api("GET", f"/v1/statuses/{hello['id']}")["favourites_count"] == 0,
     )
+
+    # Moves, as Mastodon's "Move to a different account" makes them: it checks
+    # that the target names the old account in alsoKnownAs, fetched fresh.
+    def rails(code):
+        mastodon.succeed("cat > /tmp/snippet.rb <<'RUBY'\n" + code + "\nRUBY")
+        return mastodon.succeed("chmod 644 /tmp/snippet.rb && /root/mastodon-rails /tmp/snippet.rb")
+
+    def move(old, new):
+        rails(
+            f"m = Account.find_local!('{old}').migrations.build(acct: '{new}')\n"
+            "m.save!\n"
+            "MoveService.new.call(m)"
+        )
+
+    with subtest("set up bob (followed by carol) and erin on Mastodon"):
+        for u in ["bob", "carol", "erin"]:
+            mastodon.succeed(f"mastodon-tootctl accounts create {u} --email={u}@example.com --confirmed")
+            mastodon.succeed(f"mastodon-tootctl accounts approve {u}")
+        rails("Account.find_local!('carol').follow!(Account.find_local!('bob'))")
+
+    def uri(user):
+        out = rails(f"puts 'URI=' + ActivityPub::TagManager.instance.uri_for(Account.find_local!('{user}'))")
+        return [l for l in out.splitlines() if l.startswith("URI=")][0][len("URI="):]
+
+    bob_uri, alice_uri, erin_uri = uri("bob"), uri("alice"), uri("erin")
+
+    bridge.succeed(
+        f"fedlink portal request --bridge {bridge_key} --app /root/app.key"
+        " '{\"op\":\"set_aliases\",\"handle\":\"@ada@bridge.test\",\"aliases\":[\"bob@mastodon.test\"]}'"
+    )
+    wait_for(
+        "ada names bob as an alias",
+        lambda: (ada_account() or {}).get("also_known_as") == [bob_uri],
+    )
+    bridge.succeed(
+        "curl -sSf -H 'Accept: application/activity+json' https://bridge.test/users/ada"
+        f" | jq -e '.alsoKnownAs == [\"{bob_uri}\"]'"
+    )
+    bridge.succeed("curl -sSf https://bridge.test/@ada | grep -q 'Also known as'")
+
+    move("bob", "ada@bridge.test")
+    wait_for(
+        "bob's follower carol follows ada after bob moved there",
+        lambda: (ada_account() or {}).get("followers") == 1,
+    )
+
+    # An account the bridge follows moves away: the bridge follows it there.
+    rails("Account.find_local!('erin').aliases.create!(acct: 'alice@mastodon.test')")
+    move("alice", "erin@mastodon.test")
+    wait_for(
+        "ada follows erin after alice moved there",
+        lambda: [f for f in (ada_account() or {}).get("following", [])
+                 if f["actor"] == erin_uri and f["accepted"]],
+    )
+    assert not any(f["actor"] == alice_uri for f in ada_account()["following"]), ada_account()
   '';
 }

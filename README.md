@@ -139,6 +139,14 @@ the bridge publishes a Freenet page where people get accounts themselves:
    and unfollows, 2000 followed accounts and 500 likes a day per account.
    The persona's responses list each account's `following` (accepted or
    not) and the last sync `error`.
+5. An owner names the accounts an account also is (`set_aliases`: `user@host`
+   or actor URLs; the admin does the same with
+   `PUT /api/accounts/<name>/aliases`). The bridge resolves them, serves them
+   as the actor's `alsoKnownAs`, shows them on the profile page and sends the
+   followers a profile `Update`. That is what Mastodon's "Move to a different
+   account" checks: the old account's followers then follow this one. When an
+   account the bridge's accounts follow moves (a `Move` whose target names it
+   in `alsoKnownAs`), they follow the new account instead.
 
 Apps other than the portal page (Radica) register their own app keys: the
 admin lists their app paths in `client_apps`, and the bridge keeps a meta
@@ -234,6 +242,9 @@ reach the Freenet inbox, that the bridge can follow back, and that deletes and
 unfollows work. Then a persona registers a device through a client app's meta
 contract, claims its author account, follows the Mastodon user, gets her post
 in its inbox, likes it, replies to it (she is notified) and unlikes it.
+Last, moves both ways: a Mastodon account moves its followers to the claimed
+account after it set the alias, and the claimed account follows the account a
+followed Mastodon user moved to.
 
 ### On one machine, without TLS
 
