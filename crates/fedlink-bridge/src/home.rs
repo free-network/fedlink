@@ -180,8 +180,8 @@ pub struct PostPreview {
     reposted_by: Option<Author>,
     /// Its own page (`/@user/posts/<id>`).
     link: String,
-    /// Who wrote it, where posts of several accounts are listed (a thread).
-    by: Option<Author>,
+    /// Who wrote it.
+    by: Author,
 }
 
 #[derive(Serialize)]
@@ -189,6 +189,8 @@ pub struct Author {
     name: String,
     handle: String,
     profile: String,
+    /// Its avatar's URL on this host.
+    avatar: Option<String>,
 }
 
 /// A post another one answers or quotes.
@@ -226,26 +228,20 @@ fn post_link(data: &Ctx, host: &str, name: &str, ap_id: &str) -> String {
 async fn author(data: &Ctx, host: &str, name: &str) -> Result<Author, Error> {
     let (user, account_host) = ap::account_host(&data.domain, name);
     let handle = ap::handle(&data.domain, name);
-    let display = data
-        .db
-        .source(name)
-        .await?
-        .and_then(|s| s.config.display_name);
+    let (display, avatar) = match data.db.source(name).await? {
+        Some(s) => (s.config.display_name, s.avatar),
+        None => (None, None),
+    };
     Ok(Author {
         name: display.unwrap_or_else(|| handle.clone()),
         profile: href(host, &account_host, &format!("/@{user}")),
+        avatar: avatar.as_deref().map(crate::media::path),
         handle,
     })
 }
 
 /// A post as the preview pages show it, seen from `host`.
-async fn preview(
-    data: &Ctx,
-    host: &str,
-    name: &str,
-    p: db::Post,
-    with_author: bool,
-) -> Result<PostPreview, Error> {
+async fn preview(data: &Ctx, host: &str, name: &str, p: db::Post) -> Result<PostPreview, Error> {
     let reply = match &p.in_reply_to {
         Some(r) => Some(reply_preview(data, host, r).await?),
         None => None,
@@ -253,11 +249,6 @@ async fn preview(
     let quote = match &p.quote {
         Some(q) => Some(reply_preview(data, host, q).await?),
         None => None,
-    };
-    let by = if with_author {
-        Some(author(data, host, name).await?)
-    } else {
-        None
     };
     Ok(PostPreview {
         content: ammonia::clean(&p.content),
@@ -274,7 +265,7 @@ async fn preview(
         reply,
         quote,
         reposted_by: None,
-        by,
+        by: author(data, host, name).await?,
     })
 }
 
@@ -413,9 +404,7 @@ pub async fn posts_api(
 ) -> Result<Json<Page<PostPreview>>, Error> {
     let source = ap::requested(&data, &headers, &user).await?;
     let host = ap::request_host(&headers, &data.domain);
-    Ok(Json(
-        feed(&data, host, &[source.config.name], q, false).await?,
-    ))
+    Ok(Json(feed(&data, host, &[source.config.name], q).await?))
 }
 
 /// `GET /api/preview/feed`: the posts of every account `host`'s start page
@@ -427,17 +416,15 @@ pub async fn feed_api(
 ) -> Result<Json<Page<PostPreview>>, Error> {
     let host = ap::request_host(&headers, &data.domain);
     let names = feed_accounts(&data, host).await?;
-    Ok(Json(feed(&data, host, &names, q, true).await?))
+    Ok(Json(feed(&data, host, &names, q).await?))
 }
 
-/// A page of the posts and boosts of the accounts `names`, newest first,
-/// their authors named when `with_author`.
+/// A page of the posts and boosts of the accounts `names`, newest first.
 async fn feed(
     data: &Ctx,
     host: &str,
     names: &[String],
     q: Cursor,
-    with_author: bool,
 ) -> Result<Page<PostPreview>, Error> {
     // Cursor: "published:key" of the last item shown: a post's id, or a
     // boost's `boost:<account>/<post>`.
@@ -474,7 +461,7 @@ async fn feed(
     let mut items = Vec::with_capacity(shown.len());
     for (_, key, item) in shown {
         match item {
-            Item::Post(n, p) => items.push(preview(data, host, &n, p, with_author).await?),
+            Item::Post(n, p) => items.push(preview(data, host, &n, p).await?),
             // The post shared, while it is up.
             Item::Boost(object) => {
                 let by = key
@@ -485,7 +472,7 @@ async fn feed(
                 if let Some((owner, p)) = data.db.post_by_ap_id(&object).await?
                     && !p.deleted
                 {
-                    let mut b = preview(data, host, &owner, p, true).await?;
+                    let mut b = preview(data, host, &owner, p).await?;
                     b.reposted_by = Some(author(data, host, &by).await?);
                     items.push(b);
                 }
@@ -601,7 +588,11 @@ async fn profile_page(
             .into_response());
     };
     let e = entry(&data, &source).await?;
-    let look = look(&data, &host).await?;
+    let mut look = look(&data, &host).await?;
+    look.title = Some(match &e.name {
+        Some(name) => format!("{name} ({})", e.handle),
+        None => e.handle.clone(),
+    });
     Ok(Html(shell(&host, &data.domain, &look, &profile_body(&e, tab))).into_response())
 }
 
@@ -636,10 +627,10 @@ pub async fn post_page(
             .into_response());
     };
     let replies = data.db.replies(&p.ap_id).await?;
-    let main = preview(&data, &host, &name, p, true).await?;
+    let main = preview(&data, &host, &name, p).await?;
     let mut shown = Vec::with_capacity(replies.len());
     for (n, r) in replies {
-        shown.push(preview(&data, &host, &n, r, true).await?);
+        shown.push(preview(&data, &host, &n, r).await?);
     }
     // Inside <script>: no "</" may end it early.
     let json = serde_json::to_string(&serde_json::json!({ "post": main, "replies": shown }))?
@@ -666,46 +657,42 @@ for (const r of DATA.replies) {{ r.reply = null; document.getElementById('replie
 
 fn profile_body(e: &Entry, tab: Tab) -> String {
     let user = esc(&e.user);
-    let title = match tab {
-        Tab::Posts => "Posts",
-        Tab::Followers => "Followers",
-        Tab::Following => "Following",
-        Tab::Likes => "Likes",
-    };
     let api = format!("/api/preview/{user}/{}", tab.slug());
+    let count = |n: i64, what: &str| format!("<strong>{n}</strong> {what}");
     let mut parts = vec![
-        (Tab::Posts, format!("{} posts", e.posts)),
-        (Tab::Followers, format!("{} followers", e.followers)),
+        (Tab::Posts, count(e.posts, "posts")),
+        (Tab::Following, count(e.following, "following")),
+        (Tab::Followers, count(e.followers, "followers")),
     ];
-    if e.following > 0 || tab == Tab::Following {
-        parts.push((Tab::Following, format!("{} following", e.following)));
-    }
     if e.likes || tab == Tab::Likes {
         parts.push((Tab::Likes, "likes".into()));
     }
     let tabs = parts
         .into_iter()
         .map(|(t, label)| {
-            if t == tab {
-                format!("<strong>{label}</strong>")
-            } else if t == Tab::Posts {
-                format!("<a href=\"/@{user}\">{label}</a>")
+            let current = if t == tab {
+                " aria-current=\"page\""
             } else {
-                format!("<a href=\"/@{user}/{}\">{label}</a>", t.slug())
-            }
+                ""
+            };
+            let below = if t == Tab::Posts {
+                String::new()
+            } else {
+                format!("/{}", t.slug())
+            };
+            format!("<a href=\"/@{user}{below}\"{current}>{label}</a>")
         })
-        .collect::<Vec<_>>()
-        .join(" · ");
+        .collect::<String>();
     format!(
-        r#"<section class="card"><div class="card-header"><div class="title">{avatar}<div><h2>{name}</h2><span class="muted">{handle}</span></div></div><span class="muted">{tabs}</span></div>{summary}{aliases}<p class="muted" style="margin:.5rem 0 0">Search <strong>{handle}</strong> in Mastodon or any fediverse app to follow it. <a href="/">All accounts</a></p></section>
-<section class="card"><div class="card-header"><h2>{title}</h2></div><ul class="list feed" id="items" data-api="{api}" data-kind="{kind}"></ul><div id="end" class="loading"><span class="spinner"></span>Loading…</div></section>
+        r#"<section class="card profile"><div class="banner"></div>{avatar}<h1>{name}</h1><span class="muted">{handle}</span>{summary}{aliases}<p class="muted">Search <strong>{handle}</strong> in Mastodon or any fediverse app to follow it. <a href="/">All accounts</a></p><nav class="counts">{tabs}</nav></section>
+<section class="card"><ul class="list feed" id="items" data-api="{api}" data-kind="{kind}"></ul><div id="end" class="loading"><span class="spinner"></span>Loading…</div></section>
 <script>{RENDER_JS}{SCROLL_JS}</script>"#,
         name = e.name.as_deref().map(esc).unwrap_or_else(|| user.clone()),
         handle = esc(&e.handle),
         summary = e
             .summary
             .as_deref()
-            .map(|s| format!("<div>{}</div>", ammonia::clean(s)))
+            .map(|s| format!("<div class=\"bio\">{}</div>", ammonia::clean(s)))
             .unwrap_or_default(),
         kind = tab.slug(),
         aliases = if e.also_known_as.is_empty() {
@@ -722,16 +709,22 @@ fn profile_body(e: &Entry, tab: Tab) -> String {
                     )
                 })
                 .collect();
-            format!(
-                r#"<p class="muted" style="margin:.5rem 0 0">Also known as {}</p>"#,
-                links.join(", ")
-            )
+            format!(r#"<p class="muted">Also known as {}</p>"#, links.join(", "))
         },
         avatar = e
             .avatar
             .as_deref()
-            .map(|r| format!(r#"<img class="avatar" src="/media/{}" alt="">"#, esc(r)))
-            .unwrap_or_default(),
+            .map(|r| {
+                let src = esc(&crate::media::path(r));
+                format!(r#"<img class="avatar" src="{src}" alt="">"#)
+            })
+            .unwrap_or_else(|| {
+                let initial = e.name.as_deref().unwrap_or(&e.user).chars().next();
+                format!(
+                    r#"<span class="avatar" aria-hidden="true">{}</span>"#,
+                    esc(&initial.map(String::from).unwrap_or_default())
+                )
+            }),
     )
 }
 
@@ -772,6 +765,12 @@ function quote(q) {
   }
   return box;
 }
+function avatar(by) {
+  if (!by.avatar) { const s = el('span', 'avatar', [...by.name.replace(/^@/, '')][0]); s.ariaHidden = 'true'; return s; }
+  const img = el('img', 'avatar');
+  img.src = by.avatar; img.alt = ''; img.loading = 'lazy';
+  return img;
+}
 function post(p) {
   const li = el('li'), body = el('div', 'post');
   if (p.reposted_by) {
@@ -780,12 +779,13 @@ function post(p) {
     r.append('\u{1F501} ', a, ' reposted');
     li.append(r);
   }
-  if (p.by) {
-    const who = el('div', 'by'), a = el('a', null, p.by.name);
-    a.href = p.by.profile;
-    who.append(a, ' ', el('span', 'muted', p.by.handle));
-    li.append(who);
-  }
+  const head = el('div', 'post-head'), who = el('div', 'by'), author = el('a', null, p.by.name);
+  author.href = p.by.profile;
+  who.append(author, el('span', 'muted', p.by.handle));
+  const when = el('a', 'muted', new Date(p.published * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }));
+  when.href = p.link;
+  head.append(avatar(p.by), who, when);
+  li.append(head);
   if (p.reply) li.append(reply(p.reply));
   body.innerHTML = p.content;
   if (p.images.length) {
@@ -803,13 +803,7 @@ function post(p) {
     body.append(quote(p.quote));
   }
   if (p.sensitive) { const d = el('details'); d.append(el('summary', null, 'Sensitive content'), body); li.append(d); } else li.append(body);
-  const meta = el('div', 'muted');
-  const when = new Date(p.published * 1000).toLocaleString();
-  const a = el('a', null, when);
-  a.href = p.link;
-  meta.append(a);
-  if (p.url) { const o = el('a', null, 'original'); o.href = p.url; o.rel = 'nofollow noopener'; meta.append(' \u00b7 ', o); }
-  li.append(meta);
+  if (p.url) { const o = el('a', 'muted', 'original'); o.href = p.url; o.rel = 'nofollow noopener'; li.append(o); }
   return li;
 }
 function liked(l) {
@@ -915,10 +909,15 @@ addEventListener('hashchange', tab); tab();
 </script>"##
         );
     }
+    let body = format!(
+        r#"<div class="hero"><h1>{}</h1><p>{}</p></div>
+{body}"#,
+        fedlink_core::brand::HEADLINE,
+        fedlink_core::brand::TAGLINE,
+    );
     shell(host, domain, look, &body)
 }
 
-/// The page around `body`: top bar, development warning, headline.
 /// What every page around its body shows besides the host.
 #[derive(Default)]
 struct Look {
@@ -926,6 +925,8 @@ struct Look {
     theme: Option<&'static str>,
     /// The portal on the visitor's own Freenet node, if the bridge has one.
     portal: Option<String>,
+    /// The page's title, if not the host.
+    title: Option<String>,
 }
 
 async fn look(data: &Ctx, host: &str) -> Result<Look, Error> {
@@ -947,9 +948,11 @@ async fn look(data: &Ctx, host: &str) -> Result<Look, Error> {
     Ok(Look {
         theme: (kind.as_deref() == Some(clover_extract::kinds::RADICA_LOG)).then_some("radica"),
         portal,
+        title: None,
     })
 }
 
+/// The page around `body`: top bar, development warning.
 fn shell(host: &str, domain: &str, look: &Look, body: &str) -> String {
     let context = if host == domain {
         String::new()
@@ -967,7 +970,7 @@ fn shell(host: &str, domain: &str, look: &Look, body: &str) -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>fedlink · {host}</title>
+<title>{title}</title>
 <link rel="icon" href="{favicon}">
 <style>{css}</style>
 </head>
@@ -975,14 +978,16 @@ fn shell(host: &str, domain: &str, look: &Look, body: &str) -> String {
 <header class="topbar"><span class="logo" aria-hidden="true">{logo}</span><span class="product">fedlink</span>{context}</header>
 <main class="page">
 {dev}
-<div class="hero"><h1>{headline}</h1><p>{tagline}</p></div>
 {body}
 <p class="muted">Powered by <a href="https://github.com/free-network/fedlink">fedlink</a>.{portal}</p>
 </main>
 </body>
 </html>
 "#,
-        host = esc(host),
+        title = esc(&look
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("fedlink · {host}"))),
         favicon = fedlink_core::brand::favicon(),
         // Built by the bridge from its own key: base58 only, nothing to escape.
         portal = look
@@ -999,8 +1004,6 @@ fn shell(host: &str, domain: &str, look: &Look, body: &str) -> String {
             .unwrap_or_default(),
         css = fedlink_core::brand::CSS,
         logo = fedlink_core::brand::LOGO_SVG,
-        headline = fedlink_core::brand::HEADLINE,
-        tagline = fedlink_core::brand::TAGLINE,
         dev = if fedlink_core::brand::is_dev_domain(domain) {
             format!(
                 r#"<div class="dev-warning" role="alert"><span class="icon" aria-hidden="true">!</span><div><strong>{}</strong>{}</div></div>"#,
@@ -1048,11 +1051,19 @@ mod tests {
         );
         assert!(moved.contains("Also known as <a href="));
         assert!(moved.contains("&lt;b&gt;") && !moved.contains("<b>"));
-        assert!(profile.contains(r#"src="/media/ref&quot;&gt;&lt;script&gt;""#));
+        assert!(profile.contains(r#"src="&#47;media&#47;ref&quot;&gt;&lt;script&gt;""#));
         assert!(
-            !profile.contains("following"),
-            "no tab while it follows no one"
+            profile.contains(r#"<a href="/@a" aria-current="page"><strong>1</strong> posts</a>"#)
         );
+        assert!(profile.contains("<strong>0</strong> following"));
+        let plain = profile_body(
+            &Entry {
+                avatar: None,
+                ..a.clone()
+            },
+            Tab::Posts,
+        );
+        assert!(plain.contains(r#"aria-hidden="true">&lt;</span>"#));
         let following = profile_body(
             &Entry {
                 following: 3,
@@ -1061,12 +1072,15 @@ mod tests {
             },
             Tab::Following,
         );
-        assert!(following.contains("<strong>3 following</strong>"));
+        assert!(following.contains(
+            r#"<a href="/@a/following" aria-current="page"><strong>3</strong> following</a>"#
+        ));
         assert!(following.contains(r#"<a href="/@a/likes">likes</a>"#));
         assert!(following.contains(r#"data-api="/api/preview/a/following""#));
         let look = Look {
             theme: None,
             portal: Some("http://127.0.0.1:7509/v1/contract/web/P/".into()),
+            title: None,
         };
         let html = render("b", "b", &look, &[a], &[("room.b".into(), None)], true);
         assert!(html.contains(r#"Configure your freenet fediverse connection <a href="http://127.0.0.1:7509/v1/contract/web/P/">here</a> (requires freenet)"#));
