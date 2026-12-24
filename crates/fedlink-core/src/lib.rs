@@ -228,6 +228,10 @@ pub struct Attachment {
     /// Alt text, as plain text (escape it before showing it as HTML).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Id of a contract whose state is a copy of the picture (perhaps
+    /// smaller), for apps that cannot load `url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<String>,
 }
 
 /// Parameters of shard `name` written by `writer`.
@@ -408,6 +412,7 @@ mod tests {
                 url: "https://r/m.png".into(),
                 media_type: Some("image/png".into()),
                 description: None,
+                contract: Some("9y6dAXDaEwWqQN2K7DrLk2HKLNumkymZXgMGqKoUCBYm".into()),
             }],
             published: Some(1_700_000_000),
         };
