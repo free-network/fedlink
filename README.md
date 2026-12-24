@@ -29,7 +29,8 @@ Readers skip log entries of a `type` they do not know, so new commands and
 inbox entries do not break older sites; new fields are optional. A `note`
 carries the sanitized HTML and, when the remote server gave them, its
 author's avatar and profile page, a content warning (`summary`) and
-`sensitive` flag, media `attachments` (URLs on the author's server), the
+`sensitive` flag, media `attachments` (URLs on the author's server, and for
+pictures the `contract` holding a copy, see [Things to know](#things-to-know)), the
 remote post it answers (`in_reply_to`) and when it was `published`.
 
 A shard's contract key follows from its writer's public key and its name, so
@@ -94,6 +95,8 @@ The bridge detects the kind, or you pick one when detection fails.
 
 `https://bridge.example.org/` is a homepage listing the accounts and
 subdomains; each subdomain's homepage lists its accounts.
+An account's page is `/@name`; its ActivityPub id (`/users/name`) sends browsers
+there and answers everyone else with JSON.
 
 Subdomains need wildcard DNS and a wildcard TLS certificate (`*.bridge.example.org`)
 on the reverse proxy, and the proxy must pass the `Host` header through.
@@ -340,6 +343,13 @@ fedlink post --key app.key --account ada.radica --in-reply-to NOTE_ID "<p>Hi</p>
   reports a change, or after an hour; the admin's "Sync now" reads them all.
 - **Images** of mirrored posts are served from `/media` and kept in the
   database once fetched; those no live post or avatar names are dropped.
+- **Pictures in followed accounts' public posts** are copied to Freenet, since
+  a Freenet app cannot load them from the author's server. Each goes, shrunk
+  to 768 KB if larger, into Radica's media contract
+  (`crates/fedlink-bridge/radica-media.wasm`), which the entry's attachment
+  names as `contract`. JPEG, PNG, GIF and WebP only, fetched over https from
+  public addresses. Freenet has no delete: when the author deletes the post its
+  entry goes, but the copy stays until nodes drop it.
 - **Turning an account back on** posts its withdrawn posts again, under new
   ids (servers refuse a deleted one).
 

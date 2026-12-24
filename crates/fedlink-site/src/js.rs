@@ -18,8 +18,8 @@ use crate::{Site, reactions};
 const TYPES: &str = r#"
 /** A remote account. `avatar` and `url` (its profile page) when the bridge knows them. */
 export interface Actor { id: string; handle: string; name?: string; avatar?: string; url?: string }
-/** A media file of a note, on its author's server. `description`: alt text, plain text. */
-export interface Attachment { url: string; media_type?: string; description?: string }
+/** A media file of a note, on its author's server. `description`: alt text, plain text. `contract`: id of a contract whose state is a copy of the picture. */
+export interface Attachment { url: string; media_type?: string; description?: string; contract?: string }
 /** What the bridge writes to an account's inbox. Readers skip entries of a `type` they do not know. */
 export type Inbound =
   | {

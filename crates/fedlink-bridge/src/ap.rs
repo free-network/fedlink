@@ -24,9 +24,10 @@ use activitypub_federation::protocol::helpers::deserialize_one_or_many;
 use activitypub_federation::protocol::public_key::PublicKey;
 use activitypub_federation::protocol::verification::verify_domains_match;
 use activitypub_federation::traits::{ActivityHandler, Actor, Object};
-use axum::extract::{Path, Query};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Path, Query, Request};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, TimeZone, Utc};
@@ -1154,6 +1155,16 @@ impl NoteIn {
         }
     }
 
+    /// Addressed to everyone (listed or not).
+    fn is_public(&self) -> bool {
+        let public = |v: &Value| matches!(v.as_str(), Some(PUBLIC | "as:Public" | "Public"));
+        // A list arrives as one `Value`, itself an array.
+        self.to
+            .iter()
+            .chain(&self.cc)
+            .any(|v| public(v) || v.as_array().is_some_and(|a| a.iter().any(public)))
+    }
+
     fn content(&self) -> String {
         ammonia::clean(self.content.as_deref().unwrap_or_default())
     }
@@ -1188,6 +1199,7 @@ impl NoteIn {
                         .get("name")
                         .and_then(Value::as_str)
                         .map(|n| n.chars().filter(|c| !c.is_control()).take(1500).collect()),
+                    contract: None,
                 })
             })
             .take(MAX_ATTACHMENTS)
@@ -1236,6 +1248,16 @@ impl<K> NoteActivity<K> {
     fn check(&self) -> Result<(), Error> {
         verify_domains_match(&self.id, self.actor.inner())?;
         verify_domains_match(&self.object.id, self.actor.inner())?;
+        Ok(())
+    }
+
+    /// Copies its pictures to Freenet when it is public and by an account one
+    /// of ours follows: a stranger's mention makes the bridge store nothing.
+    async fn copy_pictures(&self, data: &Ctx) -> Result<(), Error> {
+        let author = self.actor.inner().as_str();
+        if self.object.is_public() && !data.db.sources_following(author).await?.is_empty() {
+            crate::media_copy::spawn(Arc::clone(data), self.object.id.to_string());
+        }
         Ok(())
     }
 }
@@ -1295,7 +1317,7 @@ impl ActivityHandler for NoteActivity<CreateType> {
             let entry = self.object.inbound(&author, reply_to);
             add_inbound(data, &source, self.object.id.as_str(), entry).await?;
         }
-        Ok(())
+        self.copy_pictures(data).await
     }
 }
 
@@ -1338,13 +1360,15 @@ impl ActivityHandler for NoteActivity<UpdateType> {
                     *c = content.clone();
                     *s = sensitive;
                     *w = summary.clone();
-                    *a = attachments.clone();
+                    let old = std::mem::replace(a, attachments.clone());
+                    crate::media_copy::keep_copies(&old, a);
                 }
                 serde_json::to_string(&entry).ok()
             })
             .await?;
         if changed {
             data.inbox_changed.notify_one();
+            self.copy_pictures(data).await?;
         }
         Ok(())
     }
@@ -1565,7 +1589,14 @@ async fn add_inbound(data: &Ctx, source: &str, ap: &str, entry: Inbound) -> Resu
 // HTTP.
 
 pub fn router() -> Router {
+    // ActivityPub ids that have a page: a browser is sent there.
+    let with_page = Router::new()
+        .route("/users/:name", get(actor))
+        .route("/users/:name/followers", get(followers))
+        .route("/users/:name/posts/:id", get(note))
+        .route_layer(middleware::from_fn(pages_for_browsers));
     Router::new()
+        .merge(with_page)
         .route("/", get(crate::home::page))
         .route("/:user", get(crate::home::profile))
         .route("/:user/followers", get(crate::home::followers))
@@ -1585,13 +1616,38 @@ pub fn router() -> Router {
         .route("/api/preview/:user/likes", get(crate::home::likes_api))
         .route("/.well-known/webfinger", get(webfinger))
         .route("/actor", get(instance))
-        .route("/users/:name", get(actor))
         .route("/users/:name/inbox", post(inbox))
         .route("/inbox", post(inbox))
         .route("/users/:name/outbox", get(outbox))
-        .route("/users/:name/followers", get(followers))
-        .route("/users/:name/posts/:id", get(note))
         .route("/media/:ref", get(crate::media::serve))
+}
+
+/// Sends browsers from an ActivityPub id to its page (`/users/ada…` to
+/// `/@ada…`), as Mastodon does; everyone else gets the JSON.
+async fn pages_for_browsers(req: Request, next: Next) -> Response {
+    let mut res = match page_path(req.headers(), req.uri().path()) {
+        Some(page) => Redirect::to(&page).into_response(),
+        None => next.run(req).await,
+    };
+    // A cache must not serve one kind of client the other's answer.
+    res.headers_mut()
+        .append(header::VARY, HeaderValue::from_static("accept"));
+    res
+}
+
+/// The page for `path`, if the client asks for HTML and not for any JSON.
+fn page_path(headers: &HeaderMap, path: &str) -> Option<String> {
+    let accepts = |what: &str| {
+        headers
+            .get_all(header::ACCEPT)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.to_ascii_lowercase().contains(what))
+    };
+    if !accepts("text/html") || accepts("json") {
+        return None;
+    }
+    path.strip_prefix("/users/").map(|rest| format!("/@{rest}"))
 }
 
 /// An enabled account (not an extracted contract's own row).
@@ -1739,6 +1795,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn browsers_get_pages() {
+        let page = |accept: Option<&'static str>, path| {
+            let mut h = HeaderMap::new();
+            if let Some(a) = accept {
+                h.insert(header::ACCEPT, HeaderValue::from_static(a));
+            }
+            page_path(&h, path)
+        };
+        let browser = Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+        assert_eq!(page(browser, "/users/ada").as_deref(), Some("/@ada"));
+        assert_eq!(
+            page(browser, "/users/ada/posts/1").as_deref(),
+            Some("/@ada/posts/1")
+        );
+        for json in [
+            None,
+            Some("*/*"),
+            Some("application/activity+json"),
+            Some("application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\""),
+            // Mastodon's own fetches.
+            Some("application/activity+json, application/ld+json, text/html;q=0.1"),
+        ] {
+            assert_eq!(page(json, "/users/ada"), None, "{json:?}");
+        }
+    }
+
+    #[test]
     fn mention_tags_from_links() {
         let html = r#"<p><span class="h-card"><a href="https://r.b/@ada" class="u-url mention">@<span>ada</span></a></span> and <a href="https://x.org/">x</a></p>"#;
         assert_eq!(
@@ -1837,6 +1920,8 @@ mod tests {
             "content": "<p>hi</p><script>x</script>",
             "published": "2026-12-13T10:00:00Z",
             "inReplyTo": "https://o.example/n/0",
+            "to": "https://m.example/users/a/followers",
+            "cc": [PUBLIC],
             "sensitive": true,
             "summary": "<b>spoiler</b> & more",
             "attachment": [
@@ -1846,6 +1931,7 @@ mod tests {
             ]
         }))
         .unwrap();
+        assert!(note.is_public(), "unlisted counts");
         let author = DbActor {
             id: Url::parse("https://m.example/users/a").unwrap(),
             key: String::new(),
@@ -1893,11 +1979,13 @@ mod tests {
                     url: "https://m.example/m.png".into(),
                     media_type: Some("image/png".into()),
                     description: Some("a <cat>".into()),
+                    contract: None,
                 },
                 fedlink_core::Attachment {
                     url: "https://m.example/v.mp4".into(),
                     media_type: None,
                     description: None,
+                    contract: None,
                 },
             ]
         );
@@ -1917,6 +2005,7 @@ mod tests {
         }))
         .unwrap();
         assert!(odd.attachments().is_empty());
+        assert!(!odd.is_public());
     }
 
     #[test]
