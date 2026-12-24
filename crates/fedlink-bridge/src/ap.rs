@@ -24,9 +24,10 @@ use activitypub_federation::protocol::helpers::deserialize_one_or_many;
 use activitypub_federation::protocol::public_key::PublicKey;
 use activitypub_federation::protocol::verification::verify_domains_match;
 use activitypub_federation::traits::{ActivityHandler, Actor, Object};
-use axum::extract::{Path, Query};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Path, Query, Request};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, TimeZone, Utc};
@@ -1565,7 +1566,14 @@ async fn add_inbound(data: &Ctx, source: &str, ap: &str, entry: Inbound) -> Resu
 // HTTP.
 
 pub fn router() -> Router {
+    // ActivityPub ids that have a page: a browser is sent there.
+    let with_page = Router::new()
+        .route("/users/:name", get(actor))
+        .route("/users/:name/followers", get(followers))
+        .route("/users/:name/posts/:id", get(note))
+        .route_layer(middleware::from_fn(pages_for_browsers));
     Router::new()
+        .merge(with_page)
         .route("/", get(crate::home::page))
         .route("/:user", get(crate::home::profile))
         .route("/:user/followers", get(crate::home::followers))
@@ -1585,13 +1593,38 @@ pub fn router() -> Router {
         .route("/api/preview/:user/likes", get(crate::home::likes_api))
         .route("/.well-known/webfinger", get(webfinger))
         .route("/actor", get(instance))
-        .route("/users/:name", get(actor))
         .route("/users/:name/inbox", post(inbox))
         .route("/inbox", post(inbox))
         .route("/users/:name/outbox", get(outbox))
-        .route("/users/:name/followers", get(followers))
-        .route("/users/:name/posts/:id", get(note))
         .route("/media/:ref", get(crate::media::serve))
+}
+
+/// Sends browsers from an ActivityPub id to its page (`/users/ada…` to
+/// `/@ada…`), as Mastodon does; everyone else gets the JSON.
+async fn pages_for_browsers(req: Request, next: Next) -> Response {
+    let mut res = match page_path(req.headers(), req.uri().path()) {
+        Some(page) => Redirect::to(&page).into_response(),
+        None => next.run(req).await,
+    };
+    // A cache must not serve one kind of client the other's answer.
+    res.headers_mut()
+        .append(header::VARY, HeaderValue::from_static("accept"));
+    res
+}
+
+/// The page for `path`, if the client asks for HTML and not for any JSON.
+fn page_path(headers: &HeaderMap, path: &str) -> Option<String> {
+    let accepts = |what: &str| {
+        headers
+            .get_all(header::ACCEPT)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.to_ascii_lowercase().contains(what))
+    };
+    if !accepts("text/html") || accepts("json") {
+        return None;
+    }
+    path.strip_prefix("/users/").map(|rest| format!("/@{rest}"))
 }
 
 /// An enabled account (not an extracted contract's own row).
@@ -1737,6 +1770,33 @@ async fn note(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browsers_get_pages() {
+        let page = |accept: Option<&'static str>, path| {
+            let mut h = HeaderMap::new();
+            if let Some(a) = accept {
+                h.insert(header::ACCEPT, HeaderValue::from_static(a));
+            }
+            page_path(&h, path)
+        };
+        let browser = Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+        assert_eq!(page(browser, "/users/ada").as_deref(), Some("/@ada"));
+        assert_eq!(
+            page(browser, "/users/ada/posts/1").as_deref(),
+            Some("/@ada/posts/1")
+        );
+        for json in [
+            None,
+            Some("*/*"),
+            Some("application/activity+json"),
+            Some("application/ld+json; profile=\"https://www.w3.org/ns/activitystreams\""),
+            // Mastodon's own fetches.
+            Some("application/activity+json, application/ld+json, text/html;q=0.1"),
+        ] {
+            assert_eq!(page(json, "/users/ada"), None, "{json:?}");
+        }
+    }
 
     #[test]
     fn mention_tags_from_links() {

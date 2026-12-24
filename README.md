@@ -94,6 +94,8 @@ The bridge detects the kind, or you pick one when detection fails.
 
 `https://bridge.example.org/` is a homepage listing the accounts and
 subdomains; each subdomain's homepage lists its accounts.
+An account's page is `/@name`; its ActivityPub id (`/users/name`) sends browsers
+there and answers everyone else with JSON.
 
 Subdomains need wildcard DNS and a wildcard TLS certificate (`*.bridge.example.org`)
 on the reverse proxy, and the proxy must pass the `Host` header through.
