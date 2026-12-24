@@ -7,6 +7,7 @@ mod db;
 mod extract;
 mod home;
 mod media;
+mod media_copy;
 mod moderation;
 mod portal;
 mod probe;

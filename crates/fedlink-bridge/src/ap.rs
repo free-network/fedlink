@@ -1154,6 +1154,16 @@ impl NoteIn {
         }
     }
 
+    /// Addressed to everyone (listed or not).
+    fn is_public(&self) -> bool {
+        let public = |v: &Value| matches!(v.as_str(), Some(PUBLIC | "as:Public" | "Public"));
+        // A list arrives as one `Value`, itself an array.
+        self.to
+            .iter()
+            .chain(&self.cc)
+            .any(|v| public(v) || v.as_array().is_some_and(|a| a.iter().any(public)))
+    }
+
     fn content(&self) -> String {
         ammonia::clean(self.content.as_deref().unwrap_or_default())
     }
@@ -1188,6 +1198,7 @@ impl NoteIn {
                         .get("name")
                         .and_then(Value::as_str)
                         .map(|n| n.chars().filter(|c| !c.is_control()).take(1500).collect()),
+                    contract: None,
                 })
             })
             .take(MAX_ATTACHMENTS)
@@ -1236,6 +1247,16 @@ impl<K> NoteActivity<K> {
     fn check(&self) -> Result<(), Error> {
         verify_domains_match(&self.id, self.actor.inner())?;
         verify_domains_match(&self.object.id, self.actor.inner())?;
+        Ok(())
+    }
+
+    /// Copies its pictures to Freenet when it is public and by an account one
+    /// of ours follows: a stranger's mention makes the bridge store nothing.
+    async fn copy_pictures(&self, data: &Ctx) -> Result<(), Error> {
+        let author = self.actor.inner().as_str();
+        if self.object.is_public() && !data.db.sources_following(author).await?.is_empty() {
+            crate::media_copy::spawn(Arc::clone(data), self.object.id.to_string());
+        }
         Ok(())
     }
 }
@@ -1295,7 +1316,7 @@ impl ActivityHandler for NoteActivity<CreateType> {
             let entry = self.object.inbound(&author, reply_to);
             add_inbound(data, &source, self.object.id.as_str(), entry).await?;
         }
-        Ok(())
+        self.copy_pictures(data).await
     }
 }
 
@@ -1338,13 +1359,15 @@ impl ActivityHandler for NoteActivity<UpdateType> {
                     *c = content.clone();
                     *s = sensitive;
                     *w = summary.clone();
-                    *a = attachments.clone();
+                    let old = std::mem::replace(a, attachments.clone());
+                    crate::media_copy::keep_copies(&old, a);
                 }
                 serde_json::to_string(&entry).ok()
             })
             .await?;
         if changed {
             data.inbox_changed.notify_one();
+            self.copy_pictures(data).await?;
         }
         Ok(())
     }
@@ -1837,6 +1860,8 @@ mod tests {
             "content": "<p>hi</p><script>x</script>",
             "published": "2026-12-13T10:00:00Z",
             "inReplyTo": "https://o.example/n/0",
+            "to": "https://m.example/users/a/followers",
+            "cc": [PUBLIC],
             "sensitive": true,
             "summary": "<b>spoiler</b> & more",
             "attachment": [
@@ -1846,6 +1871,7 @@ mod tests {
             ]
         }))
         .unwrap();
+        assert!(note.is_public(), "unlisted counts");
         let author = DbActor {
             id: Url::parse("https://m.example/users/a").unwrap(),
             key: String::new(),
@@ -1893,11 +1919,13 @@ mod tests {
                     url: "https://m.example/m.png".into(),
                     media_type: Some("image/png".into()),
                     description: Some("a <cat>".into()),
+                    contract: None,
                 },
                 fedlink_core::Attachment {
                     url: "https://m.example/v.mp4".into(),
                     media_type: None,
                     description: None,
+                    contract: None,
                 },
             ]
         );
@@ -1917,6 +1945,7 @@ mod tests {
         }))
         .unwrap();
         assert!(odd.attachments().is_empty());
+        assert!(!odd.is_public());
     }
 
     #[test]
