@@ -423,7 +423,7 @@ async fn carry_out(
                         continue;
                     }
                     match reply_content(data, name, &id, content, in_reply_to.as_deref()).await {
-                        Ok(content) => asked.wanted.push(Wanted {
+                        Ok((content, in_reply_to)) => asked.wanted.push(Wanted {
                             post: id,
                             content,
                             url: None,
@@ -523,9 +523,10 @@ async fn follow_limit(data: &Ctx, name: &str, undo: bool) -> Result<Option<Strin
     Ok(None)
 }
 
-/// The HTML an outbox post `id` publishes: as written, or, for a reply to
-/// another server's post not published yet, after a mention of that post's
-/// author (who then hears of it, as with any reply on the fediverse).
+/// The HTML an outbox post `id` publishes and the id of the post it answers:
+/// as written, or, for a reply to another server's post not published yet,
+/// after a mention of that post's author (who then hears of it, as with any
+/// reply on the fediverse), whose web address is replaced by its id.
 /// Published replies keep what they went out with.
 async fn reply_content(
     data: &Ctx,
@@ -533,22 +534,25 @@ async fn reply_content(
     id: &str,
     content: String,
     in_reply_to: Option<&str>,
-) -> Result<String> {
-    let Some(parent) = in_reply_to else {
-        return Ok(content);
+) -> Result<(String, Option<String>)> {
+    let Some(given) = in_reply_to else {
+        return Ok((content, None));
     };
-    let parent = url::Url::parse(parent).map_err(|e| anyhow!("{parent}: not a URL ({e})"))?;
+    let parent = url::Url::parse(given).map_err(|e| anyhow!("{given}: not a URL ({e})"))?;
     if ap::local_name(&data.domain, &parent).is_some() {
-        return Ok(content);
+        return Ok((content, Some(given.to_owned())));
     }
     let parent = ap::remote_url(&data.domain, parent.as_str()).map_err(|e| anyhow!(e))?;
     if let Some(p) = data.db.post(name, id).await?
         && !p.deleted
     {
-        return Ok(p.content);
+        return Ok((p.content, p.in_reply_to));
     }
-    let author = ap::note_author(data, &parent).await?;
-    Ok(mention(&author.handle, author.id.scheme(), &content))
+    let (parent, author) = ap::remote_note(data, &parent).await?;
+    Ok((
+        mention(&author.handle, author.id.scheme(), &content),
+        Some(parent.into()),
+    ))
 }
 
 /// `content` after a mention of `handle` (`@user@host`, on a server
