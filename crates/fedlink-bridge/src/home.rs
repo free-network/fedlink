@@ -843,6 +843,72 @@ async function more() {
 new IntersectionObserver(e => { if (e[0].isIntersecting) more(); }).observe(end);
 "#;
 
+#[derive(Deserialize)]
+pub struct InteractQuery {
+    uri: String,
+}
+
+/// `GET /authorize_interaction?uri=`: where another server sends someone who
+/// typed their handle here to answer a post or follow an account. The bridge
+/// holds no sessions: the page passes `uri` on to the client apps on the
+/// visitor's own Freenet node, as `#fedi=<uri>`.
+pub async fn interact(
+    Query(q): Query<InteractQuery>,
+    headers: HeaderMap,
+    data: Ctx,
+) -> Result<Response, Error> {
+    let host = ap::request_host(&headers, &data.domain).to_owned();
+    let look = look(&data, &host).await?;
+    // Checked as the outbox command it becomes.
+    let target = q.uri.trim().trim_start_matches("acct:");
+    let (status, body) = match ap::follow_target(&data.domain, target) {
+        Ok(target) => (
+            StatusCode::OK,
+            interact_body(&target, &data.client_apps, look.theme),
+        ),
+        Err(_) => (
+            StatusCode::BAD_REQUEST,
+            "<section class=\"card\"><p class=\"muted\" style=\"margin:0\">That is not the address of a post or an account on another server.</p></section>".into(),
+        ),
+    };
+    Ok((status, Html(shell(&host, &data.domain, &look, &body))).into_response())
+}
+
+fn interact_body(target: &str, apps: &[String], theme: Option<&str>) -> String {
+    let shown = esc(target);
+    let fragment: String = url::form_urlencoded::byte_serialize(target.as_bytes()).collect();
+    let name = if theme == Some("radica") {
+        "Radica"
+    } else {
+        "your app"
+    };
+    let links: String = apps
+        .iter()
+        .map(|path| {
+            // Checked at start (`portal::valid_app_path`): nothing to escape.
+            let link = format!("http://127.0.0.1:7509{path}#fedi={fragment}");
+            // Only its id tells one app from another.
+            let which = if apps.len() > 1 {
+                let id = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                format!(" ({}…)", id.chars().take(8).collect::<String>())
+            } else {
+                String::new()
+            };
+            format!("<p><a href=\"{link}\"><strong>Continue in {name}{which}</strong></a></p>")
+        })
+        .collect();
+    let next = if links.is_empty() {
+        "<p>No app on this bridge can open it from here.</p>".to_owned()
+    } else {
+        format!(
+            "{links}<p class=\"muted\" style=\"margin:0\">This opens the app on your own Freenet node, which must be running on this device. Nothing is sent until you confirm it there.</p>"
+        )
+    };
+    format!(
+        "<section class=\"card\"><div class=\"card-header\"><h2>Reply or follow from Freenet</h2></div><p style=\"overflow-wrap:anywhere\">{shown}</p>{next}</section>"
+    )
+}
+
 fn esc(s: &str) -> String {
     ammonia::clean_text(s)
 }
@@ -1024,6 +1090,23 @@ mod tests {
     fn excerpts() {
         assert_eq!(excerpt("<p>a &amp; <b>b</b></p>\n<p>c</p>", 140), "a & b c");
         assert_eq!(excerpt("<p>abcdef</p>", 3), "abc…");
+    }
+
+    #[test]
+    fn interactions_go_to_the_apps() {
+        let radica = "/v1/contract/web/R/".to_owned();
+        let html = interact_body(
+            "https://m.example/@a/1?x=\"&y",
+            std::slice::from_ref(&radica),
+            Some("radica"),
+        );
+        assert!(html.contains(
+            r#"<a href="http://127.0.0.1:7509/v1/contract/web/R/#fedi=https%3A%2F%2Fm.example%2F%40a%2F1%3Fx%3D%22%26y"><strong>Continue in Radica</strong>"#
+        ));
+        assert!(!html.contains("x=\""));
+        let two = interact_body("a@b.example", &[radica, "/v1/contract/web/S/".into()], None);
+        assert!(two.contains("Continue in your app (R…)") && two.contains("(S…)"));
+        assert!(interact_body("a@b.example", &[], None).contains("No app on this bridge"));
     }
 
     #[test]
