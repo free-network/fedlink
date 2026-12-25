@@ -91,7 +91,7 @@ pub fn metas(app: &App) -> Vec<Meta> {
         params: a.meta_params,
         id: a.meta,
     }];
-    for path in &app.client_apps {
+    for crate::ClientApp { path, .. } in &app.client_apps {
         let params = meta_params(&bridge, path);
         out.push(Meta {
             app: Some(path.clone()),

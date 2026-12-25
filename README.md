@@ -162,8 +162,10 @@ the command line.
 
 ```toml
 # fedlink.toml
-client_apps = ["/v1/contract/web/<Radica's web app id>/"]
+client_apps = [{ name = "Radica", path = "/v1/contract/web/<Radica's web app id>/" }]
 ```
+
+`name` is what the page below calls the app; a plain path works too ("your app").
 
 Someone who types their bridged handle into Mastodon's "sign in to continue"
 dialog is sent to `/authorize_interaction?uri=…`, which WebFinger names
@@ -271,7 +273,7 @@ node = "ws://127.0.0.1:7611/v1/contract/command?encodingProtocol=native"   # a `
 portal = "/tmp/fedlink-test/portal"  # any directory with an index.html runs the portal loop
 poll_secs = 10
 debug = true
-client_apps = ["/v1/contract/web/<the test Radica's id>/"]
+client_apps = [{ name = "Radica", path = "/v1/contract/web/<the test Radica's id>/" }]
 ```
 
 Extractor subdomains are `<source>.localhost:8180` (glibc resolves

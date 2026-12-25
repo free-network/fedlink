@@ -864,7 +864,7 @@ pub async fn interact(
     let (status, body) = match ap::follow_target(&data.domain, target) {
         Ok(target) => (
             StatusCode::OK,
-            interact_body(&target, &data.client_apps, look.theme),
+            interact_body(&target, &data.client_apps),
         ),
         Err(_) => (
             StatusCode::BAD_REQUEST,
@@ -874,27 +874,24 @@ pub async fn interact(
     Ok((status, Html(shell(&host, &data.domain, &look, &body))).into_response())
 }
 
-fn interact_body(target: &str, apps: &[String], theme: Option<&str>) -> String {
+fn interact_body(target: &str, apps: &[crate::ClientApp]) -> String {
     let shown = esc(target);
     let fragment: String = url::form_urlencoded::byte_serialize(target.as_bytes()).collect();
-    let name = if theme == Some("radica") {
-        "Radica"
-    } else {
-        "your app"
-    };
     let links: String = apps
         .iter()
-        .map(|path| {
+        .map(|crate::ClientApp { name, path }| {
             // Checked at start (`portal::valid_app_path`): nothing to escape.
             let link = format!("http://127.0.0.1:7509{path}#fedi={fragment}");
-            // Only its id tells one app from another.
-            let which = if apps.len() > 1 {
-                let id = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-                format!(" ({}…)", id.chars().take(8).collect::<String>())
-            } else {
-                String::new()
+            let name = match name {
+                Some(name) => esc(name),
+                // Only its id tells one unnamed app from another.
+                None if apps.len() > 1 => {
+                    let id = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                    format!("your app ({}…)", id.chars().take(8).collect::<String>())
+                }
+                None => "your app".into(),
             };
-            format!("<p><a href=\"{link}\"><strong>Continue in {name}{which}</strong></a></p>")
+            format!("<p><a href=\"{link}\"><strong>Continue in {name}</strong></a></p>")
         })
         .collect();
     let next = if links.is_empty() {
@@ -1094,19 +1091,27 @@ mod tests {
 
     #[test]
     fn interactions_go_to_the_apps() {
-        let radica = "/v1/contract/web/R/".to_owned();
+        let app = |name: Option<&str>, path: &str| crate::ClientApp {
+            name: name.map(Into::into),
+            path: path.into(),
+        };
+        let radica = app(Some("Radica"), "/v1/contract/web/R/");
+        let unnamed = app(None, "/v1/contract/web/S/");
         let html = interact_body(
             "https://m.example/@a/1?x=\"&y",
             std::slice::from_ref(&radica),
-            Some("radica"),
         );
         assert!(html.contains(
             r#"<a href="http://127.0.0.1:7509/v1/contract/web/R/#fedi=https%3A%2F%2Fm.example%2F%40a%2F1%3Fx%3D%22%26y"><strong>Continue in Radica</strong>"#
         ));
         assert!(!html.contains("x=\""));
-        let two = interact_body("a@b.example", &[radica, "/v1/contract/web/S/".into()], None);
-        assert!(two.contains("Continue in your app (R…)") && two.contains("(S…)"));
-        assert!(interact_body("a@b.example", &[], None).contains("No app on this bridge"));
+        let one = interact_body("a@b.example", std::slice::from_ref(&unnamed));
+        assert!(one.contains("Continue in your app<"));
+        let two = interact_body("a@b.example", &[radica, unnamed]);
+        assert!(two.contains("Continue in Radica<") && two.contains("Continue in your app (S…)<"));
+        let odd = interact_body("a@b.example", &[app(Some("<b>"), "/v1/contract/web/R/")]);
+        assert!(!odd.contains("<b>"));
+        assert!(interact_body("a@b.example", &[]).contains("No app on this bridge"));
     }
 
     #[test]

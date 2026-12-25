@@ -84,9 +84,42 @@ struct Config {
     /// Apps besides the portal page whose personas register with the
     /// bridge, by app path (`/v1/contract/web/<id>/`, e.g. Radica's): the
     /// bridge keeps a meta contract for each, admitting sign-in
-    /// certificates for that app.
+    /// certificates for that app. Each a path, or `{ name, path }`.
     #[serde(default)]
-    client_apps: Vec<String>,
+    client_apps: Vec<ClientApp>,
+}
+
+/// An entry of `client_apps`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(from = "ClientAppEntry")]
+pub struct ClientApp {
+    /// What pages call the app.
+    pub name: Option<String>,
+    /// `/v1/contract/web/<id>/`
+    pub path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "expected an app path or { name = \"…\", path = \"…\" }"
+)]
+enum ClientAppEntry {
+    Path(String),
+    Named { name: String, path: String },
+}
+
+impl From<ClientAppEntry> for ClientApp {
+    fn from(entry: ClientAppEntry) -> Self {
+        match entry {
+            ClientAppEntry::Path(path) => Self { name: None, path },
+            ClientAppEntry::Named { name, path } => Self {
+                name: Some(name),
+                path,
+            },
+        }
+    }
 }
 
 fn default_bind() -> SocketAddr {
@@ -125,8 +158,8 @@ pub struct App {
     pub inbox_changed: Notify,
     /// The bridge's own actor (`ap::instance_url`), which signs its fetches.
     pub instance: ap::DbActor,
-    /// App paths of client apps with a meta contract of their own (`portal::metas`).
-    pub client_apps: Vec<String>,
+    /// Client apps with a meta contract of their own (`portal::metas`).
+    pub client_apps: Vec<ClientApp>,
     /// The portal's built files, if the bridge publishes a portal.
     pub portal: Option<PathBuf>,
     /// Automatic moderation, when `[moderation]` is configured.
@@ -234,12 +267,13 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if let Some(p) = config
-        .client_apps
-        .iter()
-        .find(|p| !portal::valid_app_path(p))
-    {
-        bail!("client_apps: {p} is not an app path (/v1/contract/web/<id>/)");
+    for ClientApp { name, path } in &config.client_apps {
+        if !portal::valid_app_path(path) {
+            bail!("client_apps: {path} is not an app path (/v1/contract/web/<id>/)");
+        }
+        if name.as_ref().is_some_and(|n| n.trim().is_empty()) {
+            bail!("client_apps: {path} has an empty name");
+        }
     }
     if !config.admin_bind.ip().is_loopback() {
         bail!("admin_bind must be a loopback address: the admin API has no authentication");
@@ -316,4 +350,36 @@ async fn main() -> Result<()> {
         },
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_apps_are_paths_or_named() {
+        let config: Config = toml::from_str(
+            r#"
+            domain = "b.example"
+            client_apps = ["/v1/contract/web/S/", { name = "Radica", path = "/v1/contract/web/R/" }]
+            "#,
+        )
+        .unwrap();
+        let app = |name: Option<&str>, path: &str| ClientApp {
+            name: name.map(Into::into),
+            path: path.into(),
+        };
+        assert_eq!(
+            config.client_apps,
+            [
+                app(None, "/v1/contract/web/S/"),
+                app(Some("Radica"), "/v1/contract/web/R/"),
+            ]
+        );
+        let typo = r#"client_apps = [{ name = "R", path = "/", nam = "x" }]"#;
+        assert!(
+            toml::from_str::<Config>(&format!("domain = \"b\"\n{typo}"))
+                .is_err_and(|e| e.to_string().contains("expected an app path or"))
+        );
+    }
 }

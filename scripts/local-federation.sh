@@ -119,7 +119,7 @@ node = "ws://127.0.0.1:$NODE_PORT/v1/contract/command?encodingProtocol=native"
 portal = "$D/portal"
 poll_secs = 10
 debug = true
-client_apps = ["$client_app"]
+client_apps = [{ name = "TestApp", path = "$client_app" }]
 EOF
 wait_for "the node is up" bash -c "ss -ltn | grep -q ':$NODE_PORT '"
 "$bin/fedlink-bridge" -c "$D/fedlink.toml" > "$D/bridge.log" 2>&1 &
@@ -178,7 +178,7 @@ wait_for "ada's reply by web address reaches alice" replied_by_page
 uri=$(jq -rn --arg u "$object" '$u | @uri')
 interact=$(curl -sf "http://localhost:$BRIDGE_PORT/.well-known/webfinger?resource=acct:ada@localhost:$BRIDGE_PORT" \
   | jq -r '.links[] | select(.rel == "http://ostatus.org/schema/1.0/subscribe") | .template')
-curl -sf "${interact/\{uri\}/$uri}" | grep -q "$client_app#fedi=$uri"
+curl -sf "${interact/\{uri\}/$uri}" | grep -q "$client_app#fedi=$uri\"><strong>Continue in TestApp<"
 echo "ok: the interaction page links the app"
 
 fl unlike --key "$D/app.key" --account ada "$object" > /dev/null
