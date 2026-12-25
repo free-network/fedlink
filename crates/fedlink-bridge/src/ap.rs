@@ -14,7 +14,7 @@ use activitypub_federation::axum::inbox::{ActivityData, receive_activity};
 use activitypub_federation::axum::json::FederationJson;
 use activitypub_federation::fetch::object_id::ObjectId;
 use activitypub_federation::fetch::webfinger::{
-    Webfinger, build_webfinger_response, webfinger_resolve_actor,
+    Webfinger, WebfingerLink, build_webfinger_response, webfinger_resolve_actor,
 };
 use activitypub_federation::kinds::activity::{
     AcceptType, AnnounceType, CreateType, DeleteType, FollowType, LikeType, MoveType, UndoType,
@@ -768,9 +768,15 @@ pub async fn send_post(data: &Ctx, from: &DbActor, kind: &str, p: &db::Post) -> 
     send(data, from, activity, inboxes).await
 }
 
-/// The author of remote post `object`: the account an inbox note of it
-/// named, else the post's `attributedTo` as fetched (on the post's server).
+/// The author of remote post `object` ([`remote_note`]).
 pub async fn note_author(data: &Ctx, object: &Url) -> anyhow::Result<DbActor> {
+    Ok(remote_note(data, object).await?.1)
+}
+
+/// The ActivityPub id and the author of remote post `object`, given by its id
+/// or its web address: the account an inbox note of it named, else the post's
+/// `attributedTo` as fetched (on the post's server).
+pub async fn remote_note(data: &Ctx, object: &Url) -> anyhow::Result<(Url, DbActor)> {
     let named = match data.db.inbox_entry_of(object.as_str()).await? {
         Some(entry) => match serde_json::from_str::<Inbound>(&entry) {
             Ok(Inbound::Note { actor, .. }) => Url::parse(&actor.id).ok(),
@@ -778,8 +784,8 @@ pub async fn note_author(data: &Ctx, object: &Url) -> anyhow::Result<DbActor> {
         },
         None => None,
     };
-    let author = match named {
-        Some(a) => a,
+    let (id, author) = match named {
+        Some(a) => (object.clone(), a),
         None => {
             let fetched =
                 activitypub_federation::fetch::fetch_object_http::<_, Value>(object, data).await?;
@@ -788,14 +794,16 @@ pub async fn note_author(data: &Ctx, object: &Url) -> anyhow::Result<DbActor> {
                 .get("attributedTo")
                 .and_then(attributed_to)
                 .ok_or_else(|| anyhow::anyhow!("{object} names no author"))?;
-            verify_domains_match(&author, object)?;
-            author
+            // The fetch followed redirects and checked that this is the post's id.
+            verify_domains_match(&author, &fetched.url)?;
+            (fetched.url, author)
         }
     };
-    ObjectId::<DbActor>::from(author)
+    let author = ObjectId::<DbActor>::from(author)
         .dereference(data)
         .await
-        .map_err(|e| e.0)
+        .map_err(|e| e.0)?;
+    Ok((id, author))
 }
 
 /// `from` likes remote post `object` by `author`, or takes the like back.
@@ -1615,6 +1623,7 @@ pub fn router() -> Router {
         )
         .route("/api/preview/:user/likes", get(crate::home::likes_api))
         .route("/.well-known/webfinger", get(webfinger))
+        .route("/authorize_interaction", get(crate::home::interact))
         .route("/actor", get(instance))
         .route("/users/:name/inbox", post(inbox))
         .route("/inbox", post(inbox))
@@ -1699,10 +1708,26 @@ async fn webfinger(Query(q): Query<WebfingerQuery>, data: Ctx) -> Result<Json<We
         .and_then(|(user, host)| account_name(&data.domain, user, host))
         .ok_or_else(|| not_found(&q.resource))?;
     let source = enabled_source(&data, &name).await?;
-    Ok(Json(build_webfinger_response(
+    let mut answer = build_webfinger_response(
         q.resource.clone(),
         actor_url(&data.domain, &source.config.name),
-    )))
+    );
+    answer.links.push(subscribe_link(&data.domain, &name));
+    Ok(Json(answer))
+}
+
+/// Where other servers send someone who wants to answer or follow from this
+/// account (Mastodon's "sign in to continue" dialog): `home::interact`.
+fn subscribe_link(domain: &str, name: &str) -> WebfingerLink {
+    let host = account_host(domain, name).1;
+    WebfingerLink {
+        rel: Some("http://ostatus.org/schema/1.0/subscribe".into()),
+        template: Some(format!(
+            "{}://{host}/authorize_interaction?uri={{uri}}",
+            scheme()
+        )),
+        ..Default::default()
+    }
 }
 
 /// `GET /actor`: the bridge's own actor ([`instance_url`]).
@@ -1793,6 +1818,15 @@ async fn note(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webfinger_names_the_interaction_page() {
+        let link = subscribe_link("b.example", "ada.radica");
+        assert_eq!(
+            link.template.as_deref(),
+            Some("https://radica.b.example/authorize_interaction?uri={uri}")
+        );
+    }
 
     #[test]
     fn browsers_get_pages() {

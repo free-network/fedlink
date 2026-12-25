@@ -168,6 +168,12 @@ fl post --key "$D/app.key" --account ada --in-reply-to "$object" '<p>Hello back 
 replied() { api GET "/v1/statuses/$status_id/context" | jq -e '.descendants[] | select(.content | contains("Hello back from Freenet"))'; }
 wait_for "ada's reply reaches alice" replied
 
+# The same post by its web address, as a person would paste it.
+page=$(api GET "/v1/statuses/$status_id" | jq -r .url)
+fl post --key "$D/app.key" --account ada --in-reply-to "$page" '<p>Hello by web address</p>' > /dev/null
+replied_by_page() { api GET "/v1/statuses/$status_id/context" | jq -e '.descendants[] | select(.content | contains("Hello by web address"))'; }
+wait_for "ada's reply by web address reaches alice" replied_by_page
+
 fl unlike --key "$D/app.key" --account ada "$object" > /dev/null
 unliked() { api GET "/v1/statuses/$status_id" | jq -e '.favourites_count == 0'; }
 wait_for "ada takes the like back" unliked

@@ -133,8 +133,9 @@ the bridge publishes a Freenet page where people get accounts themselves:
    devices act for it through their outbox for the account
    (`fedlink/outbox/<account name>`, signed by the device's app key): follow
    and unfollow fediverse accounts (`user@host` or an actor URL), like and
-   unlike a post, and reply to one (a `post` with `in_reply_to`; the reply
-   mentions and reaches the post's author). The followed accounts' posts and
+   unlike a post, and reply to one (a `post` with `in_reply_to`, the post's
+   id or its web address, followed author or not; the reply mentions and
+   reaches the post's author). The followed accounts' posts and
    the replies, likes and boosts of the account's posts come back in its
    inbox. Accounts made in the portal take the same commands, and posts.
    The bridge reads only the outboxes of the owning persona's linked devices,
@@ -163,6 +164,12 @@ the command line.
 # fedlink.toml
 client_apps = ["/v1/contract/web/<Radica's web app id>/"]
 ```
+
+Someone who types their bridged handle into Mastodon's "sign in to continue"
+dialog is sent to `/authorize_interaction?uri=…`, which WebFinger names
+(`http://ostatus.org/schema/1.0/subscribe`). The page links each client app on
+the visitor's own node as `<app path>#fedi=<uri>`; the app offers to reply to
+that post or follow that account.
 
 New subdomains and accounts wait for the admin. The admin UI lists
 them, and approvals can be switched off there.
