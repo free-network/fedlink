@@ -73,7 +73,7 @@ The bridge detects the kind, or you pick one when detection fails.
   has one. The group account `@room@room.bridge.example.org` (an ActivityPub
   `Group`) boosts every author's posts, so one follow covers the whole
   contract; posts without an author come from the group itself.
-- Radica's `directory` log (`B9yiawF7J2p7tPoRDickzgRFxFafeZHtkaGCgJBJQYZ7`)
+- Radica's `directory` log (`C1YAvpMCrMzAwKYdzFyaVF5nZTuGF1Y2nt1kgXPGgUP2`)
   mirrors all of Radica: added like any multi-user source (say as `radica`),
   it fans out to the feed of every persona in the directory and of everyone
   commenting on them. Each persona is `@name@radica.bridge.example.org`, with

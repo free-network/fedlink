@@ -172,9 +172,10 @@ async fn cached_feed(app: &App, feed: &str) -> Option<Vec<u8>> {
 
 /// Every feed of a Radica log's authors, and of the authors of what those
 /// feeds hold (commenters), until no new author shows up. Item keys are
-/// prefixed with the author's feed under the previous feed contract build
-/// (post ids are only unique within a feed), so they outlast a new build;
-/// a persona not carried forward to the current build yet is read there.
+/// prefixed with the author's stable v3 feed id (`item_key_feed_id_in`),
+/// because post ids are only unique within a feed, so bridged Mastodon posts
+/// outlast contract re-keys; reads try the current build (v5) first and fall
+/// back to the previous build (v4) for personas not carried forward yet.
 ///
 /// Opt-out: a persona with `#noindex` in its bio is left out everywhere,
 /// comments on others' feeds included; so is one whose feed was not read.
@@ -218,14 +219,15 @@ async fn radica_docs(
     let mut shown: HashSet<String> = HashSet::new();
     let mut opted_out: HashSet<String> = HashSet::new();
     while let Some(author) = queue.pop() {
-        let (Some(key), Some(current)) = (
-            radica::previous_feed_id_in(app_path, &author),
+        let (Some(key), Some(current), Some(previous)) = (
+            radica::item_key_feed_id_in(app_path, &author),
             radica::feed_id_in(app_path, &author),
+            radica::previous_feed_id_in(app_path, &author),
         ) else {
             continue;
         };
         let mut read = None;
-        for feed in [current, key.clone()] {
+        for feed in [current, previous] {
             if let Some(s) = cached_feed(app, &feed).await {
                 read = Some((feed, s));
                 break;
@@ -235,7 +237,7 @@ async fn radica_docs(
             unread.insert(key);
             continue;
         };
-        let feed_docs = match radica::extract_feed_edited(&feed, &state, &edits) {
+        let feed_docs = match radica::extract_feed_edited_in(app_path, &feed, &state, &edits) {
             Ok(ex) => ex.docs,
             Err(e) => {
                 warn!(feed, "Radica feed not read: {e:#}");
