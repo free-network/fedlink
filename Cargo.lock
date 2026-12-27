@@ -924,7 +924,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "clover-extract"
 version = "0.1.0"
-source = "git+https://github.com/scobru/clover-search?rev=722693b51e8b3df048c0d6e2d98273a0f379a07e#722693b51e8b3df048c0d6e2d98273a0f379a07e"
+source = "git+https://github.com/free-network/clover-search?rev=9662201c68bcb315b26769b1f409706dfe621f8f#9662201c68bcb315b26769b1f409706dfe621f8f"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -965,7 +965,7 @@ dependencies = [
 [[package]]
 name = "clover-index"
 version = "0.1.0"
-source = "git+https://github.com/scobru/clover-search?rev=722693b51e8b3df048c0d6e2d98273a0f379a07e#722693b51e8b3df048c0d6e2d98273a0f379a07e"
+source = "git+https://github.com/free-network/clover-search?rev=9662201c68bcb315b26769b1f409706dfe621f8f#9662201c68bcb315b26769b1f409706dfe621f8f"
 dependencies = [
  "blake3",
  "ciborium",
