@@ -51,8 +51,8 @@ pub fn kinds() -> Vec<String> {
 pub struct Read {
     pub kind: String,
     pub docs: Vec<Doc>,
-    /// Parts not read this time (Radica feeds): the item keys they prefix
-    /// are not retracted.
+    /// Not retracted though missing from `docs`: item keys, and parts not
+    /// read this time (Radica feeds) with every item key they prefix.
     pub unread: HashSet<String>,
 }
 
@@ -90,7 +90,7 @@ pub async fn docs(app: &App, s: &db::Source) -> Result<Read> {
             app.db.set_setting(&setting, app_path).await?;
             app.sources_changed.notify_one();
         }
-        let (docs, unread) = radica_docs(app, &state, app_path).await?;
+        let (docs, unread) = radica_docs(app, name, &state, app_path).await?;
         return Ok(Read { kind, docs, unread });
     }
     let docs = clover_extract::read::read(&kind, contract, &code_hash, &state, &params)?;
@@ -170,12 +170,50 @@ async fn cached_feed(app: &App, feed: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// The posts a Radica feed's owner deleted.
+#[derive(serde::Deserialize)]
+struct Deletions {
+    #[serde(default)]
+    deleted: HashMap<String, serde::de::IgnoredAny>,
+}
+
+/// A Radica feed as read: whose it is and the posts deleted from it.
+struct FeedRead {
+    owner: String,
+    deleted: HashSet<String>,
+}
+
+/// Whether a published Radica item (`<feed>/post/<id>`, `<feed>/comment/<post id>/…`)
+/// that `author` wrote is withdrawn, now that its feed no longer holds it.
+///
+/// Missing is not deleted: Radica's contracts have no way to delete a comment, and
+/// mark a deleted post for good, but a new contract build refuses what older ones
+/// took (feed v5: comments signed before v3), so such items are not carried over.
+fn withdrawn(
+    item: &str,
+    author: &str,
+    feeds: &HashMap<String, FeedRead>,
+    opted_out: &HashSet<String>,
+) -> bool {
+    let mut parts = item.splitn(4, '/');
+    let Some(feed) = parts.next().and_then(|f| feeds.get(f)) else {
+        return false;
+    };
+    opted_out.contains(author)
+        || opted_out.contains(&feed.owner)
+        || parts.nth(1).is_some_and(|id| feed.deleted.contains(id))
+}
+
 /// Every feed of a Radica log's authors, and of the authors of what those
 /// feeds hold (commenters), until no new author shows up. Item keys are
 /// prefixed with the author's stable v3 feed id (`item_key_feed_id_in`),
 /// because post ids are only unique within a feed, so bridged Mastodon posts
 /// outlast contract re-keys; reads try the current build (v5) first and fall
 /// back to the previous build (v4) for personas not carried forward yet.
+///
+/// The authors `source` has accounts for are read too: a new log build starts
+/// without those who have not opened Radica since. What was published and is
+/// missing now is kept unless [`withdrawn`].
 ///
 /// Opt-out: a persona with `#noindex` in its bio is left out everywhere,
 /// comments on others' feeds included; so is one whose feed was not read.
@@ -190,12 +228,19 @@ async fn cached_feed(app: &App, feed: &str) -> Option<Vec<u8>> {
 /// timeout: it is skipped for [`MISS_RETRY`] after that.
 async fn radica_docs(
     app: &App,
+    source: &str,
     state: &[u8],
     app_path: &str,
 ) -> Result<(Vec<Doc>, HashSet<String>)> {
     use clover_extract::radica;
     let mut queue: Vec<String> = radica::log_authors(state)?;
     let mut seen: HashSet<String> = queue.iter().cloned().collect();
+    let accounts = app.db.accounts(source).await?;
+    for author in accounts.iter().filter_map(|a| a.author.as_ref()) {
+        if seen.insert(author.clone()) {
+            queue.push(author.clone());
+        }
+    }
     // Unread edits: the posts as first published.
     let edits_id = radica::post_edits_id_in(app_path);
     let edits = match app
@@ -215,6 +260,7 @@ async fn radica_docs(
     };
     let mut docs = Vec::new();
     let mut unread = HashSet::new();
+    let mut feeds: HashMap<String, FeedRead> = HashMap::new();
     // Authors whose own feed was read and who did not opt out.
     let mut shown: HashSet<String> = HashSet::new();
     let mut opted_out: HashSet<String> = HashSet::new();
@@ -245,6 +291,15 @@ async fn radica_docs(
                 continue;
             }
         };
+        let Deletions { deleted } =
+            serde_json::from_slice(&state).context("decoding Radica feed deletions")?;
+        feeds.insert(
+            key.clone(),
+            FeedRead {
+                owner: author.clone(),
+                deleted: deleted.into_keys().collect(),
+            },
+        );
         for mut d in feed_docs {
             // The feed owner's own docs (its profile, its posts) carry its opt-out.
             let own = d.item_key == "profile" || d.item_key.starts_with("post/");
@@ -270,6 +325,20 @@ async fn radica_docs(
             .as_ref()
             .is_some_and(|a| shown.contains(a) && !opted_out.contains(a))
     });
+    let held: HashSet<&str> = docs.iter().map(|d| d.item_key.as_str()).collect();
+    for a in accounts.iter().filter(|a| !a.disabled) {
+        let Some(author) = &a.author else { continue };
+        let posts = app.db.live_posts(&a.config.name).await?;
+        let boosts = app.db.boosts(&a.config.name).await?;
+        unread.extend(
+            posts
+                .into_iter()
+                .map(|p| p.post)
+                .chain(boosts.into_iter().map(|b| b.0))
+                .filter(|k| !held.contains(k.as_str()))
+                .filter(|k| !withdrawn(k, author, &feeds, &opted_out)),
+        );
+    }
     Ok((docs, unread))
 }
 
@@ -405,7 +474,7 @@ async fn set_avatar(data: &Ctx, a: &mut db::Source, raw: Option<&str>) -> Result
 
 /// Publishes `posts` (each with the account posting it), boosted by `group`
 /// when there is one, and retracts what the `accounts` posted before that is
-/// gone, unless an `unread` part prefixes its key. A reply answers the post
+/// gone, unless `unread` names its key or a part that prefixes it. A reply answers the post
 /// its `reply_to` names; mentions of the authors in `names` link their accounts.
 /// A repost of a published post is a boost without words of its own, a quote
 /// with them.
@@ -527,8 +596,10 @@ async fn post_all(
     // Gone from the contract: retracted, boosts undone.
     for actor in accounts {
         let kept = |post: &str| {
-            post.split_once('/')
-                .is_some_and(|(part, _)| unread.contains(part))
+            unread.contains(post)
+                || post
+                    .split_once('/')
+                    .is_some_and(|(part, _)| unread.contains(part))
         };
         for p in data.db.live_posts(&actor.key).await? {
             // Replies its owner wrote (a claimed account): not the contract's.
@@ -817,6 +888,44 @@ mod tests {
             short("8ZyomK9qgCFGavjjT45q9oCvb7NVstpQPdKWvFKvMvyv"),
             "8ZyomK9q…"
         );
+    }
+
+    #[test]
+    fn only_deleted_radica_items_are_withdrawn() {
+        let read: Deletions =
+            serde_json::from_str(r#"{"owner":"ada","posts":{},"deleted":{"p2":{"sig":"x"}}}"#)
+                .unwrap();
+        let feeds: HashMap<String, FeedRead> = [(
+            "F".to_owned(),
+            FeedRead {
+                owner: "ada".into(),
+                deleted: read.deleted.into_keys().collect(),
+            },
+        )]
+        .into();
+        let out = |who: &[&str]| who.iter().map(|w| (*w).to_owned()).collect();
+        let none: HashSet<String> = out(&[]);
+        // Not carried over to the current build: kept.
+        assert!(!withdrawn("F/post/p1", "ada", &feeds, &none));
+        assert!(!withdrawn("F/comment/p1/bob:c1", "bob", &feeds, &none));
+        // A deleted post goes with its comments.
+        assert!(withdrawn("F/post/p2", "ada", &feeds, &none));
+        assert!(withdrawn("F/comment/p2/bob:c1", "bob", &feeds, &none));
+        // Opting out withdraws one's items and what is on one's feed.
+        assert!(withdrawn(
+            "F/comment/p1/bob:c1",
+            "bob",
+            &feeds,
+            &out(&["bob"])
+        ));
+        assert!(withdrawn(
+            "F/comment/p1/bob:c1",
+            "bob",
+            &feeds,
+            &out(&["ada"])
+        ));
+        // A feed not read says nothing.
+        assert!(!withdrawn("G/post/p2", "ada", &feeds, &none));
     }
 
     #[test]
